@@ -154,6 +154,117 @@ inotify-tools joins apk, BusyBox, GCC with make, Git, Python, Redis,
 SQLite and Vim (`docs/corpus-results.md`, 2026-11-20). nginx and Node.js
 fail as after part 1.
 
+## Synthetic /proc and /sys
+
+Phase 5 part 1 serves `/proc` and `/sys` from inside Linuxemu. Nothing is
+read from the rootfs's empty `/proc` and `/sys` directories or from QNX's
+own `/proc`. Every value comes at run time from the syspage, PPS,
+`statvfs` or CPU clocks. A value with no QNX source is left out, or shown
+as 0 where the file format needs a field; each case is listed below.
+
+Files served:
+
+- `/proc`: `cpuinfo`, `loadavg`, `meminfo`, `mounts`, `stat`, `uptime`,
+  `version`, `sys/kernel/pid_max`, `sys/kernel/random/uuid` and
+  `sys/vm/overcommit_memory`. `/etc/mtab`, a link to `../proc/mounts`,
+  reads `/proc/mounts`.
+- `/sys/devices/system/cpu`: `possible`, `present`, `online`,
+  `cpuN/cpufreq/cpuinfo_max_freq` and
+  `cpufreq/policyN/cpuinfo_max_freq`, one policy per CPU.
+- `/sys/class/power_supply/battery` and `usb`, from
+  `/pps/system/BattMgr/status`.
+- `/sys/firmware/devicetree/base/model`, from `/pps/services/deviceproperties`.
+
+fastfetch's Host, CPU (with its maximum frequency), Memory, Swap,
+Disk (/) and Battery lines are real (`docs/FINDINGS.md`, 2026-11-24).
+
+Fields shown as 0:
+
+- `meminfo`: `Buffers`, `Cached`, `SwapCached`, `SwapTotal`, `SwapFree`,
+  `Shmem` and `SReclaimable`. QNX has no page-cache figure and no swap.
+  `MemAvailable` is the same number as `MemFree`.
+- `stat`: the `nice`, `system`, `iowait`, `irq`, `softirq`, `steal`,
+  `guest` and `guest_nice` columns, `intr`, `ctxt`, `processes`,
+  `procs_blocked` and the `softirq` line. `procs_running` is 1.
+- `loadavg`: all three loads are 0.00, because QNX keeps no load average.
+  The counts are `1/1` and the last pid is the reader's own until part 3.
+
+Other fields:
+
+- **CPU time is all `user`.** QNX gives each CPU's idle time (its idle
+  thread's clock) but no user/system split. So busy time is uptime minus
+  idle, and it is all reported as `user`.
+- **`cpuinfo`** has no `BogoMIPS`, `Revision` or `Serial` lines, because
+  there is no source for them. `Features` is the ARMv7-A baseline
+  (`half thumb fastmult edsp tls`) plus `neon` and `vfpd32` from the
+  syspage flags. `vfp`, `vfpv3`, `idiva` and `idivt` are left out, even
+  though the Krait has them: `<arm/syspage.h>` has no plain-VFP bit, and
+  its divide bit doesn't say whether ARM or Thumb has the instruction.
+  Linuxemu passes no `AT_HWCAP` either.
+- **`pid_max`** is `2147483647`, above Linux's 4194304, because QNX pids
+  use the full positive `int` range. Programs that size tables by
+  `pid_max` see a large value.
+- **`overcommit_memory`** is `2` (never overcommit), because QNX commits
+  anonymous memory when it is mapped.
+- **Battery:** a field is left out when the PPS object lacks it, or holds
+  QNX's "not available" value (80000000 or more). `technology` is always
+  `Unknown`, because QNX doesn't report the cell chemistry. `health` is
+  `Good` when QNX reports `OK`, else `Unknown`. `status` is `Charging`
+  when QNX reports `CHARGING`. On external power it is `Full` at 100% and
+  `Not charging` otherwise; without external power it is `Discharging`.
+  There is no `charge_now`, `charge_full`, `energy_*`, `capacity_level`,
+  `time_to_empty_now`, `manufacturer`, `model_name` or `serial_number`.
+  Only the Discharging path has been seen on the device; the Charging
+  path is untested.
+- **USB charger:** `usb/type` is `USB_DCP` when QNX names the charger
+  `USB DCP` (a dedicated wall charger), else `USB`. These are the Linux
+  type values for a USB port: Linux uses `Mains` only for a separate AC or
+  DC input. `usb/online` is 1 when QNX reports a power source present.
+  There is no `input_power_limit`, because QNX gives input currents
+  only. fastfetch's Power Adapter line counts only an online `Mains`
+  supply with an `input_power_limit`, so it shows "No power adapters
+  found" on the Passport, plugged in or not.
+- **The device model** is the PPS `modelfullname`, ending in one NUL byte as
+  in a device tree. A device without that key has no model file.
+
+Not yet present:
+
+- `/proc/self`, `/proc/<pid>` and every per-process file (parts 2 and
+  3). The earlier `/proc/self/exe` and `/proc/self/fd/N` links still work.
+  `ps`, `top` and `htop` don't work yet.
+- `/proc/net` (part 4). fastfetch's Local IP line still fails, in
+  `getifaddrs`.
+
+Calls and descriptors:
+
+- **Only the devuser view is verified.** The behaviour when Linuxemu runs
+  as root has not been tested.
+- **Refused calls.** Every call that would change the tree (`mkdir`,
+  `O_CREAT`, `unlink`, `rename`, `symlink`, `chmod`, `utimensat`,
+  `truncate`, write-mode `open`) fails with `EACCES`. So does every path
+  call that doesn't handle the synthetic tree. Linux gives `EPERM` for
+  `chmod` and `EXDEV` for `rename` out of `/proc`. `fchmod` and `fchown`
+  on an open descriptor give `EPERM`, as Linux does. `mmap` of a
+  descriptor fails with `ENODEV`.
+- **Each open file is one shared-memory descriptor.** It is regenerated
+  when it is read at offset 0, so a reader that seeks back to 0 sees fresh
+  values. A `readv` on it returns at most 64 bytes per call.
+- **Directory rewind doesn't reset.** `rewinddir` or `lseek(fd, 0)` on an
+  open `/proc` or `/sys` directory doesn't restart the listing, as with
+  other directories under Linuxemu. Open the directory again to re-scan
+  it. `d_type` is always `DT_UNKNOWN`.
+- **`O_PATH` works only in `/proc` and `/sys`.** There, `fstat`, `fchdir`
+  and use as an `openat` base work, and `read`, `pread` and `getdents64`
+  fail with `EBADF`, as on Linux. `fcntl(F_GETFL)` shows `O_RDONLY`, not
+  `O_PATH`. Elsewhere `O_PATH` still fails with `EINVAL`, because QNX has
+  no such descriptor.
+
+Devices:
+
+- Verified only on the BlackBerry Passport. No value is specific to one
+  device, so the Q20 Classic and Q5 are expected to work, but they have not
+  been tested.
+
 ## Deliberate limits
 
 Limits of the Phase 2 calls:

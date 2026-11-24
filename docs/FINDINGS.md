@@ -1762,3 +1762,84 @@ For reference, QNX `df` on the rootfs path shows `/dev/emmc/user0` (512-blocks
   `/etc/mtab -> ../proc/mounts` and empty `/proc` and `/sys` directories.
 - Linuxemu passes no `AT_HWCAP` to guests, so a guest can't learn the CPU
   features from the auxiliary vector.
+
+## 2026-11-24 — Phase 5 part 1 gate: fastfetch Battery, Power Adapter and CPU (Passport, devuser)
+
+fastfetch 2.64.2 from the installed rootfs, run as
+`fastfetch --pipe --show-errors -l none`.
+
+**Before Phase 5 (pre-phase core):**
+
+```
+Host: neither product_family nor product_name is set by O.E.M.
+Kernel: Linux 5.15.0-linuxemu
+CPU: ffReadFileBuffer("/proc/cpuinfo") failed
+Memory: ffReadFileData("/proc/meminfo", ARRAY_SIZE(buf)-1, buf)
+Swap: ffReadFileData("/proc/meminfo", ARRAY_SIZE(buf)-1, buf)
+Disk: setmntent("/proc/mounts", "r") == NULL
+Local IP: getifaddrs(&ifAddrStruct) failed
+Battery: opendir("/sys/class/power_supply/") == NULL
+Power Adapter: opendir("/sys/class/power_supply/") == NULL
+```
+
+**After part 1:**
+
+```
+Host: BlackBerry Passport
+Kernel: Linux 5.15.0-linuxemu
+CPU: QCT Krait (MP) (4) @ 2.27 GHz
+Memory: 1.70 GiB / 3.00 GiB (57%)
+Swap: Unused
+Disk (/): 5.80 GiB / 27.87 GiB (21%) - qnx6
+Local IP: getifaddrs(&ifAddrStruct) failed
+Battery: 59% [Discharging]
+Power Adapter: No power adapters found
+```
+
+The other lines are unchanged: Terminal (part 3), Local IP (part 4) and
+the display-server lines (Display, DE, WM, Theme, Icons, Font, Cursor,
+GPU), which have no source on BB10.
+
+**Battery: an `O_PATH` open.** With every `/sys/class/power_supply` file
+readable, fastfetch still said "No batteries found". A
+`LINUXEMU_SYSTRACE=1` run (`-s Battery:PowerAdapter`) showed the cause.
+After `getdents64` on `/sys/class/power_supply`, the Battery module calls
+`openat(dirfd, "battery", 0x2a4000)` for each entry. The flags are
+`O_RDONLY|O_CLOEXEC|O_PATH|O_DIRECTORY|O_LARGEFILE`, and the call failed
+with `EINVAL`. Linuxemu refused `O_PATH` for every path, because QNX has
+no such descriptor. fastfetch's `battery_linux.c` opens each entry this
+way, then reads `present`, `type` (must be `Battery`), `scope` and
+`capacity` (required) relative to it. Renaming the entries, adding files
+or changing `d_type` (Task 5's experiments) couldn't help.
+- Fix: `/proc` and `/sys` paths now accept `O_PATH` as Linux does. Every
+  flag but `O_CLOEXEC` and `O_DIRECTORY` is ignored. `fstat`, `fchdir` and
+  `openat` relative to the descriptor work, while `read`, `pread`, `preadv`
+  and `getdents64` fail with `EBADF`. The mark survives `execve`. Host
+  paths still return `EINVAL`. The test is `procfs-basic` check 37.
+- fastfetch shows no time left because there is no `time_to_empty_now`
+  (`docs/compatibility.md`).
+
+**Power Adapter: correct as it stands.** The Power Adapter module opens
+entries without `O_PATH`, and the trace shows it reading both entries'
+`present` and `type` successfully (`Battery`, then `USB`). Its
+`poweradapter_linux.c` counts only an entry whose `type` is exactly
+`Mains`, whose `online` is `1` and which has a non-empty
+`input_power_limit`.
+- The Passport charges over USB. In the Linux ABI a USB port is `USB` (or
+  `USB_DCP` for a dedicated charger, which Linuxemu reports when QNX names
+  the charger `USB DCP`). `Mains` is for a separate AC/DC input, and
+  reporting it would be false.
+- QNX's `InputSourceInfo` gives input currents only (`InputLimit_I`,
+  `ActualLimit_I`), not the input power in µW.
+- The phone was unplugged during the run: `sensors` said
+  `charger=unknown charging=not-charging`, and PPS said `IsPresent:NO`,
+  `ChargerName:NONE`. So `usb/online` was 0.
+- "No power adapters found" is therefore the honest answer, plugged in or
+  not. The `Charging` status was not exercised.
+
+**CPU frequency.** fastfetch reads the maximum frequency from
+`/sys/devices/system/cpu/cpufreq/policyN/cpuinfo_max_freq`, not from
+`cpuN/cpufreq`. Linuxemu now serves one policy per CPU, with the syspage
+speed. The Krait clocks each core separately, so one policy per CPU is
+the true layout. The CPU line gained `@ 2.27 GHz` (test: `procfs-sysfs`
+check 19).
