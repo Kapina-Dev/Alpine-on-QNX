@@ -89,6 +89,8 @@ int main(int argc, char **argv)
         if (!md) printf("mount_dev=unavailable\n");
         else {
             char buf[256] = "";
+            /* The md(path, buf) signature is a guess; on the Passport dlsym
+             * returns NULL, so this call never runs. */
             char *res = md(argv[1], buf);
             printf("mount_dev=%s\n", res ? res : (buf[0] ? buf : "failed"));
         }
