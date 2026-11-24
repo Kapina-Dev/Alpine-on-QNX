@@ -23,10 +23,9 @@ meters. `fastfetch` runs today but prints only 5–6 real lines. With
 Swap (`/proc/meminfo`), Disk (`setmntent("/proc/mounts")`), Battery and
 Power Adapter (`/sys/class/power_supply/`), Host (no `/sys` model file),
 Terminal (found by walking parent processes through `/proc/<pid>`), and
-Local IP (`getifaddrs`, which uses netlink, not `/proc`; served by part 4,
-not `/proc`). Display, DE, WM, GPU, themes and fonts are N/A on a device with no
-display server and stay so. The
-roadmap's gate also applies: Python self-inspection works, and `ps`, `top`
+Local IP (`getifaddrs`, which uses netlink rather than `/proc`; part 4).
+Display, DE, WM, GPU, themes and fonts are N/A on a device with no display
+server and stay so. The roadmap's gate also applies: Python self-inspection works, and `ps`, `top`
 and system-information tools pass or fail only on documented unsupported
 fields. The Android additions (exact `maps`, `oom_score_adj`, `pid_max`,
 `overcommit_memory`, `/sys/devices/system/cpu/{possible,online}`) are part
