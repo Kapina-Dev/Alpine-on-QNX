@@ -9,6 +9,8 @@
  *   10 cpu/possible, present, online are equal, "0-<N-1>\n" or "0\n", and
  *      N matches the processor count of /proc/cpuinfo
  *   11 cpu0/cpufreq/cpuinfo_max_freq is an integer > 0, and cpu<N> has none
+ *   19 cpufreq lists policy0..policy<N-1> (fastfetch's frequency source),
+ *      each policy<K>/cpuinfo_max_freq equals cpu<K>'s, policy<N> is ENOENT
  *   12 power_supply lists battery, and battery/type is "Battery\n"
  *   13 capacity 0..100; status is one of Charging, Full, Not charging,
  *      Discharging; uevent has POWER_SUPPLY_NAME=battery and
@@ -143,6 +145,22 @@ static void check_cpu(void)
     snprintf(path, sizeof(path),
         "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", blocks);
     if (slurp(path, freq, sizeof(freq)) >= 0 || errno != ENOENT) fail(11);
+
+    for (k = 0; k != blocks; ++k) {
+        char policy[64], name[32];
+        snprintf(name, sizeof(name), "policy%d", k);
+        if (listed("/sys/devices/system/cpu/cpufreq", name) != 1) fail(19);
+        snprintf(path, sizeof(path),
+            "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", k);
+        if (slurp(path, freq, sizeof(freq)) < 0) fail(19);
+        snprintf(path, sizeof(path),
+            "/sys/devices/system/cpu/cpufreq/policy%d/cpuinfo_max_freq", k);
+        if (slurp(path, policy, sizeof(policy)) < 0) fail(19);
+        if (strcmp(policy, freq) != 0) fail_plain(19);
+    }
+    snprintf(path, sizeof(path),
+        "/sys/devices/system/cpu/cpufreq/policy%d/cpuinfo_max_freq", blocks);
+    if (slurp(path, freq, sizeof(freq)) >= 0 || errno != ENOENT) fail(19);
 }
 
 #define BATTERY "/sys/class/power_supply/battery"

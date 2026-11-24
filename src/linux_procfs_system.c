@@ -744,6 +744,10 @@ const struct procfs_file procfs_files[] = {
         usb_uevent_present },
     { "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq",
         generate_cpu_max_freq, cpu_speed_present },
+    /* One cpufreq policy per CPU (Krait clocks each core on its own);
+       fastfetch reads the CPU line's frequency from here. */
+    { "/sys/devices/system/cpu/cpufreq/policy%u/cpuinfo_max_freq",
+        generate_cpu_max_freq, cpu_speed_present },
     { "/sys/devices/system/cpu/online", generate_cpu_range,
         cpu_range_present },
     { "/sys/devices/system/cpu/possible", generate_cpu_range,

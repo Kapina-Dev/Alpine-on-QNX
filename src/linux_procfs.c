@@ -17,6 +17,7 @@
 #define LINUX_O_TRUNC 0x00000200u
 #define LINUX_O_DIRECTORY 0x00004000u
 #define LINUX_O_CLOEXEC 0x00080000u
+#define LINUX_O_PATH 0x00200000u
 
 #define LINUX_ENOENT 2
 #define LINUX_EBADF 9
@@ -301,11 +302,13 @@ int32_t linux_procfs_statfs(const char *guest_path, size_t guest_size,
     return 0;
 }
 
-/* The object's data: is-directory, the directory listing (names is one
-   block of NUL-separated names, built at open) with its read position, the
-   inode of ".." and the guest path. */
+/* The object's data: is-directory, opened with O_PATH (no reads, no
+   listing), the directory listing (names is one block of NUL-separated
+   names, built at open) with its read position, the inode of ".." and the
+   guest path. */
 struct procfs_data {
     int directory;
+    int path_only;
     char *names;
     size_t count, cursor;
     uint64_t parent_inode;
@@ -430,6 +433,7 @@ static int32_t procfs_read(struct guest_fd_object *object, int fd,
     off_t position;
     ssize_t count;
 
+    if (data->path_only) return -LINUX_EBADF;
     if (data->directory) return -LINUX_EISDIR;
     position = lseek(fd, 0, SEEK_CUR);
     if (position < 0) return host_error();
@@ -466,18 +470,24 @@ static void procfs_release(struct guest_fd_object *object)
 }
 
 /* Exec record body, like a path's: no hidden fd, then the hex guest path.
-   The shm fd itself survives exec; procfs_restore re-attaches the object. */
+   An O_PATH object's path is preceded by PATH_ONLY_MARK (a guest procfs
+   path always starts with '/').  The shm fd itself survives exec;
+   procfs_restore re-attaches the object. */
+#define PATH_ONLY_MARK '\001'
+
 static int procfs_serialize(struct guest_fd_object *object, int fd,
     char *buffer, size_t size)
 {
     static const char digits[] = "0123456789abcdef";
     struct procfs_data *data = guest_fd_object_data(object);
-    size_t length = strlen(data->path), i;
+    size_t mark = data->path_only ? 1 : 0;
+    size_t length = mark + strlen(data->path), i;
     (void)fd;
     if (size < 3 + 2 * length + 1) return -1;
     memcpy(buffer, "-1:", 3);
     for (i = 0; i != length; ++i) {
-        unsigned char byte = (unsigned char)data->path[i];
+        unsigned char byte = i < mark ? (unsigned char)PATH_ONLY_MARK :
+            (unsigned char)data->path[i - mark];
         buffer[3 + 2 * i] = digits[byte >> 4];
         buffer[3 + 2 * i + 1] = digits[byte & 15];
     }
@@ -511,9 +521,10 @@ static uint64_t parent_inode(const char *guest_path)
 }
 
 /* Wraps fd (the shm backing, already admitted) in an object for the node
-   at guest_path, building a directory's listing.  0, or a negative Linux
-   errno with fd left to the caller. */
-static int32_t attach_object(int fd, const char *guest_path, int directory)
+   at guest_path, building a directory's listing unless path_only.  0, or a
+   negative Linux errno with fd left to the caller. */
+static int32_t attach_object(int fd, const char *guest_path, int directory,
+    int path_only)
 {
     size_t path_length = strlen(guest_path);
     struct guest_fd_object *object = guest_fd_object_new(GUEST_FD_PROCFS,
@@ -524,8 +535,9 @@ static int32_t attach_object(int fd, const char *guest_path, int directory)
     if (object == 0) return host_error();
     data = guest_fd_object_data(object);
     data->directory = directory;
+    data->path_only = path_only;
     memcpy(data->path, guest_path, path_length + 1);
-    if (directory) {
+    if (directory && !path_only) {
         result = linux_procfs_list(guest_path, &data->names, &data->count);
         data->parent_inode = parent_inode(guest_path);
     }
@@ -539,12 +551,13 @@ static int32_t attach_object(int fd, const char *guest_path, int directory)
 static int procfs_restore(int fd, int hidden_fd, int second_hidden_fd,
     const char *guest_path)
 {
-    enum node_kind kind = node_kind(guest_path);
+    int path_only = guest_path[0] == PATH_ONLY_MARK;
+    enum node_kind kind = node_kind(guest_path + path_only);
     (void)hidden_fd;
     (void)second_hidden_fd;
     if (kind != NODE_FILE && kind != NODE_DIRECTORY) return -1;
-    return attach_object(fd, guest_path, kind == NODE_DIRECTORY) == 0 ?
-        0 : -1;
+    return attach_object(fd, guest_path + path_only, kind == NODE_DIRECTORY,
+        path_only) == 0 ? 0 : -1;
 }
 
 int linux_procfs_directory_entry(struct guest_fd_object *object,
@@ -555,6 +568,10 @@ int linux_procfs_directory_entry(struct guest_fd_object *object,
     char child[PATH_MAX];
     size_t i;
 
+    if (data->path_only) {
+        errno = EBADF;
+        return -1;
+    }
     if (!data->directory) {
         errno = ENOTDIR;
         return -1;
@@ -599,11 +616,17 @@ int32_t linux_procfs_open(const char *guest_path, uint32_t linux_flags,
     int host_flags)
 {
     enum node_kind kind = node_kind(guest_path);
-    uint32_t access_mode = linux_flags & LINUX_O_ACCMODE;
+    int path_only = (linux_flags & LINUX_O_PATH) != 0;
+    uint32_t access_mode;
     int fd;
     int32_t result;
 
     (void)host_flags;
+    /* O_PATH, as Linux: every flag but O_CLOEXEC and O_DIRECTORY is
+       ignored (O_NOFOLLOW was applied by the lookup). */
+    if (path_only) linux_flags &= LINUX_O_PATH | LINUX_O_CLOEXEC |
+        LINUX_O_DIRECTORY;
+    access_mode = linux_flags & LINUX_O_ACCMODE;
     if (kind == NODE_MISSING || kind == NODE_UNDER_FILE) {
         /* Creating in a procfs directory is refused; a missing parent is
            still ENOENT. */
@@ -631,9 +654,11 @@ int32_t linux_procfs_open(const char *guest_path, uint32_t linux_flags,
     }
     fd = guest_fd_admit(guest_fd_unnamed_shm("/linuxemu-procfs-", 0));
     if (fd < 0) return host_error();
-    result = kind == NODE_DIRECTORY ? 0 : regenerate(guest_path, fd);
+    result = kind == NODE_DIRECTORY || path_only ? 0 :
+        regenerate(guest_path, fd);
     if (result == 0)
-        result = attach_object(fd, guest_path, kind == NODE_DIRECTORY);
+        result = attach_object(fd, guest_path, kind == NODE_DIRECTORY,
+            path_only);
     if (result == 0 && lseek(fd, 0, SEEK_SET) != 0) result = host_error();
     /* shm_open leaves FD_CLOEXEC set (and QNX's F_SETFD returns the old
        flags, not 0), so set or clear it as the guest asked. */
@@ -672,6 +697,18 @@ int linux_procfs_fstat(int fd, struct stat64 *out)
     return 1;
 }
 
+int linux_procfs_path_only(int fd)
+{
+    struct guest_fd_object *object = procfs_object(fd);
+    struct procfs_data *data;
+    int path_only;
+    if (object == 0) return 0;
+    data = guest_fd_object_data(object);
+    path_only = data->path_only;
+    guest_fd_put(object);
+    return path_only;
+}
+
 void linux_procfs_refresh(int fd)
 {
     struct guest_fd_object *object = procfs_object(fd);
@@ -680,7 +717,8 @@ void linux_procfs_refresh(int fd)
     data = guest_fd_object_data(object);
     /* A failed generation leaves the previous text; the read reports
        nothing different from a read of the old contents. */
-    if (!data->directory) (void)regenerate(data->path, fd);
+    if (!data->directory && !data->path_only)
+        (void)regenerate(data->path, fd);
     guest_fd_put(object);
 }
 

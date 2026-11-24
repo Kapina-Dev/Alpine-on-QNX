@@ -68,6 +68,8 @@ int linux_procfs_directory_entry(struct guest_fd_object *object,
 void linux_procfs_directory_advance(struct guest_fd_object *object);
 /* fd carries GUEST_FD_PROCFS: fills *out, returns 1; else 0. */
 int linux_procfs_fstat(int fd, struct stat64 *out);
+/* fd is a procfs fd opened with O_PATH (reads fail EBADF): 1; else 0. */
+int linux_procfs_path_only(int fd);
 /* Before a positional read at offset 0 on a procfs fd: regenerate. */
 void linux_procfs_refresh(int fd);
 void linux_procfs_register(void);   /* called from linux_syscall_register_fd_types */

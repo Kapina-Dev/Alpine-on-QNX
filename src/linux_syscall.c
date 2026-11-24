@@ -213,6 +213,7 @@
 #define LINUX_O_NONBLOCK 0x00000800u
 #define LINUX_O_CLOEXEC 0x00080000u
 #define LINUX_O_DIRECT 0x00010000u
+#define LINUX_O_PATH 0x00200000u
 #define LINUX_WNOHANG 0x00000001u
 #define LINUX_WUNTRACED 0x00000002u
 #define LINUX_WCONTINUED 0x00000008u
@@ -485,6 +486,18 @@ static int32_t linux_open_path(int directory_fd, const char *guest_path,
     int fd;
     int synthetic;
 
+    /* O_PATH: QNX has no such descriptor, so only the synthetic tree (whose
+       descriptors never touch a host file) accepts it; anything else stays
+       EINVAL, as before. */
+    if ((flags & LINUX_O_PATH) != 0) {
+        char guest[PATH_MAX];
+        if (lookup_at(directory_fd, guest_path, 0,
+                (flags & LINUX_O_NOFOLLOW) != 0, host_path,
+                sizeof(host_path), &synthetic) != 0 || !synthetic ||
+                synthetic_guest(host_path, guest, sizeof(guest)) != 0)
+            return -EINVAL;
+        return linux_procfs_open(guest, flags, 0);
+    }
     if (linux_open_flags(flags, &host_flags) != 0) return -EINVAL;
     if (guest_path != 0 && strcmp(guest_path, "/dev/ptmx") == 0) {
         unsigned index;
@@ -1766,6 +1779,10 @@ void linux_syscall_dispatch(ucontext_t *context)
     case LINUX_NR_PREAD64: {
         uint64_t offset = (uint64_t)context->uc_mcontext.cpu.gpr[4] |
             ((uint64_t)context->uc_mcontext.cpu.gpr[5] << 32);
+        if (linux_procfs_path_only((int)context->uc_mcontext.cpu.gpr[0])) {
+            result = -EBADF;
+            break;
+        }
         if (procfs_directory_fd((int)context->uc_mcontext.cpu.gpr[0])) {
             result = -EISDIR;
             break;
@@ -1809,6 +1826,9 @@ void linux_syscall_dispatch(ucontext_t *context)
         if ((number == 361 || number == 392) && offset == 0)
             linux_procfs_refresh((int)context->uc_mcontext.cpu.gpr[0]);
         if ((number == 361 || number == 392) &&
+                linux_procfs_path_only((int)context->uc_mcontext.cpu.gpr[0]))
+            result = -EBADF;
+        else if ((number == 361 || number == 392) &&
                 procfs_directory_fd((int)context->uc_mcontext.cpu.gpr[0]))
             result = -EISDIR;
         else if ((number == 362 || number == 393) &&

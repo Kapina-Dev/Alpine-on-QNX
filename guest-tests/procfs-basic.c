@@ -43,10 +43,17 @@
  *   34 fork: the child lseek(0)+reads the parent's /proc/uptime fd and
  *      gets fresh text
  *   36 opendir("/proc/version") fails ENOTDIR
+ *   37 O_PATH (fastfetch opens each power_supply entry with
+ *      O_PATH|O_DIRECTORY): /proc/sys opens as a directory on st_dev 0x15,
+ *      openat through it reads kernel/pid_max; read and getdents64 on it
+ *      fail EBADF.  /proc/uptime opens (O_WRONLY ignored, as Linux does),
+ *      fstat works, read and pread fail EBADF.  O_PATH|O_DIRECTORY on a
+ *      file is ENOTDIR, a missing file ENOENT
  *   35 (last, it execs) exec carry: a /proc/uptime fd without FD_CLOEXEC
  *      survives execve of this fixture, with no FD_CLOEXEC from a plain open (fstat 0444, st_dev 0x15, a later
  *      read is larger); a /proc/version fd left close-on-exec is gone
- *      (EBADF)
+ *      (EBADF); an O_PATH /proc/uptime fd survives and still fails read
+ *      with EBADF
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -60,6 +67,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -139,12 +147,13 @@ static int directory_matches(const char *path, const char *const *names,
 }
 
 /* The exec'd image of check 35: argv[2] is the carried /proc/uptime fd,
-   argv[3] the /proc/version fd that was close-on-exec. */
+   argv[3] the /proc/version fd that was close-on-exec, argv[4] an O_PATH
+   /proc/uptime fd. */
 static int carry_main(char **argv)
 {
     char text[4096];
     struct stat status;
-    int fd = atoi(argv[2]), gone = atoi(argv[3]);
+    int fd = atoi(argv[2]), gone = atoi(argv[3]), path_only = atoi(argv[4]);
     double before, after;
     if (fstat(fd, &status) != 0) return 35;
     if ((status.st_mode & 07777) != 0444 || !S_ISREG(status.st_mode) ||
@@ -162,6 +171,11 @@ static int carry_main(char **argv)
     errno = 0;
     if (after < before + 1.0) return 35;
     if (fstat(gone, &status) == 0 || errno != EBADF) return 35;
+    if (fstat(path_only, &status) != 0 || !S_ISREG(status.st_mode))
+        return 35;
+    errno = 0;
+    if (!expect_errno((int)read(path_only, text, sizeof(text)), EBADF))
+        return 35;
     return 0;
 }
 
@@ -177,7 +191,7 @@ int main(int argc, char **argv)
     static const char prefix[] = "Linux version 5.15.0-linuxemu ";
 
     alarm(20);
-    if (argc == 4 && strcmp(argv[1], "carry") == 0) return carry_main(argv);
+    if (argc == 5 && strcmp(argv[1], "carry") == 0) return carry_main(argv);
 
     /* 10 */
     fd = open("/proc/version", O_RDONLY);
@@ -461,14 +475,52 @@ int main(int argc, char **argv)
     errno = 0;
     if (opendir("/proc/version") != 0 || errno != ENOTDIR) fail(36);
 
+    /* 37 */
+    {
+        struct stat status;
+        char entries[512];
+        int directory = open("/proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (directory < 0) fail(37);
+        if (fstat(directory, &status) != 0) fail(37);
+        errno = 0;
+        if (!S_ISDIR(status.st_mode) || status.st_dev != 0x15) fail(37);
+        fd = openat(directory, "kernel/pid_max", O_RDONLY);
+        if (fd < 0) fail(37);
+        length = read_all(fd, text, sizeof(text));
+        close(fd);
+        errno = 0;
+        if (length <= 0 || strcmp(text, "2147483647\n") != 0) fail(37);
+        if (!expect_errno((int)read(directory, text, sizeof(text)), EBADF) ||
+                !expect_errno((int)syscall(SYS_getdents64, directory,
+                    entries, sizeof(entries)), EBADF))
+            fail(37);
+        close(directory);
+        fd = open("/proc/uptime", O_PATH | O_WRONLY);
+        if (fd < 0) fail(37);
+        if (fstat(fd, &status) != 0) fail(37);
+        errno = 0;
+        if ((status.st_mode & 07777) != 0444 || !S_ISREG(status.st_mode))
+            fail(37);
+        if (!expect_errno((int)read(fd, text, sizeof(text)), EBADF) ||
+                !expect_errno((int)pread(fd, text, sizeof(text), 0), EBADF))
+            fail(37);
+        close(fd);
+        errno = 0;
+        if (!expect_errno(open("/proc/uptime", O_PATH | O_DIRECTORY),
+                ENOTDIR) ||
+                !expect_errno(open("/proc/missing", O_PATH), ENOENT))
+            fail(37);
+    }
+
     /* 35: execs this fixture, so it runs last */
     {
         int carried = open("/proc/uptime", O_RDONLY);
         int closing = open("/proc/version", O_RDONLY | O_CLOEXEC);
-        char number[2][16];
-        char *arguments[5];
+        int path_only = open("/proc/uptime", O_PATH);
+        char number[3][16];
+        char *arguments[6];
         int flags;
-        if (carried < 0 || closing < 0) fail(35);
+        if (carried < 0 || closing < 0 || path_only < 0) fail(35);
         /* an fd opened without O_CLOEXEC is not close-on-exec, and one
            opened with it is */
         flags = fcntl(carried, F_GETFD);
@@ -483,11 +535,13 @@ int main(int argc, char **argv)
         }
         snprintf(number[0], sizeof(number[0]), "%d", carried);
         snprintf(number[1], sizeof(number[1]), "%d", closing);
+        snprintf(number[2], sizeof(number[2]), "%d", path_only);
         arguments[0] = argv[0];
         arguments[1] = "carry";
         arguments[2] = number[0];
         arguments[3] = number[1];
-        arguments[4] = 0;
+        arguments[4] = number[2];
+        arguments[5] = 0;
         execv(argv[0], arguments);
         fail(35);
     }
