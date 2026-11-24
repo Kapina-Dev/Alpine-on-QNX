@@ -29,7 +29,14 @@ struct procfs_buffer { char *data; size_t length, capacity; };
 /* Appends formatted text, growing data with realloc.  0, or -ENOMEM. */
 int procfs_printf(struct procfs_buffer *b, const char *format, ...)
     __attribute__((format(printf, 2, 3)));
+/* Appends length raw bytes (NULs included).  0, or -ENOMEM. */
+int procfs_append(struct procfs_buffer *b, const void *data, size_t length);
 typedef int (*procfs_generate_fn)(struct procfs_buffer *b);  /* 0 / -errno */
+/* A writable file's write: the bytes the guest wrote (in guest memory),
+   with the row's placeholder values set.  Every write applies on its own,
+   whatever the file offset, as Linux's comm and oom_score_adj do.  The
+   count consumed, or a negative Linux errno. */
+typedef int32_t (*procfs_write_fn)(const char *data, size_t length);
 enum procfs_kind { PROCFS_FILE, PROCFS_SYMLINK };
 /* path may hold placeholders, each a whole number in the path:
      %u  each CPU number below num_cpu (procfs_index());
@@ -41,12 +48,17 @@ enum procfs_kind { PROCFS_FILE, PROCFS_SYMLINK };
    /proc/<n> path named (the main thread's for the pid), or for a row
    without %p/%t the calling thread's.  present is null for a file that
    always exists; otherwise it returns 0 when the file is absent right now
-   (not listed, ENOENT). */
+   (not listed, ENOENT).  mode is a file's permission bits, 0 for 0444.
+   write is null for a read-only file; a file with one opens O_WRONLY or
+   O_RDWR (O_CREAT and O_TRUNC are accepted and do nothing, as on Linux),
+   and a read-only file's open for writing is EACCES. */
 struct procfs_file {
     const char *path;
     procfs_generate_fn generate;
     int (*present)(void);
     enum procfs_kind kind;
+    unsigned mode;
+    procfs_write_fn write;
 };
 /* The placeholder values of the table row being checked or generated;
    thread-local. */
@@ -91,7 +103,8 @@ int linux_procfs_directory_entry(struct guest_fd_object *object,
 void linux_procfs_directory_advance(struct guest_fd_object *object);
 /* fd carries GUEST_FD_PROCFS: fills *out, returns 1; else 0. */
 int linux_procfs_fstat(int fd, struct stat64 *out);
-/* fd is a procfs fd opened with O_PATH (reads fail EBADF): 1; else 0. */
+/* fd is a procfs fd whose reads fail EBADF (opened with O_PATH, or
+   O_WRONLY): 1; else 0. */
 int linux_procfs_path_only(int fd);
 /* Before a positional read at offset 0 on a procfs fd: regenerate. */
 void linux_procfs_refresh(int fd);

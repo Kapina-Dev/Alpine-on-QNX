@@ -310,6 +310,16 @@ void guest_signal_handled_mask(uint32_t words[2])
                 1u << ((linux_signal - 1) % 32);
 }
 
+void guest_signal_ignored_mask(uint32_t words[2])
+{
+    int linux_signal;
+    words[0] = words[1] = 0;
+    for (linux_signal = 1; linux_signal <= LINUX_SIGNAL_COUNT; ++linux_signal)
+        if (guest_actions[linux_signal].handler == 1u)
+            words[(linux_signal - 1) / 32] |=
+                1u << ((linux_signal - 1) % 32);
+}
+
 static int default_action_terminates(int linux_signal);
 static void default_host_action(int linux_signal, struct sigaction *action);
 

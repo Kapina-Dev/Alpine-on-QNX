@@ -14,12 +14,13 @@
 
 static char emulator_path[PATH_MAX];
 static char *host_arguments[MAX_EXEC_VECTOR + 6];
-static char *host_environment[MAX_EXEC_VECTOR + 12];
+static char *host_environment[MAX_EXEC_VECTOR + 14];
 /* Fd records carried into the new image (guest_fd_exec_records). */
 static char fd_records_variable[32768];
 static char personality_variable[48];
 static char comm_variable[48];
 static char nice_variable[48];
+static char oom_variable[48];
 static char pending_variable[80];
 /* Close-on-exec fds the new image closes (guest_fd_exec_defer_cloexec). */
 static char exec_close_variable[32 + GUEST_EXEC_CLOSE_MAX * 5];
@@ -30,11 +31,13 @@ static char guest_image_path[PATH_MAX];
 static uint32_t guest_personality;
 static int guest_no_new_privs;
 static int guest_nice;
+static int guest_oom_adj;
 
 #define PERSONALITY_VARIABLE "LINUXEMU_GUEST_PERSONALITY="
 #define COMM_VARIABLE "LINUXEMU_GUEST_COMM="
 #define NO_NEW_PRIVS_VARIABLE "LINUXEMU_GUEST_NO_NEW_PRIVS=1"
 #define NICE_VARIABLE "LINUXEMU_GUEST_NICE="
+#define OOM_VARIABLE "LINUXEMU_GUEST_OOM_ADJ="
 static char shebang_interpreter[PATH_MAX];
 static char shebang_option[256];
 static char shebang_host_path[PATH_MAX];
@@ -67,6 +70,15 @@ int guest_process_initialize(const char *emulator)
             guest_nice = (int)parsed;
         }
     }
+    /* So does oom_score_adj. */
+    value = getenv("LINUXEMU_GUEST_OOM_ADJ");
+    guest_oom_adj = 0;
+    if (value != 0 && value[0] != '\0') {
+        char *end;
+        long parsed = strtol(value, &end, 10);
+        if (*end == '\0' && parsed >= -1000 && parsed <= 1000)
+            guest_oom_adj = (int)parsed;
+    }
     return 0;
 }
 
@@ -88,6 +100,16 @@ int guest_process_nice(void)
 void guest_process_set_nice(int nice)
 {
     guest_nice = nice;
+}
+
+int guest_process_oom_adj(void)
+{
+    return guest_oom_adj;
+}
+
+void guest_process_set_oom_adj(int adjust)
+{
+    guest_oom_adj = adjust;
 }
 
 uint32_t guest_process_personality(uint32_t persona)
@@ -251,6 +273,11 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
         snprintf(nice_variable, sizeof(nice_variable), NICE_VARIABLE "%d",
             guest_nice);
         host_environment[environment_count++] = nice_variable;
+    }
+    if (guest_oom_adj != 0) {
+        snprintf(oom_variable, sizeof(oom_variable), OOM_VARIABLE "%d",
+            guest_oom_adj);
+        host_environment[environment_count++] = oom_variable;
     }
     {
         const char *slash = strrchr(guest_executable, '/');

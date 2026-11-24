@@ -58,6 +58,13 @@
  *   38 sendfile64 from a /proc file at offset 0 after lseek(0) copies
  *      fresh text; from an O_PATH /proc fd EBADF; from a /proc directory
  *      EINVAL; into a /proc fd EBADF
+ *   39 a writable node (Phase 5 part 2): /proc/self/oom_score_adj is a
+ *      0644 regular file, access(W_OK) works; it opens O_RDWR and reads a
+ *      number, and writing the same number back returns its length (also
+ *      with pwrite at offset 100, which Linux ignores here); a write or
+ *      pwrite on an O_RDONLY fd fails EBADF, a read on an O_WRONLY fd
+ *      EBADF; F_GETFL shows each access mode; /proc/version O_WRONLY is
+ *      still EACCES
  *   35 (last, it execs) exec carry: a /proc/uptime fd without FD_CLOEXEC
  *      survives execve of this fixture, with no FD_CLOEXEC from a plain open (fstat 0444, st_dev 0x15, a later
  *      read is larger); a /proc/version fd left close-on-exec is gone
@@ -589,6 +596,47 @@ int main(int argc, char **argv)
         close(in);
         close(out);
         unlink("/tmp/procfs-basic-send");
+    }
+
+    /* 39 */
+    {
+        char value[32];
+        struct stat status;
+        int writer, reader;
+        if (stat("/proc/self/oom_score_adj", &status) != 0 ||
+                access("/proc/self/oom_score_adj", W_OK) != 0)
+            fail(39);
+        errno = 0;
+        if (!S_ISREG(status.st_mode) || (status.st_mode & 07777) != 0644)
+            fail(39);
+        fd = open("/proc/self/oom_score_adj", O_RDWR);
+        if (fd < 0) fail(39);
+        length = read(fd, value, sizeof(value) - 1);
+        if (length < 2) fail(39);
+        value[length] = '\0';
+        errno = 0;
+        if (value[length - 1] != '\n' || (fcntl(fd, F_GETFL) & O_ACCMODE) !=
+                O_RDWR)
+            fail(39);
+        if (write(fd, value, (size_t)length) != length ||
+                pwrite(fd, value, (size_t)length, 100) != length)
+            fail(39);
+        close(fd);
+        reader = open("/proc/self/oom_score_adj", O_RDONLY);
+        writer = open("/proc/self/oom_score_adj", O_WRONLY);
+        if (reader < 0 || writer < 0) fail(39);
+        if (!expect_errno((int)write(reader, value, (size_t)length), EBADF) ||
+                !expect_errno((int)pwrite(reader, value, (size_t)length, 0),
+                    EBADF) ||
+                !expect_errno((int)read(writer, value, 1), EBADF))
+            fail(39);
+        errno = 0;
+        if ((fcntl(reader, F_GETFL) & O_ACCMODE) != O_RDONLY ||
+                (fcntl(writer, F_GETFL) & O_ACCMODE) != O_WRONLY)
+            fail(39);
+        close(reader);
+        close(writer);
+        if (!expect_errno(open("/proc/version", O_WRONLY), EACCES)) fail(39);
     }
 
     /* 35: execs this fixture, so it runs last */

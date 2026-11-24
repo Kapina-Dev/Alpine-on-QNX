@@ -611,6 +611,22 @@ static int32_t linux_sched_getaffinity(int32_t pid, uint32_t size,
     return (int32_t)(words * 4);
 }
 
+unsigned linux_resource_cpus_allowed(uint32_t *words, unsigned capacity)
+{
+    unsigned count = affinity_words(), i, any = 0;
+    uint32_t run[AFFINITY_WORDS_MAX], inherit[AFFINITY_WORDS_MAX];
+    uint32_t zero[AFFINITY_WORDS_MAX] = { 0 }, valid[AFFINITY_WORDS_MAX];
+    if (affinity_swap(count, zero, zero, run, inherit) != 0 ||
+            affinity_swap(count, run, inherit, zero, zero) != 0)
+        return 0;
+    affinity_valid(count, valid);
+    for (i = 0; i != count; ++i) any |= run[i] & valid[i];
+    if (count > capacity) count = capacity;
+    for (i = 0; i != count; ++i)
+        words[i] = any == 0 ? valid[i] : run[i] & valid[i];
+    return count;
+}
+
 static int32_t linux_sched_setaffinity(int32_t pid, uint32_t size,
     const uint32_t *guest, const uint32_t *args)
 {

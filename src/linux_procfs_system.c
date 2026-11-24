@@ -17,7 +17,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/dcmd_blk.h>
+#include <limits.h>
 #include <sys/neutrino.h>
+#include <sys/procfs.h>
+#include <sys/states.h>
 #include <sys/statvfs.h>
 #include <sys/syspage.h>
 #include <time.h>
@@ -726,69 +729,606 @@ static int generate_link_cwd(struct procfs_buffer *b)
     return procfs_printf(b, "%s", guest_path_cwd());
 }
 
+/* ---- The process's own files (Phase 5 part 2) ----
+
+   Sources (FINDINGS "Phase 5 part 2 probe"), all of the whole host
+   process, Linuxemu's own code and helper threads included, since that is
+   the real footprint: DCMD_PROC_INFO (start time, CPU time, private_mem),
+   the DCMD_PROC_MAPINFO total (VmSize), vmstat's map_size (VmRSS, the
+   resident pages) and DCMD_PROC_TIDSTATUS (a thread's state, start time
+   and CPU time), through the host's /proc/<pid>/as and vmstat.  Threads
+   are the guest's only (guest_thread): signalfd's collector and the timerfd
+   manager are not guest threads.  A value with no source is 0. */
+
+/* The host's own /proc/<pid>/<leaf>, opened read-only. */
+static int open_own(const char *leaf)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/%s", (int)getpid(), leaf);
+    return open(path, O_RDONLY | O_CLOEXEC);
+}
+
+/* Appends guest memory [start, end) to b, read through the host's
+   /proc/<pid>/as a page at a time, so an unmapped or protected page ends
+   the copy instead of faulting the core: b gets the bytes up to the first
+   one that can't be read.  0, or -ENOMEM. */
+static int append_guest(struct procfs_buffer *b, int as_fd, uintptr_t start,
+    uintptr_t end)
+{
+    uintptr_t page = (uintptr_t)runtime_page_size();
+    char *chunk;
+    int result = 0;
+
+    if (page == 0) page = 4096;
+    chunk = malloc(page);
+    if (chunk == 0) return -ENOMEM;
+    while (start < end && result == 0) {
+        size_t want = (size_t)(page - (start & (page - 1)));
+        ssize_t count;
+        if (want > end - start) want = (size_t)(end - start);
+        do count = pread64(as_fd, chunk, want, (off64_t)start);
+        while (count < 0 && errno == EINTR);
+        if (count <= 0) break;
+        result = procfs_append(b, chunk, (size_t)count);
+        start += (uintptr_t)count;
+        if ((size_t)count != want) break;
+    }
+    free(chunk);
+    return result;
+}
+
+/* /proc/<pid>/cmdline as Linux 5.15's get_mm_cmdline: [arg_start, arg_end)
+   of guest memory, or, when the NUL that ends it was overwritten
+   (setproctitle), the string at arg_start to its NUL (included), read at
+   most a page past arg_start. */
+static int generate_cmdline(struct procfs_buffer *b)
+{
+    uintptr_t arg_start, arg_end, env_start, env_end, start_stack;
+    struct procfs_buffer last = { 0, 0, 0 };
+    size_t before = b->length;
+    int result, fd;
+
+    guest_process_layout(&arg_start, &arg_end, &env_start, &env_end,
+        &start_stack);
+    if (arg_start >= arg_end) return 0;
+    fd = open_own("as");
+    if (fd < 0) return -(int)linux_errno_number(errno);
+    result = append_guest(&last, fd, arg_end - 1, arg_end);
+    if (result == 0 && last.length == 1 && last.data[0] != '\0') {
+        uintptr_t page = (uintptr_t)runtime_page_size();
+        result = append_guest(b, fd, arg_start, arg_start +
+            (page != 0 ? page : 4096));
+        if (result == 0) {
+            const char *nul = memchr(b->data + before, '\0',
+                b->length - before);
+            if (nul != 0) b->length = (size_t)(nul - b->data) + 1;
+        }
+    } else if (result == 0)
+        result = append_guest(b, fd, arg_start, arg_end);
+    free(last.data);
+    close(fd);
+    return result;
+}
+
+/* [env_start, env_end): the strings the stack was built with (no
+   LINUXEMU_ variables), as the guest has them now. */
+static int generate_environ(struct procfs_buffer *b)
+{
+    uintptr_t arg_start, arg_end, env_start, env_end, start_stack;
+    int result, fd;
+
+    guest_process_layout(&arg_start, &arg_end, &env_start, &env_end,
+        &start_stack);
+    if (env_start >= env_end) return 0;
+    fd = open_own("as");
+    if (fd < 0) return -(int)linux_errno_number(errno);
+    result = append_guest(b, fd, env_start, env_end);
+    close(fd);
+    return result;
+}
+
+/* The guest threads, and the one a row is about (procfs_tid()). */
+struct thread_scan {
+    int32_t want;
+    unsigned count;
+    int found;
+    pthread_t host;
+    char name[16];
+};
+
+static void scan_visit(int32_t tid, const char *name, pthread_t host,
+    void *argument)
+{
+    struct thread_scan *scan = argument;
+    ++scan->count;
+    if (tid != scan->want) return;
+    scan->found = 1;
+    scan->host = host;
+    memset(scan->name, 0, sizeof(scan->name));
+    strncpy(scan->name, name, sizeof(scan->name) - 1);
+}
+
+static void scan_threads(struct thread_scan *scan)
+{
+    memset(scan, 0, sizeof(*scan));
+    scan->want = procfs_tid();
+    guest_thread_for_each(scan_visit, scan);
+}
+
+/* Everything the status, stat and statm of procfs_tid() need. */
+struct self_sample {
+    struct thread_scan thread;
+    char state;                 /* R S T Z */
+    int have_info, have_status;
+    debug_process_t info;       /* DCMD_PROC_INFO */
+    debug_thread_t status;      /* DCMD_PROC_TIDSTATUS of the thread */
+    uint64_t vm_bytes;          /* MAPINFO total, 0 if unknown */
+    uint64_t resident_pages;    /* vmstat map_size, 0 if unknown */
+};
+
+/* The sum of the DCMD_PROC_MAPINFO segment sizes, or 0. */
+static uint64_t mapped_bytes(int fd)
+{
+    int count = 0, got = 0, i;
+    procfs_mapinfo *segments;
+    uint64_t total = 0;
+
+    if (devctl(fd, DCMD_PROC_MAPINFO, 0, 0, &count) != EOK || count <= 0)
+        return 0;
+    count += 16;    /* room for mappings made meanwhile */
+    segments = malloc((size_t)count * sizeof(*segments));
+    if (segments == 0) return 0;
+    if (devctl(fd, DCMD_PROC_MAPINFO, segments,
+            (size_t)count * sizeof(*segments), &got) == EOK) {
+        if (got > count) got = count;
+        for (i = 0; i < got; ++i) total += segments[i].size;
+    }
+    free(segments);
+    return total;
+}
+
+/* vmstat's "as_stats.map_size=0x<pages> (...)", or 0. */
+static uint64_t resident_pages(void)
+{
+    char text[4096];
+    size_t used = 0;
+    const char *at;
+    int fd = open_own("vmstat");
+
+    if (fd < 0) return 0;
+    for (;;) {
+        ssize_t count = read(fd, text + used, sizeof(text) - 1 - used);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        used += (size_t)count;
+        if (used == sizeof(text) - 1) break;
+    }
+    close(fd);
+    text[used] = '\0';
+    at = strstr(text, "as_stats.map_size=");
+    if (at == 0) return 0;
+    return strtoull(at + strlen("as_stats.map_size="), 0, 0);
+}
+
+/* QNX thread state to Linux's letter: running or ready is R, stopped T,
+   dead Z, and every blocked state S (never D). */
+static char state_letter(int state)
+{
+    switch (state) {
+    case STATE_RUNNING:
+    case STATE_READY: return 'R';
+    case STATE_STOPPED: return 'T';
+    case STATE_DEAD: return 'Z';
+    default: return 'S';
+    }
+}
+
+/* Fills *s; -ESRCH when procfs_tid() isn't a guest thread now. */
+static int sample_self(struct self_sample *s, int memory)
+{
+    int fd;
+
+    memset(s, 0, sizeof(*s));
+    scan_threads(&s->thread);
+    if (!s->thread.found) return -ESRCH;
+    fd = open_own("as");
+    if (fd >= 0) {
+        s->have_info = devctl(fd, DCMD_PROC_INFO, &s->info, sizeof(s->info),
+            0) == EOK;
+        s->status.tid = s->thread.host;
+        s->have_status = devctl(fd, DCMD_PROC_TIDSTATUS, &s->status,
+            sizeof(s->status), 0) == EOK && s->status.tid == s->thread.host;
+        if (memory) s->vm_bytes = mapped_bytes(fd);
+        close(fd);
+    }
+    if (memory) s->resident_pages = resident_pages();
+    /* The caller is running; QNX would show it blocked on this very
+       request to procfs. */
+    if (s->thread.want == guest_thread_tid()) s->state = 'R';
+    else s->state = s->have_status ? state_letter(s->status.state) : 'Z';
+    return 0;
+}
+
+/* Linux's pid field of the row: the pid for the main thread, else the
+   tid. */
+static int32_t shown_pid(void)
+{
+    return procfs_tid() == guest_thread_main_tid() ? procfs_pid() :
+        procfs_tid();
+}
+
+static uint64_t page_bytes(void)
+{
+    long page = runtime_page_size();
+    return page > 0 ? (uint64_t)page : 4096u;
+}
+
+/* Linux's VmExe/statm text: the code range rounded out to pages. */
+static uint64_t code_pages(void)
+{
+    uintptr_t start, end;
+    uint64_t page = page_bytes();
+    guest_process_code(&start, &end);
+    if (end <= start) return 0;
+    return ((uint64_t)end + page - 1) / page - (uint64_t)start / page;
+}
+
+/* "<name>\n" of procfs_tid()'s thread. */
+static int generate_comm(struct procfs_buffer *b)
+{
+    struct thread_scan scan;
+    scan_threads(&scan);
+    if (!scan.found) return -ESRCH;
+    return procfs_printf(b, "%s\n", scan.name);
+}
+
+/* As Linux's comm_write: the first 15 bytes become the name as written (a
+   newline included), and the whole count is consumed. */
+static int32_t write_comm(const char *data, size_t length)
+{
+    char name[16];
+    memset(name, 0, sizeof(name));
+    memcpy(name, data, length < sizeof(name) - 1 ? length : sizeof(name) - 1);
+    if (guest_thread_name_set_tid(procfs_tid(), name) != 0) return -ESRCH;
+    return (int32_t)length;
+}
+
+static int generate_oom_score_adj(struct procfs_buffer *b)
+{
+    return procfs_printf(b, "%d\n", guest_process_oom_adj());
+}
+
+/* As Linux's oom_score_adj_write: at most 12 bytes are read, blanks around
+   the number are dropped, and anything but a decimal in -1000..1000 is
+   EINVAL.  Lowering it below 0 takes CAP_SYS_RESOURCE, which only root
+   has here (EACCES). */
+static int32_t write_oom_score_adj(const char *data, size_t length)
+{
+    char text[13], *start, *end;
+    long value;
+    size_t used = length < sizeof(text) - 1 ? length : sizeof(text) - 1;
+
+    memset(text, 0, sizeof(text));
+    memcpy(text, data, used);
+    start = text;
+    while (*start == ' ' || (*start >= '\t' && *start <= '\r')) ++start;
+    end = start + strlen(start);
+    while (end > start && (end[-1] == ' ' ||
+            (end[-1] >= '\t' && end[-1] <= '\r')))
+        *--end = '\0';
+    if (*start == '\0') return -EINVAL;
+    errno = 0;
+    value = strtol(start, &end, 10);
+    if (errno != 0 || *end != '\0' || value < -1000 || value > 1000)
+        return -EINVAL;
+    if (value < 0 && geteuid() != 0) return -EACCES;
+    guest_process_set_oom_adj((int)value);
+    return (int32_t)used;
+}
+
+static const char *state_name(char state)
+{
+    switch (state) {
+    case 'R': return "R (running)";
+    case 'T': return "T (stopped)";
+    case 'Z': return "Z (zombie)";
+    default: return "S (sleeping)";
+    }
+}
+
+static unsigned popcount64(uint64_t value)
+{
+    unsigned count = 0;
+    for (; value != 0; value &= value - 1) ++count;
+    return count;
+}
+
+static uint64_t words64(const uint32_t words[2])
+{
+    return (uint64_t)words[0] | ((uint64_t)words[1] << 32);
+}
+
+/* Cpus_allowed (Linux's %*pb: 32-bit chunks, most significant first,
+   comma-separated, the first as wide as its CPUs need) and
+   Cpus_allowed_list (ranges), for the calling thread. */
+static int cpus_allowed(struct procfs_buffer *b)
+{
+    uint32_t words[8] = { 0 };
+    unsigned cpus = _syspage_ptr->num_cpu, chunks, i, cpu, first;
+    int result = 0, any = 0;
+
+    if (cpus > 8 * 32) cpus = 8 * 32;
+    (void)linux_resource_cpus_allowed(words, 8);
+    chunks = cpus == 0 ? 1 : (cpus + 31) / 32;
+    result = procfs_printf(b, "Cpus_allowed:\t");
+    for (i = chunks; result == 0 && i != 0; --i) {
+        unsigned bits = i == chunks && cpus % 32 != 0 ? cpus % 32 : 32;
+        uint32_t word = bits == 32 ? words[i - 1] :
+            words[i - 1] & ((1u << bits) - 1u);
+        result = procfs_printf(b, "%s%0*x", i == chunks ? "" : ",",
+            (int)(i == chunks ? (bits + 3) / 4 : 8), (unsigned)word);
+    }
+    if (result == 0) result = procfs_printf(b, "\nCpus_allowed_list:\t");
+    for (cpu = 0; result == 0 && cpu < cpus; ++cpu) {
+        if ((words[cpu / 32] & (1u << (cpu % 32))) == 0) continue;
+        first = cpu;
+        while (cpu + 1 < cpus &&
+                (words[(cpu + 1) / 32] & (1u << ((cpu + 1) % 32))) != 0)
+            ++cpu;
+        result = cpu == first ?
+            procfs_printf(b, "%s%u", any ? "," : "", first) :
+            procfs_printf(b, "%s%u-%u", any ? "," : "", first, cpu);
+        any = 1;
+    }
+    return result == 0 ? procfs_printf(b, "\n") : result;
+}
+
+/* Linux 5.15's status, in the pinned key order.  No source, so 0: Ngid,
+   TracerPid, FDSize, VmPeak, VmLck, VmPin, VmHWM, RssShmem, VmData, VmStk,
+   VmLib, VmPTE, VmSwap, the SigQ limit, every Cap set (Linuxemu reports
+   no capabilities), Seccomp (never enabled) and the context switches. */
+static int generate_status(struct procfs_buffer *b)
+{
+    struct self_sample s;
+    uint64_t kb = page_bytes() / 1024u, rss_kb, anon_kb, file_kb;
+    uint32_t pending[2] = { 0, 0 }, blocked[2] = { 0, 0 };
+    uint32_t shared[2], ignored[2], caught[2];
+    const char *c;
+    uid_t euid = geteuid();
+    gid_t egid = getegid();
+    int result = sample_self(&s, 1), count, i;
+    gid_t groups[NGROUPS_MAX];
+
+    if (result != 0) return result;
+    rss_kb = s.resident_pages * kb;
+    anon_kb = s.have_info ? s.info.private_mem / 1024u : 0;
+    file_kb = rss_kb > anon_kb ? rss_kb - anon_kb : 0;
+    (void)guest_thread_signal_words(s.thread.want, pending, blocked);
+    guest_process_pending_mask(shared, 1);
+    guest_signal_ignored_mask(ignored);
+    guest_signal_handled_mask(caught);
+
+    /* Name, escaped as Linux escapes it here: newline and backslash. */
+    result = procfs_printf(b, "Name:\t");
+    for (c = s.thread.name; result == 0 && *c != '\0'; ++c)
+        result = *c == '\n' ? procfs_printf(b, "\\n") :
+            *c == '\\' ? procfs_printf(b, "\\\\") : procfs_printf(b, "%c", *c);
+    if (result == 0)
+        result = procfs_printf(b,
+            "\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\n"
+            "TracerPid:\t0\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n"
+            "FDSize:\t0\nGroups:\t",
+            state_name(s.state), (int)procfs_pid(), (int)shown_pid(),
+            (int)getppid(), (unsigned)getuid(), (unsigned)euid,
+            (unsigned)(s.have_info ? s.info.suid : euid), (unsigned)euid,
+            (unsigned)getgid(), (unsigned)egid,
+            (unsigned)(s.have_info ? s.info.sgid : egid), (unsigned)egid);
+    count = getgroups(NGROUPS_MAX, groups);
+    for (i = 0; result == 0 && i < count; ++i)
+        result = procfs_printf(b, "%s%u", i == 0 ? "" : " ",
+            (unsigned)groups[i]);
+    if (result == 0)
+        result = procfs_printf(b, " \n"
+            "VmPeak:\t%8u kB\nVmSize:\t%8llu kB\nVmLck:\t%8u kB\n"
+            "VmPin:\t%8u kB\nVmHWM:\t%8u kB\nVmRSS:\t%8llu kB\n"
+            "RssAnon:\t%8llu kB\nRssFile:\t%8llu kB\nRssShmem:\t%8u kB\n"
+            "VmData:\t%8u kB\nVmStk:\t%8u kB\nVmExe:\t%8llu kB\n"
+            "VmLib:\t%8u kB\nVmPTE:\t%8u kB\nVmSwap:\t%8u kB\n",
+            0u, (unsigned long long)(s.vm_bytes / 1024u), 0u, 0u, 0u,
+            (unsigned long long)rss_kb, (unsigned long long)anon_kb,
+            (unsigned long long)file_kb, 0u, 0u, 0u,
+            (unsigned long long)(code_pages() * kb), 0u, 0u, 0u);
+    if (result == 0)
+        result = procfs_printf(b,
+            "Threads:\t%u\nSigQ:\t%u/0\nSigPnd:\t%016llx\nShdPnd:\t%016llx\n"
+            "SigBlk:\t%016llx\nSigIgn:\t%016llx\nSigCgt:\t%016llx\n"
+            "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\n"
+            "CapBnd:\t%016llx\nCapAmb:\t%016llx\nNoNewPrivs:\t%d\n"
+            "Seccomp:\t0\n",
+            s.thread.count,
+            popcount64(words64(pending)) + popcount64(words64(shared)),
+            (unsigned long long)words64(pending),
+            (unsigned long long)words64(shared),
+            (unsigned long long)words64(blocked),
+            (unsigned long long)words64(ignored),
+            (unsigned long long)words64(caught), 0ull, 0ull, 0ull, 0ull,
+            0ull, guest_process_no_new_privs());
+    if (result == 0) result = cpus_allowed(b);
+    if (result == 0)
+        result = procfs_printf(b, "voluntary_ctxt_switches:\t0\n"
+            "nonvoluntary_ctxt_switches:\t0\n");
+    return result;
+}
+
+/* Hundredths of a second, as Linux's USER_HZ clock ticks. */
+static unsigned long long ticks(uint64_t nanoseconds)
+{
+    return (unsigned long long)(nanoseconds / 10000000u);
+}
+
+/* Ticks since boot of a QNX start time (realtime nanoseconds), 0 if it
+   is before the boot time. */
+static unsigned long long boot_ticks(uint64_t start)
+{
+    uint64_t boot = (uint64_t)SYSPAGE_ENTRY(qtime)->boot_time * 1000000000u;
+    return start > boot ? ticks(start - boot) : 0;
+}
+
+/* Linux 5.15's 52 stat fields.  whole: the process's CPU and start time;
+   otherwise (task/<tid>) the thread's, its CPU time all as utime (QNX
+   gives one figure).  No source, so 0: tty_nr, tpgid, flags, the fault
+   counts, cutime, cstime, itrealvalue, rsslim, kstkesp, kstkeip, the
+   obsolete signal fields, wchan, nswap, cnswap, exit_signal, processor,
+   rt_priority, policy, the blkio and guest times, start_data, end_data,
+   start_brk and exit_code. */
+static int generate_stat_of(struct procfs_buffer *b, int whole)
+{
+    struct self_sample s;
+    uintptr_t arg_start, arg_end, env_start, env_end, start_stack;
+    uintptr_t start_code, end_code;
+    unsigned long long utime = 0, stime = 0, start = 0;
+    int nice = guest_process_nice();
+    int result = sample_self(&s, 1);
+
+    if (result != 0) return result;
+    guest_process_layout(&arg_start, &arg_end, &env_start, &env_end,
+        &start_stack);
+    guest_process_code(&start_code, &end_code);
+    if (whole && s.have_info) {
+        utime = ticks(s.info.utime);
+        stime = ticks(s.info.stime);
+        start = boot_ticks(s.info.start_time);
+    } else if (!whole && s.have_status) {
+        utime = ticks(s.status.sutime);
+        start = boot_ticks(s.status.start_time);
+    }
+    return procfs_printf(b,
+        "%d (%s) %c %d %d %d 0 0 0 0 0 0 0 %llu %llu 0 0 %d %d %u 0 %llu "
+        "%llu %llu 0 %lu %lu %lu 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "
+        "%lu %lu %lu %lu 0\n",
+        (int)shown_pid(), s.thread.name, s.state, (int)getppid(),
+        (int)getpgid(0), (int)getsid(0), utime, stime, 20 + nice, nice,
+        s.thread.count, start, (unsigned long long)s.vm_bytes,
+        (unsigned long long)s.resident_pages, (unsigned long)start_code,
+        (unsigned long)end_code, (unsigned long)start_stack,
+        (unsigned long)arg_start, (unsigned long)arg_end,
+        (unsigned long)env_start, (unsigned long)env_end);
+}
+
+static int generate_stat_process(struct procfs_buffer *b)
+{
+    return generate_stat_of(b, 1);
+}
+
+static int generate_stat_task(struct procfs_buffer *b)
+{
+    return generate_stat_of(b, 0);
+}
+
+/* size resident shared text lib data dt, in pages: shared is RssFile;
+   lib and dt are always 0 on Linux; data has no source (0). */
+static int generate_statm(struct procfs_buffer *b)
+{
+    struct self_sample s;
+    uint64_t page = page_bytes(), anon_pages, shared;
+    int result = sample_self(&s, 1);
+
+    if (result != 0) return result;
+    anon_pages = s.have_info ? s.info.private_mem / page : 0;
+    shared = s.resident_pages > anon_pages ? s.resident_pages - anon_pages :
+        0;
+    return procfs_printf(b, "%llu %llu %llu %llu 0 0 0\n",
+        (unsigned long long)(s.vm_bytes / page),
+        (unsigned long long)s.resident_pages, (unsigned long long)shared,
+        (unsigned long long)code_pages());
+}
+
 const struct procfs_file procfs_files[] = {
-    { "/proc/cpuinfo", generate_cpuinfo, 0, PROCFS_FILE },
-    { "/proc/loadavg", generate_loadavg, 0, PROCFS_FILE },
-    { "/proc/meminfo", generate_meminfo, 0, PROCFS_FILE },
-    { "/proc/mounts", generate_mounts, 0, PROCFS_FILE },
-    { "/proc/stat", generate_stat, 0, PROCFS_FILE },
-    { "/proc/sys/kernel/pid_max", generate_pid_max, 0, PROCFS_FILE },
-    { "/proc/sys/kernel/random/uuid", generate_uuid, 0, PROCFS_FILE },
+    { "/proc/cpuinfo", generate_cpuinfo, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/loadavg", generate_loadavg, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/meminfo", generate_meminfo, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/mounts", generate_mounts, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/stat", generate_stat, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/sys/kernel/pid_max", generate_pid_max, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/sys/kernel/random/uuid", generate_uuid, 0, PROCFS_FILE, 0, 0 },
     { "/proc/sys/vm/overcommit_memory", generate_overcommit, 0,
-        PROCFS_FILE },
-    { "/proc/uptime", generate_uptime, 0, PROCFS_FILE },
-    { "/proc/version", generate_version, 0, PROCFS_FILE },
-    { "/proc/self", generate_link_self, 0, PROCFS_SYMLINK },
-    { "/proc/thread-self", generate_link_thread_self, 0, PROCFS_SYMLINK },
-    { "/proc/%p/cwd", generate_link_cwd, 0, PROCFS_SYMLINK },
-    { "/proc/%p/exe", generate_link_exe, 0, PROCFS_SYMLINK },
-    { "/proc/%p/task/%t/cwd", generate_link_cwd, 0, PROCFS_SYMLINK },
-    { "/proc/%p/task/%t/exe", generate_link_exe, 0, PROCFS_SYMLINK },
+        PROCFS_FILE, 0, 0 },
+    { "/proc/uptime", generate_uptime, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/version", generate_version, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/self", generate_link_self, 0, PROCFS_SYMLINK, 0, 0 },
+    { "/proc/thread-self", generate_link_thread_self, 0,
+        PROCFS_SYMLINK, 0, 0 },
+    { "/proc/%p/cmdline", generate_cmdline, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/%p/comm", generate_comm, 0, PROCFS_FILE, 0644, write_comm },
+    { "/proc/%p/cwd", generate_link_cwd, 0, PROCFS_SYMLINK, 0, 0 },
+    { "/proc/%p/environ", generate_environ, 0, PROCFS_FILE, 0400, 0 },
+    { "/proc/%p/exe", generate_link_exe, 0, PROCFS_SYMLINK, 0, 0 },
+    { "/proc/%p/oom_score_adj", generate_oom_score_adj, 0, PROCFS_FILE, 0644,
+        write_oom_score_adj },
+    { "/proc/%p/stat", generate_stat_process, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/%p/statm", generate_statm, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/%p/status", generate_status, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/%p/task/%t/cmdline", generate_cmdline, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/%p/task/%t/comm", generate_comm, 0, PROCFS_FILE, 0644,
+        write_comm },
+    { "/proc/%p/task/%t/cwd", generate_link_cwd, 0, PROCFS_SYMLINK, 0, 0 },
+    { "/proc/%p/task/%t/environ", generate_environ, 0, PROCFS_FILE, 0400,
+        0 },
+    { "/proc/%p/task/%t/exe", generate_link_exe, 0, PROCFS_SYMLINK, 0, 0 },
+    { "/proc/%p/task/%t/oom_score_adj", generate_oom_score_adj, 0,
+        PROCFS_FILE, 0644, write_oom_score_adj },
+    { "/proc/%p/task/%t/stat", generate_stat_task, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/%p/task/%t/statm", generate_statm, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/%p/task/%t/status", generate_status, 0, PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/battery/capacity", generate_battery_capacity,
-        battery_capacity_present, PROCFS_FILE },
+        battery_capacity_present, PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/battery/charge_full_design",
         generate_battery_charge_full_design,
-        battery_charge_full_design_present, PROCFS_FILE },
+        battery_charge_full_design_present, PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/battery/current_now",
-        generate_battery_current_now, battery_current_now_present, PROCFS_FILE },
+        generate_battery_current_now, battery_current_now_present,
+        PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/battery/cycle_count",
-        generate_battery_cycle_count, battery_cycle_count_present, PROCFS_FILE },
+        generate_battery_cycle_count, battery_cycle_count_present,
+        PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/battery/health", generate_battery_health,
-        battery_health_present, PROCFS_FILE },
+        battery_health_present, PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/battery/present", generate_battery_present,
-        battery_present_present, PROCFS_FILE },
+        battery_present_present, PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/battery/status", generate_battery_status,
-        battery_status_present, PROCFS_FILE },
+        battery_status_present, PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/battery/technology",
-        generate_battery_technology, battery_technology_present, PROCFS_FILE },
+        generate_battery_technology, battery_technology_present,
+        PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/battery/temp", generate_battery_temp,
-        battery_temp_present, PROCFS_FILE },
+        battery_temp_present, PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/battery/type", generate_battery_type,
-        battery_type_present, PROCFS_FILE },
+        battery_type_present, PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/battery/uevent", generate_battery_uevent,
-        battery_uevent_present, PROCFS_FILE },
+        battery_uevent_present, PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/battery/voltage_now",
-        generate_battery_voltage_now, battery_voltage_now_present, PROCFS_FILE },
+        generate_battery_voltage_now, battery_voltage_now_present,
+        PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/usb/online", generate_usb_online,
-        usb_online_present, PROCFS_FILE },
+        usb_online_present, PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/usb/type", generate_usb_type,
-        usb_type_present, PROCFS_FILE },
+        usb_type_present, PROCFS_FILE, 0, 0 },
     { "/sys/class/power_supply/usb/uevent", generate_usb_uevent,
-        usb_uevent_present, PROCFS_FILE },
+        usb_uevent_present, PROCFS_FILE, 0, 0 },
     { "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq",
-        generate_cpu_max_freq, cpu_speed_present, PROCFS_FILE },
+        generate_cpu_max_freq, cpu_speed_present, PROCFS_FILE, 0, 0 },
     /* One cpufreq policy per CPU (Krait clocks each core on its own);
        fastfetch reads the CPU line's frequency from here. */
     { "/sys/devices/system/cpu/cpufreq/policy%u/cpuinfo_max_freq",
-        generate_cpu_max_freq, cpu_speed_present, PROCFS_FILE },
+        generate_cpu_max_freq, cpu_speed_present, PROCFS_FILE, 0, 0 },
     { "/sys/devices/system/cpu/online", generate_cpu_range,
-        cpu_range_present, PROCFS_FILE },
+        cpu_range_present, PROCFS_FILE, 0, 0 },
     { "/sys/devices/system/cpu/possible", generate_cpu_range,
-        cpu_range_present, PROCFS_FILE },
+        cpu_range_present, PROCFS_FILE, 0, 0 },
     { "/sys/devices/system/cpu/present", generate_cpu_range,
-        cpu_range_present, PROCFS_FILE },
+        cpu_range_present, PROCFS_FILE, 0, 0 },
     { "/sys/firmware/devicetree/base/model", generate_model, model_present,
-        PROCFS_FILE },
+        PROCFS_FILE, 0, 0 },
 };
 
 const size_t procfs_file_count = sizeof(procfs_files) / sizeof(procfs_files[0]);

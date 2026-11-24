@@ -1816,9 +1816,13 @@ void linux_syscall_dispatch(ucontext_t *context)
             if ((int64_t)offset < 0) { result = -EINVAL; break; }
             offset = 0;
         }
-        /* procfs fds are read-only, as Linux opens them */
+        /* A procfs fd: a writable file (comm, oom_score_adj) takes the
+           write whatever the offset, as Linux's do; any other is EBADF. */
         if (procfs_fd((int)context->uc_mcontext.cpu.gpr[0])) {
-            result = -EBADF;
+            if (!guest_fd_dispatch_write((int)context->uc_mcontext.cpu.gpr[0],
+                    (const void *)context->uc_mcontext.cpu.gpr[1],
+                    (size_t)context->uc_mcontext.cpu.gpr[2], &result))
+                result = -EBADF;
             break;
         }
         result = linux_result(pwrite64((int)context->uc_mcontext.cpu.gpr[0],
@@ -1843,8 +1847,15 @@ void linux_syscall_dispatch(ucontext_t *context)
                 procfs_directory_fd((int)context->uc_mcontext.cpu.gpr[0]))
             result = -EISDIR;
         else if ((number == 362 || number == 393) &&
-                procfs_fd((int)context->uc_mcontext.cpu.gpr[0]))
-            result = -EBADF;
+                procfs_fd((int)context->uc_mcontext.cpu.gpr[0])) {
+            /* A writable procfs file takes it as a write (offset ignored,
+               as Linux's comm and oom_score_adj do); others are EBADF.
+               musl's pwrite is pwritev2. */
+            if (!typed_vector_io((int)context->uc_mcontext.cpu.gpr[0],
+                    (const struct iovec *)context->uc_mcontext.cpu.gpr[1],
+                    (int)context->uc_mcontext.cpu.gpr[2], 1, &result))
+                result = -EBADF;
+        }
         else if (number == 361 || number == 392)
             result = linux_preadv((int)context->uc_mcontext.cpu.gpr[0],
                 (const struct iovec *)context->uc_mcontext.cpu.gpr[1],

@@ -29,6 +29,10 @@ struct guest_auxv {
 
 static long host_page_size;
 static int trace_enabled;
+/* What /proc/<pid>/{cmdline,environ,stat} report (guest_process_layout,
+   guest_process_code). */
+static uintptr_t layout_arg_start, layout_arg_end, layout_env_start,
+    layout_env_end, layout_start_stack, layout_start_code, layout_end_code;
 extern char **environ;
 
 static int guest_environment_entry(const char *value)
@@ -66,6 +70,22 @@ void runtime_initialize(long page_size, int enable_trace)
 }
 
 long runtime_page_size(void) { return host_page_size; }
+
+void guest_process_layout(uintptr_t *arg_start, uintptr_t *arg_end,
+    uintptr_t *env_start, uintptr_t *env_end, uintptr_t *start_stack)
+{
+    *arg_start = layout_arg_start;
+    *arg_end = layout_arg_end;
+    *env_start = layout_env_start;
+    *env_end = layout_env_end;
+    *start_stack = layout_start_stack;
+}
+
+void guest_process_code(uintptr_t *start_code, uintptr_t *end_code)
+{
+    *start_code = layout_start_code;
+    *end_code = layout_end_code;
+}
 int runtime_trace_enabled(void) { return trace_enabled; }
 static int fill_random_bytes(void *buffer, size_t length)
 {
@@ -113,7 +133,7 @@ uintptr_t create_guest_stack(int guest_argc, char **guest_argv,
     struct guest_auxv auxiliary[16];
     unsigned char random_bytes[16];
     uintptr_t random_address;
-    size_t environment_count = 0;
+    size_t environment_count = 0, slot;
     size_t auxiliary_count = 0;
     size_t word_count;
     size_t i;
@@ -145,21 +165,32 @@ uintptr_t create_guest_stack(int guest_argc, char **guest_argv,
     if (argument_addresses == 0 ||
         (environment_count != 0 && environment_addresses == 0)) goto fail;
 
-    environment_count = 0;
-    for (i = 0; environ[i] != 0; ++i) {
+    /* As Linux lays them out: the argv strings in order, then the
+       environment strings in order right above them, so /proc/<pid>/
+       cmdline and environ read them back as one range each.  Pushed from
+       the top down, the last first. */
+    i = 0;
+    while (environ[i] != 0) ++i;
+    layout_env_end = cursor;
+    slot = environment_count;
+    while (i != 0) {
         uintptr_t address;
+        --i;
         if (!guest_environment_entry(environ[i])) continue;
         address = push_bytes(&cursor, lower_bound, environ[i],
             strlen(environ[i]) + 1);
         if (address == 0) goto fail;
-        environment_addresses[environment_count++] = (uint32_t)address;
+        environment_addresses[--slot] = (uint32_t)address;
     }
+    layout_env_start = cursor;
+    layout_arg_end = cursor;
     for (i = (size_t)guest_argc; i != 0; --i) {
         uintptr_t address = push_bytes(&cursor, lower_bound, guest_argv[i - 1],
             strlen(guest_argv[i - 1]) + 1);
         if (address == 0) goto fail;
         argument_addresses[i - 1] = (uint32_t)address;
     }
+    layout_arg_start = cursor;
     if (fill_random_bytes(random_bytes, sizeof(random_bytes)) != 0) goto fail;
     cursor = align_down(cursor, 16);
     random_address = push_bytes(&cursor, lower_bound, random_bytes,
@@ -210,6 +241,9 @@ uintptr_t create_guest_stack(int guest_argc, char **guest_argv,
     }
     *words++ = LINUX_AT_NULL;
     *words++ = 0;
+    layout_start_stack = vector_start;
+    layout_start_code = image->start_code;
+    layout_end_code = image->end_code;
     free(argument_addresses);
     free(environment_addresses);
     return vector_start;

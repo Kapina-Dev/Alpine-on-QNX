@@ -14,6 +14,7 @@
 
 #define LINUX_O_ACCMODE 0x00000003u
 #define LINUX_O_CREAT 0x00000040u
+#define LINUX_O_EXCL 0x00000080u
 #define LINUX_O_TRUNC 0x00000200u
 #define LINUX_O_DIRECTORY 0x00004000u
 #define LINUX_O_CLOEXEC 0x00080000u
@@ -64,6 +65,22 @@ int procfs_printf(struct procfs_buffer *b, const char *format, ...)
             b->capacity = capacity;
         }
     }
+}
+
+int procfs_append(struct procfs_buffer *b, const void *data, size_t length)
+{
+    if (b->capacity - b->length < length) {
+        size_t capacity = b->capacity == 0 ? 256 : b->capacity;
+        char *grown;
+        while (capacity - b->length < length) capacity *= 2;
+        grown = realloc(b->data, capacity);
+        if (grown == 0) return -LINUX_ENOMEM;
+        b->data = grown;
+        b->capacity = capacity;
+    }
+    memcpy(b->data + b->length, data, length);
+    b->length += length;
+    return 0;
 }
 
 /* The placeholder values (linux_procfs.h) of the row being checked or
@@ -202,6 +219,16 @@ static const struct procfs_file *find_file(const char *guest_path)
 {
     struct row_context context;
     return find_file_context(guest_path, &context);
+}
+
+/* The file row at guest_path (present now), under its own scope; or 0. */
+static const struct procfs_file *file_row(const char *guest_path)
+{
+    const struct procfs_file *file;
+    procfs_scope_enter();
+    file = find_file(guest_path);
+    procfs_scope_leave();
+    return file != 0 && file->kind == PROCFS_FILE ? file : 0;
 }
 
 /* Expanding the rows below a directory, for a listing: each placeholder
@@ -458,6 +485,11 @@ static void fill_stat(const char *guest_path, enum node_kind kind,
     out->st_atime = boot;
     out->st_mtime = boot;
     out->st_ctime = boot;
+    if (kind == NODE_FILE) {
+        const struct procfs_file *file = file_row(guest_path);
+        if (file != 0 && file->mode != 0)
+            out->st_mode = S_IFREG | (file->mode & 07777u);
+    }
     if (kind == NODE_SYMLINK) {
         char target[PATH_MAX];
         int length = linux_procfs_symlink_target(guest_path, target,
@@ -488,7 +520,11 @@ int32_t linux_procfs_access(const char *guest_path, uint32_t mode)
     enum node_kind kind = node_kind(guest_path);
     if (kind == NODE_MISSING || kind == NODE_UNDER_FILE)
         return node_error(kind);
-    if ((mode & 2u) != 0) return -LINUX_EACCES;
+    if ((mode & 2u) != 0) {
+        const struct procfs_file *file = kind == NODE_FILE ?
+            file_row(guest_path) : 0;
+        if (file == 0 || file->write == 0) return -LINUX_EACCES;
+    }
     if ((mode & 1u) != 0 && kind != NODE_DIRECTORY) return -LINUX_EACCES;
     return 0;
 }
@@ -535,13 +571,15 @@ int32_t linux_procfs_statfs(const char *guest_path, size_t guest_size,
 }
 
 /* The object's data: is-directory, is-symlink (always with path_only),
-   opened with O_PATH (no reads, no listing), the directory listing (names
-   is one block of NUL-separated names, built at open) with its read
+   opened with O_PATH (no reads, no listing), the Linux access mode it was
+   opened with (0 read, 1 write, 2 both), the directory listing (names is
+   one block of NUL-separated names, built at open) with its read
    position, the inode of ".." and the guest path. */
 struct procfs_data {
     int directory;
     int symlink;
     int path_only;
+    int access;
     char *names;
     size_t count, cursor;
     uint64_t parent_inode;
@@ -664,7 +702,7 @@ static int32_t procfs_read(struct guest_fd_object *object, int fd,
     off_t position;
     ssize_t count;
 
-    if (data->path_only) return -LINUX_EBADF;
+    if (data->path_only || data->access == 1) return -LINUX_EBADF;
     if (data->directory) return -LINUX_EISDIR;
     position = lseek(fd, 0, SEEK_CUR);
     if (position < 0) return host_error();
@@ -676,22 +714,38 @@ static int32_t procfs_read(struct guest_fd_object *object, int fd,
     return count < 0 ? host_error() : (int32_t)count;
 }
 
-/* Opened for reading only, as Linux opens procfs files. */
+/* Only a writable row's file opens for writing; the write goes to its
+   row, with the values its path matched. */
 static int32_t procfs_write(struct guest_fd_object *object, int fd,
     const void *buffer, size_t length)
 {
-    (void)object;
+    struct procfs_data *data = guest_fd_object_data(object);
+    const struct procfs_file *file;
+    struct row_context context;
+    int32_t result;
+
     (void)fd;
-    (void)buffer;
-    (void)length;
-    return -LINUX_EBADF;
+    if (data->path_only || data->directory || data->access == 0)
+        return -LINUX_EBADF;
+    procfs_scope_enter();
+    file = find_file_context(data->path, &context);
+    if (file == 0) result = -LINUX_ENOENT;
+    else if (file->write == 0) result = -LINUX_EBADF;
+    else {
+        current = context;
+        result = file->write(buffer, length);
+    }
+    procfs_scope_leave();
+    return result;
 }
 
 static int procfs_get_status(struct guest_fd_object *object, int fd)
 {
+    struct procfs_data *data = guest_fd_object_data(object);
     int flags = fcntl(fd, F_GETFL);
-    (void)object;
-    return flags < 0 ? flags : (flags & ~O_ACCMODE) | O_RDONLY;
+    int access = data->access == 2 ? O_RDWR :
+        data->access == 1 ? O_WRONLY : O_RDONLY;
+    return flags < 0 ? flags : (flags & ~O_ACCMODE) | access;
 }
 
 static void procfs_release(struct guest_fd_object *object)
@@ -701,23 +755,29 @@ static void procfs_release(struct guest_fd_object *object)
 }
 
 /* Exec record body, like a path's: no hidden fd, then the hex guest path.
-   An O_PATH object's path is preceded by PATH_ONLY_MARK (a guest procfs
-   path always starts with '/').  The shm fd itself survives exec;
+   An O_PATH object's path is preceded by PATH_ONLY_MARK, one opened for
+   writing by WRITE_ONLY_MARK or READ_WRITE_MARK (a guest procfs path
+   always starts with '/').  The shm fd itself survives exec;
    procfs_restore re-attaches the object. */
 #define PATH_ONLY_MARK '\001'
+#define WRITE_ONLY_MARK '\002'
+#define READ_WRITE_MARK '\003'
 
 static int procfs_serialize(struct guest_fd_object *object, int fd,
     char *buffer, size_t size)
 {
     static const char digits[] = "0123456789abcdef";
     struct procfs_data *data = guest_fd_object_data(object);
-    size_t mark = data->path_only ? 1 : 0;
+    char mark_byte = data->path_only ? PATH_ONLY_MARK :
+        data->access == 1 ? WRITE_ONLY_MARK :
+        data->access == 2 ? READ_WRITE_MARK : '\0';
+    size_t mark = mark_byte != '\0' ? 1 : 0;
     size_t length = mark + strlen(data->path), i;
     (void)fd;
     if (size < 3 + 2 * length + 1) return -1;
     memcpy(buffer, "-1:", 3);
     for (i = 0; i != length; ++i) {
-        unsigned char byte = i < mark ? (unsigned char)PATH_ONLY_MARK :
+        unsigned char byte = i < mark ? (unsigned char)mark_byte :
             (unsigned char)data->path[i - mark];
         buffer[3 + 2 * i] = digits[byte >> 4];
         buffer[3 + 2 * i + 1] = digits[byte & 15];
@@ -756,7 +816,7 @@ static uint64_t parent_inode(const char *guest_path)
    building a directory's listing unless path_only.  0, or a negative Linux
    errno with fd left to the caller. */
 static int32_t attach_object(int fd, const char *guest_path,
-    enum node_kind kind, int path_only)
+    enum node_kind kind, int path_only, int access)
 {
     int directory = kind == NODE_DIRECTORY;
     size_t path_length = strlen(guest_path);
@@ -770,6 +830,7 @@ static int32_t attach_object(int fd, const char *guest_path,
     data->directory = directory;
     data->symlink = kind == NODE_SYMLINK;
     data->path_only = path_only;
+    data->access = access;
     memcpy(data->path, guest_path, path_length + 1);
     if (directory && !path_only) {
         result = linux_procfs_list(guest_path, &data->names, &data->count);
@@ -786,13 +847,20 @@ static int procfs_restore(int fd, int hidden_fd, int second_hidden_fd,
     const char *guest_path)
 {
     int path_only = guest_path[0] == PATH_ONLY_MARK;
-    enum node_kind kind = node_kind(guest_path + path_only);
+    int access = guest_path[0] == WRITE_ONLY_MARK ? 1 :
+        guest_path[0] == READ_WRITE_MARK ? 2 : 0;
+    const char *path = guest_path + (path_only || access != 0 ? 1 : 0);
+    enum node_kind kind = node_kind(path);
     (void)hidden_fd;
     (void)second_hidden_fd;
     if (kind == NODE_MISSING || kind == NODE_UNDER_FILE ||
             (kind == NODE_SYMLINK && !path_only)) return -1;
-    return attach_object(fd, guest_path + path_only, kind, path_only) == 0 ?
-        0 : -1;
+    if (access != 0) {
+        const struct procfs_file *file = kind == NODE_FILE ?
+            file_row(path) : 0;
+        if (file == 0 || file->write == 0) return -1;
+    }
+    return attach_object(fd, path, kind, path_only, access) == 0 ? 0 : -1;
 }
 
 int linux_procfs_directory_entry(struct guest_fd_object *object,
@@ -853,7 +921,7 @@ int32_t linux_procfs_open(const char *guest_path, uint32_t linux_flags,
     enum node_kind kind = node_kind(guest_path);
     int path_only = (linux_flags & LINUX_O_PATH) != 0;
     uint32_t access_mode;
-    int fd;
+    int fd, access = 0;
     int32_t result;
 
     (void)host_flags;
@@ -888,17 +956,27 @@ int32_t linux_procfs_open(const char *guest_path, uint32_t linux_flags,
     } else if (kind == NODE_DIRECTORY) {
         if (access_mode != 0 || (linux_flags & LINUX_O_CREAT) != 0)
             return -LINUX_EISDIR;
-    } else {
-        if (access_mode != 0 ||
+    } else if (!path_only) {
+        const struct procfs_file *file = file_row(guest_path);
+        if (file != 0 && file->write != 0) {
+            /* A writable file exists: O_CREAT|O_EXCL is EEXIST, and plain
+               O_CREAT or O_TRUNC (a shell's "> file") change nothing. */
+            if ((linux_flags & (LINUX_O_CREAT | LINUX_O_EXCL)) ==
+                    (LINUX_O_CREAT | LINUX_O_EXCL))
+                return -LINUX_EEXIST;
+            access = access_mode == 1 ? 1 : access_mode == 0 ? 0 : 2;
+        } else if (access_mode != 0 ||
                 (linux_flags & (LINUX_O_CREAT | LINUX_O_TRUNC)) != 0)
             return -LINUX_EACCES;
         if ((linux_flags & LINUX_O_DIRECTORY) != 0) return -LINUX_ENOTDIR;
-    }
+    } else if ((linux_flags & LINUX_O_DIRECTORY) != 0)
+        return -LINUX_ENOTDIR;
     fd = guest_fd_admit(guest_fd_unnamed_shm("/linuxemu-procfs-", 0));
     if (fd < 0) return host_error();
-    result = kind == NODE_DIRECTORY || path_only ? 0 :
+    result = kind == NODE_DIRECTORY || path_only || access == 1 ? 0 :
         regenerate(guest_path, fd);
-    if (result == 0) result = attach_object(fd, guest_path, kind, path_only);
+    if (result == 0)
+        result = attach_object(fd, guest_path, kind, path_only, access);
     if (result == 0 && lseek(fd, 0, SEEK_SET) != 0) result = host_error();
     /* shm_open leaves FD_CLOEXEC set (and QNX's F_SETFD returns the old
        flags, not 0), so set or clear it as the guest asked. */
@@ -945,7 +1023,7 @@ int linux_procfs_path_only(int fd)
     int path_only;
     if (object == 0) return 0;
     data = guest_fd_object_data(object);
-    path_only = data->path_only;
+    path_only = data->path_only || data->access == 1;
     guest_fd_put(object);
     return path_only;
 }
@@ -958,7 +1036,7 @@ void linux_procfs_refresh(int fd)
     data = guest_fd_object_data(object);
     /* A failed generation leaves the previous text; the read reports
        nothing different from a read of the old contents. */
-    if (!data->directory && !data->path_only)
+    if (!data->directory && !data->path_only && data->access != 1)
         (void)regenerate(data->path, fd);
     guest_fd_put(object);
 }

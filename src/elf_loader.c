@@ -284,6 +284,20 @@ static int load_elf_object(const char *path, uintptr_t dynamic_bias,
     object->program_header_size = elf_header.e_phentsize;
     object->program_header_count = elf_header.e_phnum;
     object->data_end = data_end;
+    /* Linux's start_code/end_code: over the executable PT_LOAD segments,
+       the lowest p_vaddr and the highest p_vaddr + p_filesz. */
+    for (i = 0; i < elf_header.e_phnum; ++i) {
+        Elf32_Phdr *header = &program_headers[i];
+        uintptr_t start, end;
+        if (header->p_type != PT_LOAD || header->p_memsz == 0 ||
+                (header->p_flags & PF_X) == 0)
+            continue;
+        start = load_bias + header->p_vaddr;
+        end = start + header->p_filesz;
+        if (object->code_end == 0 || start < object->code_start)
+            object->code_start = start;
+        if (end > object->code_end) object->code_end = end;
+    }
     for (i = 0; i < elf_header.e_phnum; ++i) {
         Elf32_Phdr *header = &program_headers[i];
         Elf32_Off delta;
@@ -321,6 +335,8 @@ int load_guest_image(const char *path, struct guest_image *image)
     image->program_header_size = main_object.program_header_size;
     image->program_header_count = main_object.program_header_count;
     image->initial_brk = main_object.data_end;
+    image->start_code = main_object.code_start;
+    image->end_code = main_object.code_end;
 
     if (interpreter[0] != '\0') {
         if (guest_path_resolve(interpreter, 0, interpreter_path,

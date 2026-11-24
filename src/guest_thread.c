@@ -576,9 +576,9 @@ int guest_thread_take_pending_mask(const uint32_t mask[2],
     return take_thread(current_thread(), mask, information, 0);
 }
 
-void guest_thread_pending_mask(uint32_t words[2])
+static void thread_pending_words(struct guest_thread_state *state,
+    uint32_t words[2])
 {
-    struct guest_thread_state *state = current_thread();
     int index;
     words[0] = words[1] = 0;
     if (state == 0) return;
@@ -586,6 +586,28 @@ void guest_thread_pending_mask(uint32_t words[2])
     for (index = 0; index < REALTIME_SIGNALS; ++index)
         if (state->realtime_head[index] != state->realtime_tail[index])
             mask_add(words, LINUX_FIRST_REALTIME_SIGNAL + index);
+}
+
+void guest_thread_pending_mask(uint32_t words[2])
+{
+    thread_pending_words(current_thread(), words);
+}
+
+int guest_thread_signal_words(int32_t tid, uint32_t pending[2],
+    uint32_t blocked[2])
+{
+    struct guest_thread_state *state;
+    int result = -1;
+    pthread_mutex_lock(&thread_registry_lock);
+    for (state = thread_registry; state != 0; state = state->next) {
+        if (state->tid != tid) continue;
+        thread_pending_words(state, pending);
+        memcpy(blocked, state->signal_mask, sizeof(state->signal_mask));
+        result = 0;
+        break;
+    }
+    pthread_mutex_unlock(&thread_registry_lock);
+    return result;
 }
 
 /*
@@ -1097,6 +1119,22 @@ void guest_thread_name_set(const char *name)
     if (state == 0) return;
     strncpy(state->name, name, sizeof(state->name) - 1);
     state->name[sizeof(state->name) - 1] = '\0';
+}
+
+int guest_thread_name_set_tid(int32_t tid, const char *name)
+{
+    struct guest_thread_state *state;
+    int result = -1;
+    pthread_mutex_lock(&thread_registry_lock);
+    for (state = thread_registry; state != 0; state = state->next) {
+        if (state->tid != tid) continue;
+        memset(state->name, 0, sizeof(state->name));
+        strncpy(state->name, name, sizeof(state->name) - 1);
+        result = 0;
+        break;
+    }
+    pthread_mutex_unlock(&thread_registry_lock);
+    return result;
 }
 
 void guest_thread_name_get(char name[16])

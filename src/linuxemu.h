@@ -33,6 +33,7 @@ struct guest_image {
     uint32_t program_header_size;
     uint32_t program_header_count;
     uintptr_t initial_brk;
+    uintptr_t start_code, end_code;   /* the main object's, as Linux's */
 };
 
 struct elf_object {
@@ -42,6 +43,7 @@ struct elf_object {
     uint32_t program_header_size;
     uint32_t program_header_count;
     uintptr_t data_end;
+    uintptr_t code_start, code_end;   /* PF_X PT_LOAD range, 0 if none */
 };
 
 uintptr_t align_down(uintptr_t value, uintptr_t alignment);
@@ -166,6 +168,21 @@ int guest_process_no_new_privs(void);
 void guest_process_set_no_new_privs(void);
 int guest_process_nice(void);
 void guest_process_set_nice(int nice);
+/* /proc/<pid>/oom_score_adj: per process, -1000..1000, default 0.  Kept
+   across fork and, through LINUXEMU_GUEST_OOM_ADJ, across execve.  QNX has
+   no OOM killer it could steer. */
+int guest_process_oom_adj(void);
+void guest_process_set_oom_adj(int adjust);
+/* The guest addresses create_guest_stack recorded, as Linux's mm fields:
+   the argv strings [arg_start, arg_end), the environment strings
+   [env_start, env_end) right above them, and start_stack (the initial
+   stack pointer, at argc).  All 0 before the stack is built. */
+void guest_process_layout(uintptr_t *arg_start, uintptr_t *arg_end,
+    uintptr_t *env_start, uintptr_t *env_end, uintptr_t *start_stack);
+/* The main image's code range, as Linux's start_code/end_code: the lowest
+   p_vaddr and highest p_vaddr + p_filesz of its PF_X PT_LOAD segments, plus
+   the load bias.  0 and 0 before the image is loaded. */
+void guest_process_code(uintptr_t *start_code, uintptr_t *end_code);
 const char *guest_process_initial_name(const char *loaded_path);
 void guest_process_record_executable(const char *loaded_path);
 const char *guest_process_executable(void);
@@ -241,6 +258,8 @@ int32_t guest_signal_queue_process(pid_t process, int linux_signal,
     const void *guest_information, uint32_t number, const uint32_t *args);
 /* Linux signals that have a guest handler (action above SIG_IGN). */
 void guest_signal_handled_mask(uint32_t words[2]);
+/* Linux signals whose action is SIG_IGN. */
+void guest_signal_ignored_mask(uint32_t words[2]);
 /* Linux signals whose delivery acts: a guest handler, or a default that
    ends or stops the process (not ignored ones). */
 void guest_signal_acting_mask(uint32_t words[2]);
@@ -307,6 +326,10 @@ int32_t linux_resource_syscall(uint32_t number, uint32_t args[6]);
 int linux_resource_memory(uint64_t *total, uint64_t *free_bytes);
 void linux_resource_note_exec(const uint32_t args[6]);
 void linux_resource_after_fork(void);
+/* The calling thread's CPU affinity as sched_getaffinity gives it: fills
+   up to capacity 32-bit words and returns how many describe the CPUs, or 0
+   when QNX gives no answer. */
+unsigned linux_resource_cpus_allowed(uint32_t *words, unsigned capacity);
 int32_t linux_ioctl(int fd, uint32_t request, void *guest_argument);
 int32_t linux_socket_syscall(uint32_t number, uint32_t arguments[6]);
 /* 1 when fd is a host AF_UNIX socket, the only kind that gets async I/O
@@ -332,6 +355,13 @@ void guest_thread_for_each(void (*visit)(int32_t tid, const char *name,
     pthread_t host, void *context), void *context);
 void guest_thread_name_set(const char *name);
 void guest_thread_name_get(char name[16]);
+/* Sets the name of guest thread tid (a /proc/<pid>/task/<tid>/comm
+   write): 0, or -1 when no such thread exists. */
+int guest_thread_name_set_tid(int32_t tid, const char *name);
+/* Guest thread tid's pending signals (its own queue) and blocked mask:
+   0, or -1 when no such thread exists. */
+int guest_thread_signal_words(int32_t tid, uint32_t pending[2],
+    uint32_t blocked[2]);
 int32_t guest_thread_set_tid_address(uint32_t *address);
 int guest_thread_defer_active_stack_unmap(uintptr_t address, size_t length);
 void guest_thread_after_fork(void);
