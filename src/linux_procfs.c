@@ -62,44 +62,126 @@ int procfs_printf(struct procfs_buffer *b, const char *format, ...)
     }
 }
 
-static const struct procfs_file *find_file(const char *guest_path)
+static __thread unsigned current_index;
+
+unsigned procfs_index(void)
+{
+    return current_index;
+}
+
+/* A table row's path for CPU k: the "%u" row expands for k < num_cpu, any
+   other row is its own single path. */
+typedef int (*path_visitor)(const struct procfs_file *file, unsigned k,
+    const char *path, void *context);
+
+static int for_each_path(path_visitor visit, void *context)
 {
     size_t i;
-    for (i = 0; i != procfs_file_count; ++i)
-        if (strcmp(procfs_files[i].path, guest_path) == 0)
-            return &procfs_files[i];
+    for (i = 0; i != procfs_file_count; ++i) {
+        const struct procfs_file *file = &procfs_files[i];
+        const char *mark = strstr(file->path, "%u");
+        unsigned k, count = mark ? _syspage_ptr->num_cpu : 1;
+        for (k = 0; k != count; ++k) {
+            char expanded[PATH_MAX];
+            const char *path = file->path;
+            int result;
+            if (mark) {
+                snprintf(expanded, sizeof(expanded), "%.*s%u%s",
+                    (int)(mark - file->path), file->path, k, mark + 2);
+                path = expanded;
+            }
+            result = visit(file, k, path, context);
+            if (result != 0) return result;
+        }
+    }
     return 0;
 }
 
-/* A proper prefix of a listed file's path, ending at a '/'. */
+static int row_present(const struct procfs_file *file, unsigned k)
+{
+    current_index = k;
+    return file->present == 0 || file->present() != 0;
+}
+
+struct find_context {
+    const char *wanted;
+    const struct procfs_file *file;
+    unsigned index;
+};
+
+static int find_visit(const struct procfs_file *file, unsigned k,
+    const char *path, void *context)
+{
+    struct find_context *find = context;
+    if (strcmp(path, find->wanted) != 0 || !row_present(file, k)) return 0;
+    find->file = file;
+    find->index = k;
+    return 1;
+}
+
+static const struct procfs_file *find_file_index(const char *guest_path,
+    unsigned *index)
+{
+    struct find_context find = { guest_path, 0, 0 };
+    for_each_path(find_visit, &find);
+    if (index != 0) *index = find.index;
+    return find.file;
+}
+
+static const struct procfs_file *find_file(const char *guest_path)
+{
+    return find_file_index(guest_path, 0);
+}
+
+struct prefix_context {
+    const char *directory;
+    size_t length;
+};
+
+static int prefix_visit(const struct procfs_file *file, unsigned k,
+    const char *path, void *context)
+{
+    struct prefix_context *prefix = context;
+    if (strncmp(path, prefix->directory, prefix->length) != 0 ||
+            path[prefix->length] != '/')
+        return 0;
+    return row_present(file, k);
+}
+
+/* A proper prefix of the path of a file that exists now, ending at a '/';
+   or power_supply, which stays (empty) when its sources can't be read. */
 static int directory_of_files(const char *guest_path)
 {
-    size_t length = strlen(guest_path), i;
-    for (i = 0; i != procfs_file_count; ++i)
-        if (strncmp(procfs_files[i].path, guest_path, length) == 0 &&
-                procfs_files[i].path[length] == '/')
-            return 1;
-    return 0;
+    struct prefix_context prefix = { guest_path, strlen(guest_path) };
+    if (strcmp(guest_path, "/sys/class/power_supply") == 0) return 1;
+    return for_each_path(prefix_visit, &prefix);
 }
 
 static enum node_kind node_kind(const char *guest_path)
 {
     char prefix[PATH_MAX];
     size_t length = strlen(guest_path), cut;
+    enum node_kind kind = NODE_MISSING;
 
-    if (find_file(guest_path) != 0) return NODE_FILE;
-    if (strcmp(guest_path, "/proc") == 0 || strcmp(guest_path, "/sys") == 0 ||
-            directory_of_files(guest_path))
-        return NODE_DIRECTORY;
-    if (length >= sizeof(prefix)) return NODE_MISSING;
-    /* A component below a file is ENOTDIR, as on Linux. */
-    for (cut = length; cut != 0; --cut) {
-        if (guest_path[cut] != '/') continue;
-        memcpy(prefix, guest_path, cut);
-        prefix[cut] = '\0';
-        if (find_file(prefix) != 0) return NODE_UNDER_FILE;
+    procfs_scope_enter();
+    if (find_file(guest_path) != 0) kind = NODE_FILE;
+    else if (strcmp(guest_path, "/proc") == 0 ||
+            strcmp(guest_path, "/sys") == 0 || directory_of_files(guest_path))
+        kind = NODE_DIRECTORY;
+    else if (length < sizeof(prefix)) {
+        /* A component below a file is ENOTDIR, as on Linux. */
+        for (cut = length; cut != 0; --cut) {
+            if (guest_path[cut] != '/') continue;
+            memcpy(prefix, guest_path, cut);
+            prefix[cut] = '\0';
+            if (find_file(prefix) != 0) {
+                kind = NODE_UNDER_FILE;
+                break;
+            }
+        }
     }
-    return NODE_MISSING;
+    procfs_scope_leave();
+    return kind;
 }
 
 static int32_t node_error(enum node_kind kind)
@@ -215,44 +297,63 @@ struct procfs_data {
     char path[];
 };
 
+struct list_context {
+    const char *directory;
+    size_t prefix_length;
+    char *block;
+    size_t used, total;
+};
+
+static int list_visit(const struct procfs_file *file, unsigned k,
+    const char *path, void *context)
+{
+    struct list_context *list = context;
+    const char *child, *cursor;
+    size_t length, seen;
+
+    if (strncmp(path, list->directory, list->prefix_length) != 0 ||
+            path[list->prefix_length] != '/' || !row_present(file, k))
+        return 0;
+    child = path + list->prefix_length + 1;
+    length = strcspn(child, "/");
+    for (cursor = list->block, seen = 0; seen != list->total; ++seen) {
+        if (strlen(cursor) == length && strncmp(cursor, child, length) == 0)
+            return 0;
+        cursor += strlen(cursor) + 1;
+    }
+    memcpy(list->block + list->used, child, length);
+    list->block[list->used + length] = '\0';
+    list->used += length + 1;
+    ++list->total;
+    return 0;
+}
+
 /* Entries of a directory: ".", "..", then each distinct child name in
-   table order. */
+   table order.  Presence is checked once per row under one scope. */
 int linux_procfs_list(const char *guest_path, char **names, size_t *count)
 {
     enum node_kind kind = node_kind(guest_path);
-    size_t prefix_length = strlen(guest_path) + 1, i, used, total = 2;
-    size_t capacity = 5;
-    char *block;
+    size_t i, capacity = 5;
+    struct list_context list;
 
     if (kind != NODE_DIRECTORY)
         return kind == NODE_FILE ? -LINUX_ENOTDIR : (int)node_error(kind);
     for (i = 0; i != procfs_file_count; ++i)
-        capacity += strlen(procfs_files[i].path) + 1;
-    block = malloc(capacity);
-    if (block == 0) return -LINUX_ENOMEM;
-    memcpy(block, ".\0..\0", 5);
-    used = 5;
-    for (i = 0; i != procfs_file_count; ++i) {
-        const char *path = procfs_files[i].path, *child, *cursor;
-        size_t length, seen;
-        if (strncmp(path, guest_path, prefix_length - 1) != 0 ||
-                path[prefix_length - 1] != '/')
-            continue;
-        child = path + prefix_length;
-        length = strcspn(child, "/");
-        for (cursor = block, seen = 0; seen != total; ++seen) {
-            if (strlen(cursor) == length && strncmp(cursor, child, length) == 0)
-                break;
-            cursor += strlen(cursor) + 1;
-        }
-        if (seen != total) continue;
-        memcpy(block + used, child, length);
-        block[used + length] = '\0';
-        used += length + 1;
-        ++total;
-    }
-    *names = block;
-    *count = total;
+        capacity += (strlen(procfs_files[i].path) + 12) *
+            (strstr(procfs_files[i].path, "%u") ?
+                _syspage_ptr->num_cpu : 1u);
+    list.block = malloc(capacity);
+    if (list.block == 0) return -LINUX_ENOMEM;
+    memcpy(list.block, ".\0..\0", 5);
+    list.directory = guest_path;
+    list.prefix_length = strlen(guest_path);
+    list.used = 5;
+    list.total = 2;
+    procfs_scope_enter();
+    for_each_path(list_visit, &list);
+    procfs_scope_leave();
+    *names = list.block;
+    *count = list.total;
     return 0;
 }
 
@@ -264,13 +365,22 @@ static int32_t host_error(void)
 /* Generates the file's text and replaces the shm contents with it. */
 static int32_t regenerate(const char *path, int fd)
 {
-    const struct procfs_file *file = find_file(path);
+    const struct procfs_file *file;
     struct procfs_buffer buffer = { 0, 0, 0 };
     size_t written = 0;
+    unsigned index;
     int32_t result;
 
-    if (file == 0) return -LINUX_ENOENT;
+    /* One scope for the presence check and the generator: one PPS read. */
+    procfs_scope_enter();
+    file = find_file_index(path, &index);
+    if (file == 0) {
+        procfs_scope_leave();
+        return -LINUX_ENOENT;
+    }
+    current_index = index;
     result = file->generate(&buffer);
+    procfs_scope_leave();
     if (result == 0 && ftruncate(fd, 0) != 0) result = host_error();
     while (result == 0 && written != buffer.length) {
         ssize_t count = pwrite(fd, buffer.data + written,

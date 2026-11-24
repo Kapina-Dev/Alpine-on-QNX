@@ -27,7 +27,22 @@ struct procfs_buffer { char *data; size_t length, capacity; };
 int procfs_printf(struct procfs_buffer *b, const char *format, ...)
     __attribute__((format(printf, 2, 3)));
 typedef int (*procfs_generate_fn)(struct procfs_buffer *b);  /* 0 / -errno */
-struct procfs_file { const char *path; procfs_generate_fn generate; };
+/* path may hold one "%u", which stands for each CPU number below num_cpu
+   (procfs_index() is that number while present or generate runs).  present
+   is null for a file that always exists; otherwise it returns 0 when the
+   file is absent right now (not listed, ENOENT). */
+struct procfs_file {
+    const char *path;
+    procfs_generate_fn generate;
+    int (*present)(void);
+};
+/* The "%u" value of the table row being checked or generated; thread-local. */
+unsigned procfs_index(void);
+/* Within a scope the PPS-backed sources are read once and reused, so a
+   listing or an open doesn't re-read per entry.  A scope never outlives one
+   call, so every read at offset 0 starts fresh.  Scopes nest. */
+void procfs_scope_enter(void);
+void procfs_scope_leave(void);
 /* Defined in linux_procfs_system.c. */
 extern const struct procfs_file procfs_files[];
 extern const size_t procfs_file_count;
