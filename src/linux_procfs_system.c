@@ -700,61 +700,95 @@ static int generate_model(struct procfs_buffer *b)
     return procfs_printf(b, "%s%c", m->name, '\0');
 }
 
+/* The process's own links (Phase 5 part 2).  procfs_pid/procfs_tid are
+   the numbers the path matched (linux_procfs.h). */
+static int generate_link_self(struct procfs_buffer *b)
+{
+    return procfs_printf(b, "%d", (int)procfs_pid());
+}
+
+static int generate_link_thread_self(struct procfs_buffer *b)
+{
+    return procfs_printf(b, "%d/task/%d", (int)procfs_pid(),
+        (int)procfs_tid());
+}
+
+/* Linux's exe names the file actually loaded (a #! script's interpreter). */
+static int generate_link_exe(struct procfs_buffer *b)
+{
+    const char *image = guest_process_image();
+    if (image[0] == '\0') return -ENOENT;
+    return procfs_printf(b, "%s", image);
+}
+
+static int generate_link_cwd(struct procfs_buffer *b)
+{
+    return procfs_printf(b, "%s", guest_path_cwd());
+}
+
 const struct procfs_file procfs_files[] = {
-    { "/proc/cpuinfo", generate_cpuinfo, 0 },
-    { "/proc/loadavg", generate_loadavg, 0 },
-    { "/proc/meminfo", generate_meminfo, 0 },
-    { "/proc/mounts", generate_mounts, 0 },
-    { "/proc/stat", generate_stat, 0 },
-    { "/proc/sys/kernel/pid_max", generate_pid_max, 0 },
-    { "/proc/sys/kernel/random/uuid", generate_uuid, 0 },
-    { "/proc/sys/vm/overcommit_memory", generate_overcommit, 0 },
-    { "/proc/uptime", generate_uptime, 0 },
-    { "/proc/version", generate_version, 0 },
+    { "/proc/cpuinfo", generate_cpuinfo, 0, PROCFS_FILE },
+    { "/proc/loadavg", generate_loadavg, 0, PROCFS_FILE },
+    { "/proc/meminfo", generate_meminfo, 0, PROCFS_FILE },
+    { "/proc/mounts", generate_mounts, 0, PROCFS_FILE },
+    { "/proc/stat", generate_stat, 0, PROCFS_FILE },
+    { "/proc/sys/kernel/pid_max", generate_pid_max, 0, PROCFS_FILE },
+    { "/proc/sys/kernel/random/uuid", generate_uuid, 0, PROCFS_FILE },
+    { "/proc/sys/vm/overcommit_memory", generate_overcommit, 0,
+        PROCFS_FILE },
+    { "/proc/uptime", generate_uptime, 0, PROCFS_FILE },
+    { "/proc/version", generate_version, 0, PROCFS_FILE },
+    { "/proc/self", generate_link_self, 0, PROCFS_SYMLINK },
+    { "/proc/thread-self", generate_link_thread_self, 0, PROCFS_SYMLINK },
+    { "/proc/%p/cwd", generate_link_cwd, 0, PROCFS_SYMLINK },
+    { "/proc/%p/exe", generate_link_exe, 0, PROCFS_SYMLINK },
+    { "/proc/%p/task/%t/cwd", generate_link_cwd, 0, PROCFS_SYMLINK },
+    { "/proc/%p/task/%t/exe", generate_link_exe, 0, PROCFS_SYMLINK },
     { "/sys/class/power_supply/battery/capacity", generate_battery_capacity,
-        battery_capacity_present },
+        battery_capacity_present, PROCFS_FILE },
     { "/sys/class/power_supply/battery/charge_full_design",
         generate_battery_charge_full_design,
-        battery_charge_full_design_present },
+        battery_charge_full_design_present, PROCFS_FILE },
     { "/sys/class/power_supply/battery/current_now",
-        generate_battery_current_now, battery_current_now_present },
+        generate_battery_current_now, battery_current_now_present, PROCFS_FILE },
     { "/sys/class/power_supply/battery/cycle_count",
-        generate_battery_cycle_count, battery_cycle_count_present },
+        generate_battery_cycle_count, battery_cycle_count_present, PROCFS_FILE },
     { "/sys/class/power_supply/battery/health", generate_battery_health,
-        battery_health_present },
+        battery_health_present, PROCFS_FILE },
     { "/sys/class/power_supply/battery/present", generate_battery_present,
-        battery_present_present },
+        battery_present_present, PROCFS_FILE },
     { "/sys/class/power_supply/battery/status", generate_battery_status,
-        battery_status_present },
+        battery_status_present, PROCFS_FILE },
     { "/sys/class/power_supply/battery/technology",
-        generate_battery_technology, battery_technology_present },
+        generate_battery_technology, battery_technology_present, PROCFS_FILE },
     { "/sys/class/power_supply/battery/temp", generate_battery_temp,
-        battery_temp_present },
+        battery_temp_present, PROCFS_FILE },
     { "/sys/class/power_supply/battery/type", generate_battery_type,
-        battery_type_present },
+        battery_type_present, PROCFS_FILE },
     { "/sys/class/power_supply/battery/uevent", generate_battery_uevent,
-        battery_uevent_present },
+        battery_uevent_present, PROCFS_FILE },
     { "/sys/class/power_supply/battery/voltage_now",
-        generate_battery_voltage_now, battery_voltage_now_present },
+        generate_battery_voltage_now, battery_voltage_now_present, PROCFS_FILE },
     { "/sys/class/power_supply/usb/online", generate_usb_online,
-        usb_online_present },
+        usb_online_present, PROCFS_FILE },
     { "/sys/class/power_supply/usb/type", generate_usb_type,
-        usb_type_present },
+        usb_type_present, PROCFS_FILE },
     { "/sys/class/power_supply/usb/uevent", generate_usb_uevent,
-        usb_uevent_present },
+        usb_uevent_present, PROCFS_FILE },
     { "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq",
-        generate_cpu_max_freq, cpu_speed_present },
+        generate_cpu_max_freq, cpu_speed_present, PROCFS_FILE },
     /* One cpufreq policy per CPU (Krait clocks each core on its own);
        fastfetch reads the CPU line's frequency from here. */
     { "/sys/devices/system/cpu/cpufreq/policy%u/cpuinfo_max_freq",
-        generate_cpu_max_freq, cpu_speed_present },
+        generate_cpu_max_freq, cpu_speed_present, PROCFS_FILE },
     { "/sys/devices/system/cpu/online", generate_cpu_range,
-        cpu_range_present },
+        cpu_range_present, PROCFS_FILE },
     { "/sys/devices/system/cpu/possible", generate_cpu_range,
-        cpu_range_present },
+        cpu_range_present, PROCFS_FILE },
     { "/sys/devices/system/cpu/present", generate_cpu_range,
-        cpu_range_present },
-    { "/sys/firmware/devicetree/base/model", generate_model, model_present },
+        cpu_range_present, PROCFS_FILE },
+    { "/sys/firmware/devicetree/base/model", generate_model, model_present,
+        PROCFS_FILE },
 };
 
 const size_t procfs_file_count = sizeof(procfs_files) / sizeof(procfs_files[0]);

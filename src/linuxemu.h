@@ -6,6 +6,7 @@
    must go through the *64 interfaces (pread64, lseek64, fstat64, ...). */
 #define _LARGEFILE64_SOURCE 1
 #include <sys/elf.h>
+#include <pthread.h>
 #include <signal.h>
 #include <semaphore.h>
 #include <stddef.h>
@@ -138,8 +139,15 @@ int guest_path_lookup(const char *host_directory, const char *path,
 /* 1 and the guest path when host_path is root+/proc… or root+/sys…. */
 int guest_path_synthetic(const char *host_path, char *guest, size_t size);
 /* Refuses a procfs-unaware call on a synthetic host_path: -1 with errno
-   EEXIST (creating, node exists), ENOENT/ENOTDIR (node missing) or EACCES. */
-int guest_path_refuse(const char *host_path, int creating);
+   EXDEV (either name of a rename, its parent existing), EADDRINUSE (an
+   AF_UNIX bind, node exists), EEXIST (creating, node exists),
+   ENOENT/ENOTDIR (node missing) or EACCES.  use says which call: USE and
+   CREATE are also the values of allow_missing_leaf in the resolve forms. */
+#define GUEST_PATH_REFUSE_USE 0
+#define GUEST_PATH_REFUSE_CREATE 1
+#define GUEST_PATH_REFUSE_BIND 2
+#define GUEST_PATH_REFUSE_RENAME 3
+int guest_path_refuse(const char *host_path, int use);
 /* The resolve forms above refuse a path that reaches /proc or /sys through
    guest_path_refuse: only procfs-aware call sites use guest_path_lookup. */
 int guest_path_getcwd(char *buffer, size_t size);
@@ -312,6 +320,16 @@ void linux_futex_after_fork(void);
 int guest_thread_initialize(void);
 int32_t guest_thread_clone(ucontext_t *context);
 int32_t guest_thread_tid(void);
+/* The main thread's guest tid (pid & 0x3fffffff, or 1). */
+int32_t guest_thread_main_tid(void);
+/* 1 when tid is one of this process's live guest threads. */
+int guest_thread_exists(int32_t tid);
+/* Calls visit for each live guest thread, oldest first, with a copy of its
+   tid, name (15 characters at most) and host thread.  The registry lock is
+   held only while copying, so visit may take any lock.  A thread that
+   starts or ends meanwhile may be missed or still shown. */
+void guest_thread_for_each(void (*visit)(int32_t tid, const char *name,
+    pthread_t host, void *context), void *context);
 void guest_thread_name_set(const char *name);
 void guest_thread_name_get(char name[16]);
 int32_t guest_thread_set_tid_address(uint32_t *address);

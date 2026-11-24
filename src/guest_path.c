@@ -204,6 +204,114 @@ static int normalize_guest_path(const char *path, char *output, size_t size)
     return 0;
 }
 
+/* /proc, /sys, or a path below either. */
+static int synthetic_guest_path(const char *guest)
+{
+    return (strncmp(guest, "/proc", 5) == 0 &&
+            (guest[5] == '\0' || guest[5] == '/')) ||
+        (strncmp(guest, "/sys", 4) == 0 &&
+            (guest[4] == '\0' || guest[4] == '/'));
+}
+
+#define LINUX_ENOENT 2
+#define LINUX_ENOTDIR 20
+#define LINUX_EINVAL 22
+#define LINUX_ENAMETOOLONG 36
+
+/* The host errno for a procfs error: the procfs numbers have the same
+   value on QNX but ENAMETOOLONG. */
+static int procfs_host_errno(int linux_error)
+{
+    return linux_error == LINUX_ENAMETOOLONG ? ENAMETOOLONG : linux_error;
+}
+
+/* Follows the first procfs symlink among the components of resolved (a
+   normalised path into /proc or /sys).  1: a link was taken and next holds
+   the normalised path to walk again (target, then the rest); 0: resolved
+   has no link in it, or stops at a missing node (whose procfs call then
+   reports it); -1 with errno for a link that can't be followed (exe of an
+   image with no path). */
+static int follow_procfs_link(const char *resolved, char *next, size_t size)
+{
+    char prefix[PATH_MAX];
+    char target[PATH_MAX];
+    char combined[PATH_MAX * 2];
+    const char *end = resolved;
+    int result = 0;
+
+    if (strlen(resolved) >= sizeof(prefix)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    /* One scope: the PPS-backed presence checks are read once per walk. */
+    procfs_scope_enter();
+    for (;;) {
+        int length;
+        end = strchr(end + 1, '/');
+        length = end == 0 ? (int)strlen(resolved) : (int)(end - resolved);
+        memcpy(prefix, resolved, (size_t)length);
+        prefix[length] = '\0';
+        length = linux_procfs_symlink_target(prefix, target, sizeof(target));
+        if (length >= 0) {
+            const char *slash = strrchr(prefix, '/');
+            /* A relative target is relative to the link's directory. */
+            if (target[0] == '/')
+                length = snprintf(combined, sizeof(combined), "%s%s",
+                    target, end == 0 ? "" : end);
+            else
+                length = snprintf(combined, sizeof(combined), "%.*s/%s%s",
+                    (int)(slash - prefix), prefix, target,
+                    end == 0 ? "" : end);
+            if (length < 0 || (size_t)length >= sizeof(combined)) {
+                errno = ENAMETOOLONG;
+                result = -1;
+            } else result = normalize_guest_path(combined, next, size) == 0 ?
+                1 : -1;
+            break;
+        }
+        if (length != -LINUX_EINVAL) {
+            struct stat64 status;
+            /* A missing node is the procfs call's to report; a link that
+               exists but has no target fails here. */
+            if ((length == -LINUX_ENOENT || length == -LINUX_ENOTDIR) &&
+                    linux_procfs_stat(prefix, &status) != 0) break;
+            errno = procfs_host_errno(-length);
+            result = -1;
+            break;
+        }
+        if (end == 0) break;
+    }
+    procfs_scope_leave();
+    return result;
+}
+
+/* resolve_guest_symlinks, then the procfs links of a path that reaches
+   /proc or /sys, again until no link is left (40 at most, as Linux). */
+static int resolve_all_symlinks(const char *normalized, int allow_missing_leaf,
+    char *resolved, size_t resolved_size)
+{
+    char current[PATH_MAX];
+    unsigned link_count = 0;
+
+    if (strlen(normalized) + 1 > sizeof(current)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    strcpy(current, normalized);
+    for (;;) {
+        int result;
+        if (resolve_guest_symlinks(current, allow_missing_leaf, resolved,
+                resolved_size) != 0) return -1;
+        if (!synthetic_guest_path(resolved)) return 0;
+        result = follow_procfs_link(resolved, current, sizeof(current));
+        if (result <= 0) return result;
+        if (++link_count > 40) {
+            errno = ELOOP;
+            return -1;
+        }
+    }
+}
+
 int guest_path_initialize(const char *root)
 {
     if (root == 0 || root[0] == '\0') {
@@ -212,15 +320,6 @@ int guest_path_initialize(const char *root)
     }
     if (realpath(root, root_path) == 0) return -1;
     return 0;
-}
-
-/* /proc, /sys, or a path below either. */
-static int synthetic_guest_path(const char *guest)
-{
-    return (strncmp(guest, "/proc", 5) == 0 &&
-            (guest[5] == '\0' || guest[5] == '/')) ||
-        (strncmp(guest, "/sys", 4) == 0 &&
-            (guest[4] == '\0' || guest[4] == '/'));
 }
 
 int guest_path_lookup(const char *host_directory, const char *path,
@@ -266,7 +365,7 @@ int guest_path_lookup(const char *host_directory, const char *path,
     length = resolve_guest_device(guest_path, host_path, host_path_size);
     if (length != 0) return length > 0 ? 0 : -1;
     if (!nofollow) {
-        if (resolve_guest_symlinks(guest_path, allow_missing_leaf,
+        if (resolve_all_symlinks(guest_path, allow_missing_leaf,
                 resolved, sizeof(resolved)) != 0) return -1;
         *synthetic = synthetic_guest_path(resolved);
         length = snprintf(host_path, host_path_size, "%s%s", root_path,
@@ -279,7 +378,7 @@ int guest_path_lookup(const char *host_directory, const char *path,
         strcpy(leaf, slash + 1);
         if (slash == guest_path) strcpy(guest_path, "/");
         else *slash = '\0';
-        if (resolve_guest_symlinks(guest_path, 0, resolved,
+        if (resolve_all_symlinks(guest_path, 0, resolved,
                 sizeof(resolved)) != 0) return -1;
         *synthetic = synthetic_guest_path(resolved) ||
             (strcmp(resolved, "/") == 0 && (strcmp(leaf, "proc") == 0 ||
@@ -312,26 +411,43 @@ int guest_path_synthetic(const char *host_path, char *guest, size_t size)
     return 1;
 }
 
-#define LINUX_ENOENT 2
-#define LINUX_ENOTDIR 20
-
-/* The one refusal of a procfs-unaware call on a synthetic path.  A call
-   that creates (creating: the new name of mkdir, mknod, symlink, link,
-   rename) finds an existing node and gets EEXIST; a missing node (or a
-   component under a file) gets the procfs lookup's ENOENT or ENOTDIR, as
-   Linux says; anything else on an existing node is EACCES.  Always -1. */
-int guest_path_refuse(const char *host_path, int creating)
+/* The one refusal of a procfs-unaware call on a synthetic path, as Linux
+   answers it (use: GUEST_PATH_REFUSE_*).  Always -1, with errno:
+   - RENAME (either name of a rename): EXDEV, procfs being its own mount,
+     once the parent directory exists;
+   - BIND (an AF_UNIX socket's name): EADDRINUSE for an existing node;
+   - CREATE (the new name of mkdir, mknod, symlink, link): EEXIST for an
+     existing node;
+   - otherwise a missing node (or a component under a file) gets the procfs
+     lookup's ENOENT or ENOTDIR, and anything else EACCES. */
+int guest_path_refuse(const char *host_path, int use)
 {
     char guest[PATH_MAX];
+    char parent[PATH_MAX];
     struct stat64 status;
     int32_t found;
 
     errno = EACCES;
     if (guest_path_synthetic(host_path, guest, sizeof(guest)) != 1) return -1;
+    if (use == GUEST_PATH_REFUSE_RENAME) {
+        char *slash;
+        strcpy(parent, guest);
+        slash = strrchr(parent, '/');
+        if (slash == parent) {
+            errno = EXDEV;  /* /proc or /sys itself: its parent is "/" */
+            return -1;
+        }
+        *slash = '\0';
+        found = linux_procfs_stat(parent, &status);
+        if (found == 0) errno = S_ISDIR(status.st_mode) ? EXDEV : ENOTDIR;
+        else errno = procfs_host_errno(-found);
+        return -1;
+    }
     found = linux_procfs_stat(guest, &status);
     if (found == -LINUX_ENOENT) errno = ENOENT;
     else if (found == -LINUX_ENOTDIR) errno = ENOTDIR;
-    else if (found == 0 && creating) errno = EEXIST;
+    else if (found == 0 && use == GUEST_PATH_REFUSE_BIND) errno = EADDRINUSE;
+    else if (found == 0 && use == GUEST_PATH_REFUSE_CREATE) errno = EEXIST;
     return -1;
 }
 
@@ -409,25 +525,6 @@ int guest_path_from_host(const char *host_path, char *output, size_t size)
     return 0;
 }
 
-/* /proc/self/exe and /proc/<own pid>/exe: 1 when normalized names it. */
-static int names_own_exe(const char *normalized)
-{
-    const char *cursor;
-    char *end;
-    long process;
-
-    if (strncmp(normalized, "/proc/", 6) != 0) return 0;
-    cursor = normalized + 6;
-    if (strncmp(cursor, "self/", 5) == 0)
-        return strcmp(cursor + 5, "exe") == 0;
-    /* Linux's procfs has no names with a leading zero. */
-    if (*cursor < '1' || *cursor > '9') return 0;
-    errno = 0;
-    process = strtol(cursor, &end, 10);
-    return errno == 0 && process == (long)getpid() &&
-        strcmp(end, "/exe") == 0;
-}
-
 int guest_path_getcwd(char *buffer, size_t size)
 {
     size_t length = strlen(guest_cwd) + 1;
@@ -454,18 +551,8 @@ int guest_path_readlink(const char *path, char *buffer, size_t size)
     if (normalize_guest_path(path, normalized, sizeof(normalized)) != 0)
         return -1;
 
-    if (names_own_exe(normalized)) {
-        target = guest_process_image();
-        if (target[0] == '\0') {
-            errno = ENOENT;
-            return -1;
-        }
-        count = (ssize_t)strlen(target);
-        if ((size_t)count > size) count = (ssize_t)size;
-        memcpy(buffer, target, (size_t)count);
-        return (int)count;
-    }
-
+    /* Until /proc/self/fd is a procfs directory (Phase 5 part 2, Task 5),
+       a terminal fd's link is answered here. */
     descriptor_text = 0;
     if (strncmp(normalized, "/proc/self/fd/", 14) == 0)
         descriptor_text = normalized + 14;
@@ -500,10 +587,8 @@ int guest_path_readlink(const char *path, char *buffer, size_t size)
         if (guest_path_synthetic(candidate, normalized,
                 sizeof(normalized)) != 1) return -1;
         result = linux_procfs_readlink(normalized, buffer, size);
-        /* procfs errors (ENOENT, ENOTDIR, EINVAL) have the same numbers
-           on QNX and Linux. */
         if (result < 0) {
-            errno = (int)-result;
+            errno = procfs_host_errno((int)-result);
             return -1;
         }
         return (int)result;
@@ -521,13 +606,12 @@ int guest_path_chdir(const char *path)
     int length;
 
     if (normalize_guest_path(path, normalized, sizeof(normalized)) != 0 ||
-        resolve_guest_symlinks(normalized, 0, resolved, sizeof(resolved)) != 0)
+        resolve_all_symlinks(normalized, 0, resolved, sizeof(resolved)) != 0)
         return -1;
     if (synthetic_guest_path(resolved)) {
         int32_t result = linux_procfs_stat(resolved, &status);
-        /* ENOENT and ENOTDIR: the same numbers on QNX and Linux. */
         if (result != 0) {
-            errno = (int)-result;
+            errno = procfs_host_errno((int)-result);
             return -1;
         }
         if (!linux_procfs_is_directory(resolved)) {

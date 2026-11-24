@@ -442,15 +442,25 @@ static int lookup_at(int directory_fd, const char *guest_path,
 /* The synthetic tree has no host file: calls that would act on one
    (mkdir, unlink, rename, chmod, ...) are refused by guest_path_refuse
    (EEXIST for a name being created, ENOENT/ENOTDIR for a missing node,
-   else EACCES).  allow_missing_leaf is set exactly for the new names. */
-static int resolve_at(int directory_fd, const char *guest_path,
-    int allow_missing_leaf, int nofollow, char *host_path, size_t host_path_size)
+   else EACCES; rename names use GUEST_PATH_REFUSE_RENAME, EXDEV).
+   allow_missing_leaf is set exactly for the new names. */
+static int resolve_refusing(int directory_fd, const char *guest_path,
+    int allow_missing_leaf, int nofollow, char *host_path,
+    size_t host_path_size, int use)
 {
     int synthetic;
     if (lookup_at(directory_fd, guest_path, allow_missing_leaf, nofollow,
             host_path, host_path_size, &synthetic) != 0) return -1;
-    if (synthetic) return guest_path_refuse(host_path, allow_missing_leaf);
+    if (synthetic) return guest_path_refuse(host_path, use);
     return 0;
+}
+
+static int resolve_at(int directory_fd, const char *guest_path,
+    int allow_missing_leaf, int nofollow, char *host_path, size_t host_path_size)
+{
+    return resolve_refusing(directory_fd, guest_path, allow_missing_leaf,
+        nofollow, host_path, host_path_size, allow_missing_leaf ?
+            GUEST_PATH_REFUSE_CREATE : GUEST_PATH_REFUSE_USE);
 }
 
 /* The guest path of a host path lookup_at marked synthetic. */
@@ -619,10 +629,12 @@ static int32_t linux_renameat(int old_directory_fd, const char *old_guest_path,
 {
     char old_host_path[PATH_MAX];
     char new_host_path[PATH_MAX];
-    if (resolve_at(old_directory_fd, old_guest_path, 0, 1, old_host_path,
-            sizeof(old_host_path)) != 0 ||
-        resolve_at(new_directory_fd, new_guest_path, 1, 1, new_host_path,
-            sizeof(new_host_path)) != 0)
+    if (resolve_refusing(old_directory_fd, old_guest_path, 0, 1,
+            old_host_path, sizeof(old_host_path),
+            GUEST_PATH_REFUSE_RENAME) != 0 ||
+        resolve_refusing(new_directory_fd, new_guest_path, 1, 1,
+            new_host_path, sizeof(new_host_path),
+            GUEST_PATH_REFUSE_RENAME) != 0)
         return -(int32_t)linux_errno_number(errno);
     return linux_host_result(rename(old_host_path, new_host_path));
 }

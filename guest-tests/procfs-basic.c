@@ -19,8 +19,9 @@
  *   16 /proc/uptime read one byte at a time is two space-separated
  *      decimals with two fraction digits and a trailing newline
  *   17 statfs f_type: /proc 0x9fa0, /sys 0x62656572
- *   18 changes to /proc paths: creat, unlink, rename, chmod, truncate and
- *      utimensat of /proc/version fail EACCES; mkdir and symlink of a
+ *   18 changes to /proc paths: creat, unlink, chmod, truncate and
+ *      utimensat of /proc/version fail EACCES, rename EXDEV (Phase 5 part 2:
+ *      procfs is its own mount); mkdir and symlink of a
  *      missing name fail ENOENT and create nothing; mkdir of an existing
  *      node (/proc, /proc/sys, /sys/class) fails EEXIST, so a mkdir -p
  *      walk succeeds; unlink of a missing node is ENOENT; rmdir below a
@@ -38,7 +39,8 @@
  *   28 statvfs("/proc").f_flag has ST_RELATIME (0x1000), not ST_NOATIME
  *      (0x400)
  *   30 getdents64 of /proc holds exactly the table of names (".", "..",
- *      cpuinfo, loadavg, meminfo, mounts, stat, sys, uptime, version)
+ *      cpuinfo, loadavg, meminfo, mounts, stat, sys, uptime, version) and,
+ *      since Phase 5 part 2, self, thread-self and the caller's pid
  *   31 /proc/sys lists ".", "..", kernel and vm once
  *   32 openat(dirfd, "version") reads the version text; fstatat(dirfd,
  *      "uptime") is 0444
@@ -128,9 +130,11 @@ static int uptime_format(const char *text)
     return *text == '\0';
 }
 
-/* Check 30 expects exactly this, in any order. */
+/* Check 30 expects exactly this, in any order; the last is the pid. */
+static char pid_name[16];
 static const char *const proc_names[] = { ".", "..", "cpuinfo", "loadavg",
-    "meminfo", "mounts", "stat", "sys", "uptime", "version" };
+    "meminfo", "mounts", "stat", "sys", "uptime", "version", "self",
+    "thread-self", pid_name };
 static const char *const sys_names[] = { ".", "..", "kernel", "vm" };
 
 /* Lists directory path; each name must be in names[0..count) exactly once
@@ -300,7 +304,7 @@ int main(int argc, char **argv)
             !expect_errno(open("/proc/newfile", O_CREAT | O_WRONLY, 0644),
                 EACCES) ||
             !expect_errno(unlink("/proc/version"), EACCES) ||
-            !expect_errno(rename("/proc/version", "/tmp/x"), EACCES) ||
+            !expect_errno(rename("/proc/version", "/tmp/x"), EXDEV) ||
             !expect_errno(symlink("/tmp", "/proc/l"), ENOENT) ||
             !expect_errno(chmod("/proc/version", 0600), EACCES) ||
             !expect_errno(truncate("/proc/version", 0), EACCES) ||
@@ -421,6 +425,7 @@ int main(int argc, char **argv)
             fail(28);
     }
     /* 30, 31 */
+    snprintf(pid_name, sizeof(pid_name), "%d", (int)getpid());
     if (!directory_matches("/proc", proc_names,
             sizeof(proc_names) / sizeof(proc_names[0])))
         fail(30);

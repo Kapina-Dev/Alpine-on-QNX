@@ -262,9 +262,14 @@ static int guest_address(const void *guest, uint32_t guest_length,
             (const char *)guest + 2, path_length);
         memcpy(guest_path, (const unsigned char *)guest + 2, actual_length);
         guest_path[actual_length] = '\0';
-        if (guest_path_resolve(guest_path, bind_address, host_path,
-                sizeof(host_path)) != 0)
-            return -(int32_t)linux_errno_number(errno);
+        {
+            int synthetic;
+            if (guest_path_lookup(0, guest_path, bind_address, 0, host_path,
+                    sizeof(host_path), &synthetic) != 0 ||
+                    (synthetic && guest_path_refuse(host_path, bind_address ?
+                        GUEST_PATH_REFUSE_BIND : GUEST_PATH_REFUSE_USE) != 0))
+                return -(int32_t)linux_errno_number(errno);
+        }
         actual_length = strlen(host_path);
         if (actual_length >= sizeof(address->sun_path)) return -ENAMETOOLONG;
         memcpy(address->sun_path, host_path, actual_length + 1);

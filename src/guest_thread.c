@@ -307,6 +307,73 @@ int32_t guest_thread_tid(void)
     return state == 0 ? initial_guest_tid() : state->tid;
 }
 
+int32_t guest_thread_main_tid(void)
+{
+    return initial_guest_tid();
+}
+
+int guest_thread_exists(int32_t tid)
+{
+    struct guest_thread_state *state;
+    int found = 0;
+    pthread_mutex_lock(&thread_registry_lock);
+    for (state = thread_registry; state != 0 && !found; state = state->next)
+        found = state->tid == tid;
+    pthread_mutex_unlock(&thread_registry_lock);
+    return found;
+}
+
+struct thread_copy {
+    int32_t tid;
+    char name[16];
+    pthread_t host;
+};
+
+void guest_thread_for_each(void (*visit)(int32_t tid, const char *name,
+    pthread_t host, void *context), void *context)
+{
+    struct guest_thread_state *state;
+    struct thread_copy *copies = 0;
+    size_t capacity = 0, count = 0;
+
+    /* Allocation stays outside the lock: size the copy, allocate, then
+       copy, again while threads keep appearing. */
+    for (;;) {
+        struct thread_copy *grown;
+        size_t needed = 0;
+        pthread_mutex_lock(&thread_registry_lock);
+        for (state = thread_registry; state != 0; state = state->next)
+            ++needed;
+        if (needed <= capacity) {
+            count = 0;
+            for (state = thread_registry; state != 0; state = state->next) {
+                copies[count].tid = state->tid;
+                memcpy(copies[count].name, state->name, 16);
+                copies[count].name[15] = '\0';
+                copies[count].host = state->host_thread;
+                ++count;
+            }
+            pthread_mutex_unlock(&thread_registry_lock);
+            break;
+        }
+        pthread_mutex_unlock(&thread_registry_lock);
+        capacity = needed + 4;
+        grown = realloc(copies, capacity * sizeof(*copies));
+        if (grown == 0) {
+            free(copies);
+            return;
+        }
+        copies = grown;
+    }
+    /* The registry is newest first. */
+    while (count != 0) {
+        --count;
+        visit(copies[count].tid, copies[count].name, copies[count].host,
+            context);
+    }
+    free(copies);
+}
+
 int32_t guest_thread_set_tid_address(uint32_t *address)
 {
     struct guest_thread_state *state = current_thread();

@@ -6,7 +6,10 @@
  * or /sys (guest_path_lookup) are answered here and never by the host or
  * the rootfs.  A node is a file when procfs_files[] lists its path, a
  * directory when it is /proc, /sys or a proper prefix (ending at '/') of a
- * listed path, and missing otherwise.
+ * listed path, and missing otherwise.  A PROCFS_SYMLINK row is a symlink
+ * whose generator writes the target (no newline).  The lookup that reaches
+ * procfs (guest_path_lookup) follows these links in every component but a
+ * nofollow leaf, so the functions below see a link only as such a leaf.
  *
  * An open file is a GUEST_FD_PROCFS object on a fresh unnamed shm fd that
  * holds the generated text.  A read at offset 0 regenerates it first, so
@@ -27,17 +30,29 @@ struct procfs_buffer { char *data; size_t length, capacity; };
 int procfs_printf(struct procfs_buffer *b, const char *format, ...)
     __attribute__((format(printf, 2, 3)));
 typedef int (*procfs_generate_fn)(struct procfs_buffer *b);  /* 0 / -errno */
-/* path may hold one "%u", which stands for each CPU number below num_cpu
-   (procfs_index() is that number while present or generate runs).  present
-   is null for a file that always exists; otherwise it returns 0 when the
-   file is absent right now (not listed, ENOENT). */
+enum procfs_kind { PROCFS_FILE, PROCFS_SYMLINK };
+/* path may hold placeholders, each a whole number in the path:
+     %u  each CPU number below num_cpu (procfs_index());
+     %p  the caller's pid; a lookup also accepts any of the caller's guest
+         tids (/proc/<own tid> resolves but isn't listed) (procfs_pid());
+     %t  each of the caller's guest tids (procfs_tid()).
+   While present or generate runs, procfs_index/pid/tid give the values
+   the path matched.  Outside /proc/%p/task/%t, procfs_tid() is the tid a
+   /proc/<n> path named (the main thread's for the pid), or for a row
+   without %p/%t the calling thread's.  present is null for a file that
+   always exists; otherwise it returns 0 when the file is absent right now
+   (not listed, ENOENT). */
 struct procfs_file {
     const char *path;
     procfs_generate_fn generate;
     int (*present)(void);
+    enum procfs_kind kind;
 };
-/* The "%u" value of the table row being checked or generated; thread-local. */
+/* The placeholder values of the table row being checked or generated;
+   thread-local. */
 unsigned procfs_index(void);
+int32_t procfs_pid(void);
+int32_t procfs_tid(void);
 /* Within a scope the PPS-backed sources are read once and reused, so a
    listing or an open doesn't re-read per entry.  A scope never outlives one
    call, so every read at offset 0 starts fresh.  Scopes nest. */
@@ -51,8 +66,16 @@ int32_t linux_procfs_stat(const char *guest_path, struct stat64 *out);
 int32_t linux_procfs_open(const char *guest_path, uint32_t linux_flags,
     int host_flags);                                   /* guest fd / -errno */
 int32_t linux_procfs_access(const char *guest_path, uint32_t mode);
+/* readlink: the link's target, truncated to size and not NUL-terminated,
+   as Linux; a node that isn't a link is -EINVAL. */
 int32_t linux_procfs_readlink(const char *guest_path, char *buffer,
-    size_t size);                                      /* part 1: -EINVAL/-ENOENT */
+    size_t size);
+/* The target of the symlink at guest_path, NUL-terminated in out: its
+   length, -EINVAL when the node exists and isn't a link, -ENOENT/-ENOTDIR
+   when it is missing, -ENAMETOOLONG when out is too small, or the link's
+   own error (exe of an image with no path: -ENOENT). */
+int linux_procfs_symlink_target(const char *guest_path, char *out,
+    size_t size);
 int32_t linux_procfs_statfs(const char *guest_path, size_t guest_size,
     void *out);
 int linux_procfs_is_directory(const char *guest_path); /* 1/0 */

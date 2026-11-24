@@ -23,17 +23,20 @@
 #define LINUX_EBADF 9
 #define LINUX_ENOMEM 12
 #define LINUX_EACCES 13
+#define LINUX_EEXIST 17
 #define LINUX_ENOTDIR 20
 #define LINUX_EISDIR 21
 #define LINUX_EINVAL 22
 #define LINUX_ENAMETOOLONG 36
+#define LINUX_ELOOP 40
 
 #define PROC_DEVICE 0x15u
 #define SYS_DEVICE 0x16u
 #define PROC_SUPER_MAGIC 0x9fa0u
 #define SYSFS_MAGIC 0x62656572u
 
-enum node_kind { NODE_MISSING, NODE_FILE, NODE_DIRECTORY, NODE_UNDER_FILE };
+enum node_kind { NODE_MISSING, NODE_FILE, NODE_DIRECTORY, NODE_SYMLINK,
+    NODE_UNDER_FILE };
 
 int procfs_printf(struct procfs_buffer *b, const char *format, ...)
 {
@@ -63,75 +66,244 @@ int procfs_printf(struct procfs_buffer *b, const char *format, ...)
     }
 }
 
-static __thread unsigned current_index;
+/* The placeholder values (linux_procfs.h) of the row being checked or
+   generated. */
+struct row_context {
+    unsigned index;
+    int32_t pid, tid;
+};
+
+static __thread struct row_context current;
 
 unsigned procfs_index(void)
 {
-    return current_index;
+    return current.index;
 }
 
-/* A table row's path for CPU k: the "%u" row expands for k < num_cpu, any
-   other row is its own single path. */
-typedef int (*path_visitor)(const struct procfs_file *file, unsigned k,
-    const char *path, void *context);
+int32_t procfs_pid(void)
+{
+    return current.pid;
+}
 
-static int for_each_path(path_visitor visit, void *context)
+int32_t procfs_tid(void)
+{
+    return current.tid;
+}
+
+/* The pid /proc shows for the caller: the number getpid gives guests.
+   Phase 6 pid virtualisation changes it here only. */
+static int32_t self_pid(void)
+{
+    return (int32_t)getpid();
+}
+
+/* What a row sees for a placeholder its path doesn't hold. */
+static void context_default(struct row_context *context)
+{
+    context->index = 0;
+    context->pid = self_pid();
+    context->tid = guest_thread_tid();
+}
+
+static int placeholder(const char *pattern)
+{
+    return pattern[0] == '%' &&
+        (pattern[1] == 'u' || pattern[1] == 'p' || pattern[1] == 't');
+}
+
+/* A decimal number at *path as Linux's procfs names one: digits only, no
+   leading zero but in "0", at most INT32_MAX.  Advances *path. */
+static int parse_number(const char **path, uint32_t *value)
+{
+    const char *cursor = *path;
+    uint32_t number = 0;
+
+    if (*cursor < '0' || *cursor > '9') return 0;
+    if (cursor[0] == '0' && cursor[1] >= '0' && cursor[1] <= '9') return 0;
+    while (*cursor >= '0' && *cursor <= '9') {
+        uint32_t digit = (uint32_t)(*cursor++ - '0');
+        if (number > (0x7fffffffu - digit) / 10u) return 0;
+        number = number * 10u + digit;
+    }
+    *path = cursor;
+    *value = number;
+    return 1;
+}
+
+/* Binds a looked-up number to placeholder kind ('u', 'p' or 't'): 0 when
+   no node has it.  %p takes the pid or any of the caller's guest tids; a
+   number that is both one of self's tids and some QNX pid is self's tid
+   (Phase 6 removes the overlap). */
+static int bind_lookup(char kind, uint32_t value, struct row_context *context)
+{
+    int32_t number = (int32_t)value;
+
+    if (kind == 'u') {
+        if (value >= _syspage_ptr->num_cpu) return 0;
+        context->index = value;
+        return 1;
+    }
+    if (guest_thread_exists(number)) context->tid = number;
+    else if (kind == 'p' && number == self_pid())
+        context->tid = guest_thread_main_tid();
+    else return 0;
+    return 1;
+}
+
+/* Matches path against a row's pattern, binding its placeholders into
+   *context (from the defaults).  whole: path is the whole pattern, and the
+   result points at the pattern's end.  Otherwise path must be a proper
+   prefix ending before a '/' of the pattern, and the result points at that
+   '/'.  0 when it doesn't match. */
+static const char *pattern_match(const char *pattern, const char *path,
+    int whole, struct row_context *context)
+{
+    context_default(context);
+    while (*path != '\0') {
+        if (placeholder(pattern)) {
+            uint32_t value;
+            if (!parse_number(&path, &value) ||
+                    !bind_lookup(pattern[1], value, context))
+                return 0;
+            pattern += 2;
+            continue;
+        }
+        if (*pattern != *path) return 0;
+        ++pattern;
+        ++path;
+    }
+    if (whole) return *pattern == '\0' ? pattern : 0;
+    return *pattern == '/' ? pattern : 0;
+}
+
+static int row_present(const struct procfs_file *file,
+    const struct row_context *context)
+{
+    current = *context;
+    return file->present == 0 || file->present() != 0;
+}
+
+/* The row whose path is guest_path and that is present now, with the
+   values it matched in *context; or 0. */
+static const struct procfs_file *find_file_context(const char *guest_path,
+    struct row_context *context)
 {
     size_t i;
     for (i = 0; i != procfs_file_count; ++i) {
         const struct procfs_file *file = &procfs_files[i];
-        const char *mark = strstr(file->path, "%u");
-        unsigned k, count = mark ? _syspage_ptr->num_cpu : 1;
-        for (k = 0; k != count; ++k) {
-            char expanded[PATH_MAX];
-            const char *path = file->path;
-            int result;
-            if (mark) {
-                snprintf(expanded, sizeof(expanded), "%.*s%u%s",
-                    (int)(mark - file->path), file->path, k, mark + 2);
-                path = expanded;
-            }
-            result = visit(file, k, path, context);
-            if (result != 0) return result;
-        }
+        if (pattern_match(file->path, guest_path, 1, context) != 0 &&
+                row_present(file, context))
+            return file;
     }
     return 0;
 }
 
-static int row_present(const struct procfs_file *file, unsigned k)
-{
-    current_index = k;
-    return file->present == 0 || file->present() != 0;
-}
-
-struct find_context {
-    const char *wanted;
-    const struct procfs_file *file;
-    unsigned index;
-};
-
-static int find_visit(const struct procfs_file *file, unsigned k,
-    const char *path, void *context)
-{
-    struct find_context *find = context;
-    if (strcmp(path, find->wanted) != 0 || !row_present(file, k)) return 0;
-    find->file = file;
-    find->index = k;
-    return 1;
-}
-
-static const struct procfs_file *find_file_index(const char *guest_path,
-    unsigned *index)
-{
-    struct find_context find = { guest_path, 0, 0 };
-    for_each_path(find_visit, &find);
-    if (index != 0) *index = find.index;
-    return find.file;
-}
-
 static const struct procfs_file *find_file(const char *guest_path)
 {
-    return find_file_index(guest_path, 0);
+    struct row_context context;
+    return find_file_context(guest_path, &context);
+}
+
+/* Expanding the rows below a directory, for a listing: each placeholder
+   past the directory takes its listed values (%u each CPU, %p the pid
+   only, %t each guest tid), and visit sees each complete path whose row is
+   present.  A nonzero visit result stops the expansion and is kept. */
+typedef int (*expansion_visitor)(const char *path, void *context);
+
+struct expansion {
+    const struct procfs_file *file;
+    struct row_context bound;
+    expansion_visitor visit;
+    void *context;
+    int result;
+    char text[PATH_MAX];
+};
+
+static void expand(struct expansion *e, size_t used, const char *rest);
+
+static void expand_number(struct expansion *e, size_t used,
+    const char *rest, uint32_t value)
+{
+    int length = snprintf(e->text + used, sizeof(e->text) - used, "%u",
+        (unsigned)value);
+    if (length < 0 || (size_t)length >= sizeof(e->text) - used) return;
+    expand(e, used + (size_t)length, rest);
+}
+
+struct tid_step {
+    struct expansion *e;
+    size_t used;
+    const char *rest;
+};
+
+static void expand_tid(int32_t tid, const char *name, pthread_t host,
+    void *argument)
+{
+    struct tid_step *step = argument;
+    (void)name;
+    (void)host;
+    if (step->e->result != 0) return;
+    step->e->bound.tid = tid;
+    expand_number(step->e, step->used, step->rest, (uint32_t)tid);
+}
+
+/* e->text[0..used) is expanded; rest is the pattern still to expand. */
+static void expand(struct expansion *e, size_t used, const char *rest)
+{
+    const char *mark = rest;
+    size_t literal;
+
+    while (*mark != '\0' && !placeholder(mark)) ++mark;
+    literal = (size_t)(mark - rest);
+    if (e->result != 0 || used + literal >= sizeof(e->text)) return;
+    memcpy(e->text + used, rest, literal);
+    used += literal;
+    if (*mark == '\0') {
+        e->text[used] = '\0';
+        if (row_present(e->file, &e->bound))
+            e->result = e->visit(e->text, e->context);
+        return;
+    }
+    if (mark[1] == 'u') {
+        unsigned k;
+        for (k = 0; k != _syspage_ptr->num_cpu && e->result == 0; ++k) {
+            e->bound.index = k;
+            expand_number(e, used, mark + 2, k);
+        }
+    } else if (mark[1] == 'p') {
+        e->bound.pid = self_pid();
+        e->bound.tid = guest_thread_main_tid();
+        expand_number(e, used, mark + 2, (uint32_t)self_pid());
+    } else {
+        struct tid_step step;
+        step.e = e;
+        step.used = used;
+        step.rest = mark + 2;
+        guest_thread_for_each(expand_tid, &step);
+    }
+}
+
+/* Visits each present path below directory (a normalised path), over all
+   rows in table order; the first nonzero visit result, or 0. */
+static int for_each_below(const char *directory, expansion_visitor visit,
+    void *context)
+{
+    struct expansion e;
+    size_t i, length = strlen(directory);
+
+    if (length >= sizeof(e.text)) return 0;
+    e.visit = visit;
+    e.context = context;
+    e.result = 0;
+    for (i = 0; i != procfs_file_count && e.result == 0; ++i) {
+        const char *rest;
+        e.file = &procfs_files[i];
+        rest = pattern_match(e.file->path, directory, 0, &e.bound);
+        if (rest == 0) continue;
+        memcpy(e.text, directory, length);
+        expand(&e, length, rest);
+    }
+    return e.result;
 }
 
 /* Directories that exist whatever the PPS data says (power_supply is
@@ -149,28 +321,19 @@ static int always_directory(const char *guest_path)
     return 0;
 }
 
-struct prefix_context {
-    const char *directory;
-    size_t length;
-};
-
-static int prefix_visit(const struct procfs_file *file, unsigned k,
-    const char *path, void *context)
+static int found_visit(const char *path, void *context)
 {
-    struct prefix_context *prefix = context;
-    if (strncmp(path, prefix->directory, prefix->length) != 0 ||
-            path[prefix->length] != '/')
-        return 0;
-    return row_present(file, k);
+    (void)path;
+    (void)context;
+    return 1;
 }
 
-/* A proper prefix of the path of a file that exists now, ending at a '/',
+/* A proper prefix, ending at a '/', of the path of a node that exists now,
    or an always-present directory. */
 static int directory_of_files(const char *guest_path)
 {
-    struct prefix_context prefix = { guest_path, strlen(guest_path) };
     if (always_directory(guest_path)) return 1;
-    return for_each_path(prefix_visit, &prefix);
+    return for_each_below(guest_path, found_visit, 0);
 }
 
 static enum node_kind node_kind(const char *guest_path)
@@ -178,9 +341,12 @@ static enum node_kind node_kind(const char *guest_path)
     char prefix[PATH_MAX];
     size_t length = strlen(guest_path), cut;
     enum node_kind kind = NODE_MISSING;
+    const struct procfs_file *file;
 
     procfs_scope_enter();
-    if (find_file(guest_path) != 0) kind = NODE_FILE;
+    file = find_file(guest_path);
+    if (file != 0)
+        kind = file->kind == PROCFS_SYMLINK ? NODE_SYMLINK : NODE_FILE;
     else if (strcmp(guest_path, "/proc") == 0 ||
             strcmp(guest_path, "/sys") == 0 || directory_of_files(guest_path))
         kind = NODE_DIRECTORY;
@@ -222,10 +388,61 @@ static uint64_t path_inode(const char *guest_path)
     return hash | 1u;
 }
 
-static void fill_stat(const char *guest_path, int directory,
+/* The generated text of the row at guest_path (a file's contents, a link's
+   target) appended to *buffer, which the caller frees; 0 or a negative
+   Linux errno.  One scope covers the presence check and the generator (one
+   PPS read). */
+static int32_t generate_node(const char *guest_path,
+    struct procfs_buffer *buffer)
+{
+    const struct procfs_file *file;
+    struct row_context context;
+    int32_t result;
+
+    procfs_scope_enter();
+    file = find_file_context(guest_path, &context);
+    if (file == 0) result = -LINUX_ENOENT;
+    else {
+        current = context;
+        result = file->generate(buffer);
+    }
+    procfs_scope_leave();
+    return result;
+}
+
+int linux_procfs_symlink_target(const char *guest_path, char *out,
+    size_t size)
+{
+    struct procfs_buffer buffer = { 0, 0, 0 };
+    enum node_kind kind = node_kind(guest_path);
+    int32_t result;
+
+    if (kind != NODE_SYMLINK)
+        return kind == NODE_MISSING || kind == NODE_UNDER_FILE ?
+            (int)node_error(kind) : -LINUX_EINVAL;
+    result = generate_node(guest_path, &buffer);
+    if (result == 0 && buffer.length >= size) result = -LINUX_ENAMETOOLONG;
+    if (result == 0) {
+        memcpy(out, buffer.data, buffer.length);
+        out[buffer.length] = '\0';
+        result = (int32_t)buffer.length;
+    }
+    free(buffer.data);
+    return (int)result;
+}
+
+/* /proc/<n> and below: the caller's own nodes. */
+static int per_process(const char *guest_path)
+{
+    return strncmp(guest_path, "/proc/", 6) == 0 &&
+        guest_path[6] >= '0' && guest_path[6] <= '9';
+}
+
+static void fill_stat(const char *guest_path, enum node_kind kind,
     struct stat64 *out)
 {
     int sys = in_sys(guest_path);
+    int directory = kind == NODE_DIRECTORY;
     time_t boot = (time_t)SYSPAGE_ENTRY(qtime)->boot_time;
 
     memset(out, 0, sizeof(*out));
@@ -233,20 +450,31 @@ static void fill_stat(const char *guest_path, int directory,
     out->st_ino = path_inode(guest_path);
     out->st_mode = directory ? (S_IFDIR | 0555) : (S_IFREG | 0444);
     out->st_nlink = directory ? 2 : 1;
-    out->st_uid = 0;
-    out->st_gid = 0;
+    /* Per-process nodes belong to the caller, as on Linux. */
+    out->st_uid = per_process(guest_path) ? geteuid() : 0;
+    out->st_gid = per_process(guest_path) ? getegid() : 0;
     out->st_size = !directory && sys ? 4096 : 0;
     out->st_blksize = sys ? 4096 : 1024;
     out->st_atime = boot;
     out->st_mtime = boot;
     out->st_ctime = boot;
+    if (kind == NODE_SYMLINK) {
+        char target[PATH_MAX];
+        int length = linux_procfs_symlink_target(guest_path, target,
+            sizeof(target));
+        out->st_mode = S_IFLNK | 0777;
+        /* A link whose target is unavailable (exe with no image path) is
+           still a link, of size 0. */
+        out->st_size = length > 0 ? length : 0;
+    }
 }
 
 int32_t linux_procfs_stat(const char *guest_path, struct stat64 *out)
 {
     enum node_kind kind = node_kind(guest_path);
-    if (kind != NODE_FILE && kind != NODE_DIRECTORY) return node_error(kind);
-    fill_stat(guest_path, kind == NODE_DIRECTORY, out);
+    if (kind == NODE_MISSING || kind == NODE_UNDER_FILE)
+        return node_error(kind);
+    fill_stat(guest_path, kind, out);
     return 0;
 }
 
@@ -258,20 +486,23 @@ int linux_procfs_is_directory(const char *guest_path)
 int32_t linux_procfs_access(const char *guest_path, uint32_t mode)
 {
     enum node_kind kind = node_kind(guest_path);
-    if (kind != NODE_FILE && kind != NODE_DIRECTORY) return node_error(kind);
+    if (kind == NODE_MISSING || kind == NODE_UNDER_FILE)
+        return node_error(kind);
     if ((mode & 2u) != 0) return -LINUX_EACCES;
-    if ((mode & 1u) != 0 && kind == NODE_FILE) return -LINUX_EACCES;
+    if ((mode & 1u) != 0 && kind != NODE_DIRECTORY) return -LINUX_EACCES;
     return 0;
 }
 
 int32_t linux_procfs_readlink(const char *guest_path, char *buffer,
     size_t size)
 {
-    enum node_kind kind = node_kind(guest_path);
-    (void)buffer;
-    (void)size;
-    if (kind != NODE_FILE && kind != NODE_DIRECTORY) return node_error(kind);
-    return -LINUX_EINVAL;
+    char target[PATH_MAX];
+    int length = linux_procfs_symlink_target(guest_path, target,
+        sizeof(target));
+    if (length < 0) return length;
+    if ((size_t)length > size) length = (int)size;
+    memcpy(buffer, target, (size_t)length);
+    return length;
 }
 
 static void put_u32(unsigned char *buffer, size_t offset, uint32_t value)
@@ -287,7 +518,8 @@ int32_t linux_procfs_statfs(const char *guest_path, size_t guest_size,
 
     if (guest_size != 84 && guest_size != 88) return -LINUX_EINVAL;
     kind = node_kind(guest_path);
-    if (kind != NODE_FILE && kind != NODE_DIRECTORY) return node_error(kind);
+    if (kind == NODE_MISSING || kind == NODE_UNDER_FILE)
+        return node_error(kind);
     /* struct statfs64: f_type, f_bsize, then the 64-bit counts (all 0),
        f_fsid (0), f_namelen, f_frsize, f_flags. */
     memset(buffer, 0, sizeof(buffer));
@@ -302,12 +534,13 @@ int32_t linux_procfs_statfs(const char *guest_path, size_t guest_size,
     return 0;
 }
 
-/* The object's data: is-directory, opened with O_PATH (no reads, no
-   listing), the directory listing (names is one block of NUL-separated
-   names, built at open) with its read position, the inode of ".." and the
-   guest path. */
+/* The object's data: is-directory, is-symlink (always with path_only),
+   opened with O_PATH (no reads, no listing), the directory listing (names
+   is one block of NUL-separated names, built at open) with its read
+   position, the inode of ".." and the guest path. */
 struct procfs_data {
     int directory;
+    int symlink;
     int path_only;
     char *names;
     size_t count, cursor;
@@ -319,7 +552,8 @@ struct list_context {
     const char *directory;
     size_t prefix_length;
     char *block;
-    size_t used, total;
+    size_t used, capacity, total;
+    int failed;
 };
 
 /* Adds the first component of path below the listed directory, unless
@@ -329,10 +563,21 @@ static void list_add(struct list_context *list, const char *path)
     const char *child = path + list->prefix_length + 1, *cursor;
     size_t length = strcspn(child, "/"), seen;
 
+    if (list->failed) return;
     for (cursor = list->block, seen = 0; seen != list->total; ++seen) {
         if (strlen(cursor) == length && strncmp(cursor, child, length) == 0)
             return;
         cursor += strlen(cursor) + 1;
+    }
+    if (list->capacity - list->used < length + 1) {
+        size_t capacity = list->capacity * 2 + length + 1;
+        char *grown = realloc(list->block, capacity);
+        if (grown == 0) {
+            list->failed = 1;
+            return;
+        }
+        list->block = grown;
+        list->capacity = capacity;
     }
     memcpy(list->block + list->used, child, length);
     list->block[list->used + length] = '\0';
@@ -346,12 +591,9 @@ static int under_directory(const struct list_context *list, const char *path)
         path[list->prefix_length] == '/';
 }
 
-static int list_visit(const struct procfs_file *file, unsigned k,
-    const char *path, void *context)
+static int list_visit(const char *path, void *context)
 {
-    struct list_context *list = context;
-    if (under_directory(list, path) && row_present(file, k))
-        list_add(list, path);
+    list_add(context, path);
     return 0;
 }
 
@@ -360,30 +602,31 @@ static int list_visit(const struct procfs_file *file, unsigned k,
 int linux_procfs_list(const char *guest_path, char **names, size_t *count)
 {
     enum node_kind kind = node_kind(guest_path);
-    size_t i, capacity = 5;
+    size_t i;
     struct list_context list;
 
     if (kind != NODE_DIRECTORY)
-        return kind == NODE_FILE ? -LINUX_ENOTDIR : (int)node_error(kind);
-    for (i = 0; i != procfs_file_count; ++i)
-        capacity += (strlen(procfs_files[i].path) + 12) *
-            (strstr(procfs_files[i].path, "%u") ?
-                _syspage_ptr->num_cpu : 1u);
-    for (i = 0; i != ALWAYS_COUNT; ++i)
-        capacity += strlen(always_directories[i]) + 1;
-    list.block = malloc(capacity);
+        return kind == NODE_MISSING || kind == NODE_UNDER_FILE ?
+            (int)node_error(kind) : -LINUX_ENOTDIR;
+    list.capacity = 256;
+    list.block = malloc(list.capacity);
     if (list.block == 0) return -LINUX_ENOMEM;
     memcpy(list.block, ".\0..\0", 5);
     list.directory = guest_path;
     list.prefix_length = strlen(guest_path);
     list.used = 5;
     list.total = 2;
+    list.failed = 0;
     procfs_scope_enter();
-    for_each_path(list_visit, &list);
+    for_each_below(guest_path, list_visit, &list);
     procfs_scope_leave();
     for (i = 0; i != ALWAYS_COUNT; ++i)
         if (under_directory(&list, always_directories[i]))
             list_add(&list, always_directories[i]);
+    if (list.failed) {
+        free(list.block);
+        return -LINUX_ENOMEM;
+    }
     *names = list.block;
     *count = list.total;
     return 0;
@@ -397,22 +640,10 @@ static int32_t host_error(void)
 /* Generates the file's text and replaces the shm contents with it. */
 static int32_t regenerate(const char *path, int fd)
 {
-    const struct procfs_file *file;
     struct procfs_buffer buffer = { 0, 0, 0 };
     size_t written = 0;
-    unsigned index;
-    int32_t result;
+    int32_t result = generate_node(path, &buffer);
 
-    /* One scope for the presence check and the generator: one PPS read. */
-    procfs_scope_enter();
-    file = find_file_index(path, &index);
-    if (file == 0) {
-        procfs_scope_leave();
-        return -LINUX_ENOENT;
-    }
-    current_index = index;
-    result = file->generate(&buffer);
-    procfs_scope_leave();
     if (result == 0 && ftruncate(fd, 0) != 0) result = host_error();
     while (result == 0 && written != buffer.length) {
         ssize_t count = pwrite(fd, buffer.data + written,
@@ -521,11 +752,13 @@ static uint64_t parent_inode(const char *guest_path)
 }
 
 /* Wraps fd (the shm backing, already admitted) in an object for the node
-   at guest_path, building a directory's listing unless path_only.  0, or a
-   negative Linux errno with fd left to the caller. */
-static int32_t attach_object(int fd, const char *guest_path, int directory,
-    int path_only)
+   (of kind NODE_FILE, NODE_DIRECTORY or NODE_SYMLINK) at guest_path,
+   building a directory's listing unless path_only.  0, or a negative Linux
+   errno with fd left to the caller. */
+static int32_t attach_object(int fd, const char *guest_path,
+    enum node_kind kind, int path_only)
 {
+    int directory = kind == NODE_DIRECTORY;
     size_t path_length = strlen(guest_path);
     struct guest_fd_object *object = guest_fd_object_new(GUEST_FD_PROCFS,
         &procfs_ops, fd, sizeof(struct procfs_data) + path_length + 1);
@@ -535,6 +768,7 @@ static int32_t attach_object(int fd, const char *guest_path, int directory,
     if (object == 0) return host_error();
     data = guest_fd_object_data(object);
     data->directory = directory;
+    data->symlink = kind == NODE_SYMLINK;
     data->path_only = path_only;
     memcpy(data->path, guest_path, path_length + 1);
     if (directory && !path_only) {
@@ -555,9 +789,10 @@ static int procfs_restore(int fd, int hidden_fd, int second_hidden_fd,
     enum node_kind kind = node_kind(guest_path + path_only);
     (void)hidden_fd;
     (void)second_hidden_fd;
-    if (kind != NODE_FILE && kind != NODE_DIRECTORY) return -1;
-    return attach_object(fd, guest_path + path_only, kind == NODE_DIRECTORY,
-        path_only) == 0 ? 0 : -1;
+    if (kind == NODE_MISSING || kind == NODE_UNDER_FILE ||
+            (kind == NODE_SYMLINK && !path_only)) return -1;
+    return attach_object(fd, guest_path + path_only, kind, path_only) == 0 ?
+        0 : -1;
 }
 
 int linux_procfs_directory_entry(struct guest_fd_object *object,
@@ -623,7 +858,8 @@ int32_t linux_procfs_open(const char *guest_path, uint32_t linux_flags,
 
     (void)host_flags;
     /* O_PATH, as Linux: every flag but O_CLOEXEC and O_DIRECTORY is
-       ignored (O_NOFOLLOW was applied by the lookup). */
+       ignored.  O_NOFOLLOW was applied by the lookup: a link reaches here
+       only as a leaf it didn't follow. */
     if (path_only) linux_flags &= LINUX_O_PATH | LINUX_O_CLOEXEC |
         LINUX_O_DIRECTORY;
     access_mode = linux_flags & LINUX_O_ACCMODE;
@@ -643,7 +879,13 @@ int32_t linux_procfs_open(const char *guest_path, uint32_t linux_flags,
         }
         return node_error(kind);
     }
-    if (kind == NODE_DIRECTORY) {
+    if (kind == NODE_SYMLINK) {
+        /* O_PATH|O_NOFOLLOW opens the link itself, as Linux does. */
+        if ((linux_flags & LINUX_O_DIRECTORY) != 0) return -LINUX_ENOTDIR;
+        if (!path_only)
+            return (linux_flags & LINUX_O_CREAT) != 0 ? -LINUX_EEXIST :
+                -LINUX_ELOOP;
+    } else if (kind == NODE_DIRECTORY) {
         if (access_mode != 0 || (linux_flags & LINUX_O_CREAT) != 0)
             return -LINUX_EISDIR;
     } else {
@@ -656,9 +898,7 @@ int32_t linux_procfs_open(const char *guest_path, uint32_t linux_flags,
     if (fd < 0) return host_error();
     result = kind == NODE_DIRECTORY || path_only ? 0 :
         regenerate(guest_path, fd);
-    if (result == 0)
-        result = attach_object(fd, guest_path, kind == NODE_DIRECTORY,
-            path_only);
+    if (result == 0) result = attach_object(fd, guest_path, kind, path_only);
     if (result == 0 && lseek(fd, 0, SEEK_SET) != 0) result = host_error();
     /* shm_open leaves FD_CLOEXEC set (and QNX's F_SETFD returns the old
        flags, not 0), so set or clear it as the guest asked. */
@@ -692,7 +932,8 @@ int linux_procfs_fstat(int fd, struct stat64 *out)
     struct procfs_data *data;
     if (object == 0) return 0;
     data = guest_fd_object_data(object);
-    fill_stat(data->path, data->directory, out);
+    fill_stat(data->path, data->directory ? NODE_DIRECTORY :
+        data->symlink ? NODE_SYMLINK : NODE_FILE, out);
     guest_fd_put(object);
     return 1;
 }
