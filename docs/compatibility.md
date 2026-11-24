@@ -241,21 +241,31 @@ Calls and descriptors:
   as root has not been tested.
 - **Refused calls.** Every call that would change the tree (`mkdir`,
   `O_CREAT`, `unlink`, `rename`, `symlink`, `chmod`, `utimensat`,
-  `truncate`, write-mode `open`) fails with `EACCES`. So does every path
-  call that doesn't handle the synthetic tree. Linux gives `EPERM` for
+  `truncate`, write-mode `open`) fails, and so does every path call that
+  doesn't handle the synthetic tree. The errno follows the node: a name
+  being created (`mkdir`, `mknod`, `symlink`, the new name of `link` or
+  `rename`) that already exists gives `EEXIST`, so `mkdir -p /proc/sys`
+  works; a missing node gives `ENOENT`, or `ENOTDIR` below a file; any
+  other call on an existing node gives `EACCES`. Linux gives `EPERM` for
   `chmod` and `EXDEV` for `rename` out of `/proc`. `fchmod` and `fchown`
   on an open descriptor give `EPERM`, as Linux does. `mmap` of a
-  descriptor fails with `ENODEV`.
+  descriptor fails with `ENODEV` (Linux gives `EBADF` for an `O_PATH`
+  one).
 - **Each open file is one shared-memory descriptor.** It is regenerated
   when it is read at offset 0, so a reader that seeks back to 0 sees fresh
-  values. A `readv` on it returns at most 64 bytes per call.
+  values. A `readv` on it returns at most 64 bytes per call. Two readers
+  sharing one open file description (after `dup`, `fork` or between
+  threads, or a concurrent `pread(fd, ..., 0)`) can race at offset 0: one
+  regenerates the text while the other reads it, and the reader may see
+  empty or mixed text. Linux serialises the two.
 - **Directory rewind doesn't reset.** `rewinddir` or `lseek(fd, 0)` on an
   open `/proc` or `/sys` directory doesn't restart the listing, as with
   other directories under Linuxemu. Open the directory again to re-scan
   it. `d_type` is always `DT_UNKNOWN`.
 - **`O_PATH` works only in `/proc` and `/sys`.** There, `fstat`, `fchdir`
   and use as an `openat` base work, and `read`, `pread` and `getdents64`
-  fail with `EBADF`, as on Linux. `fcntl(F_GETFL)` shows `O_RDONLY`, not
+  fail with `EBADF`, as on Linux. `lseek` on one works, where Linux gives
+  `EBADF`. `fcntl(F_GETFL)` shows `O_RDONLY`, not
   `O_PATH`. Elsewhere `O_PATH` still fails with `EINVAL`, because QNX has
   no such descriptor.
 

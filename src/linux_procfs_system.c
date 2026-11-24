@@ -358,7 +358,7 @@ static int read_pps(const char *path, char **text, size_t *length)
         ssize_t count;
         int error, fd;
         if (buffer == 0) return -1;
-        fd = open(path, O_RDONLY);
+        fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
             free(buffer);
             return -1;

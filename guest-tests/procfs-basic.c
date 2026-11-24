@@ -19,8 +19,12 @@
  *   16 /proc/uptime read one byte at a time is two space-separated
  *      decimals with two fraction digits and a trailing newline
  *   17 statfs f_type: /proc 0x9fa0, /sys 0x62656572
- *   18 mkdir, creat, unlink, rename, symlink, chmod, truncate and
- *      utimensat on /proc paths fail EACCES and create nothing
+ *   18 changes to /proc paths: creat, unlink, rename, chmod, truncate and
+ *      utimensat of /proc/version fail EACCES; mkdir and symlink of a
+ *      missing name fail ENOENT and create nothing; mkdir of an existing
+ *      node (/proc, /proc/sys, /sys/class) fails EEXIST, so a mkdir -p
+ *      walk succeeds; unlink of a missing node is ENOENT; rmdir below a
+ *      file ENOTDIR
  *   19 open through a guest symlink to /proc/version reads the file
  *   20 readlink of /proc/version fails EINVAL
  *   21 3000 open/read/close cycles leak no descriptor
@@ -49,6 +53,9 @@
  *      fail EBADF.  /proc/uptime opens (O_WRONLY ignored, as Linux does),
  *      fstat works, read and pread fail EBADF.  O_PATH|O_DIRECTORY on a
  *      file is ENOTDIR, a missing file ENOENT
+ *   38 sendfile64 from a /proc file at offset 0 after lseek(0) copies
+ *      fresh text; from an O_PATH /proc fd EBADF; from a /proc directory
+ *      EINVAL; into a /proc fd EBADF
  *   35 (last, it execs) exec carry: a /proc/uptime fd without FD_CLOEXEC
  *      survives execve of this fixture, with no FD_CLOEXEC from a plain open (fstat 0444, st_dev 0x15, a later
  *      read is larger); a /proc/version fd left close-on-exec is gone
@@ -63,6 +70,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <sys/mman.h>
+#include <sys/sendfile.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -288,15 +296,26 @@ int main(int argc, char **argv)
     if ((unsigned long)filesystem.f_type != 0x62656572) fail(17);
 
     /* 18 */
-    if (!expect_errno(mkdir("/proc/x", 0755), EACCES) ||
+    if (!expect_errno(mkdir("/proc/x", 0755), ENOENT) ||
             !expect_errno(open("/proc/newfile", O_CREAT | O_WRONLY, 0644),
                 EACCES) ||
             !expect_errno(unlink("/proc/version"), EACCES) ||
             !expect_errno(rename("/proc/version", "/tmp/x"), EACCES) ||
-            !expect_errno(symlink("/tmp", "/proc/l"), EACCES) ||
+            !expect_errno(symlink("/tmp", "/proc/l"), ENOENT) ||
             !expect_errno(chmod("/proc/version", 0600), EACCES) ||
             !expect_errno(truncate("/proc/version", 0), EACCES) ||
             !expect_errno(utimensat(AT_FDCWD, "/proc/version", 0, 0), EACCES))
+        fail(18);
+    if (!expect_errno(mkdir("/proc", 0755), EEXIST) ||
+            !expect_errno(mkdir("/proc/sys", 0755), EEXIST) ||
+            !expect_errno(mkdir("/sys/class", 0755), EEXIST) ||
+            !expect_errno(mkdir("/proc/version", 0755), EEXIST) ||
+            !expect_errno(unlink("/proc/nonexistent"), ENOENT) ||
+            !expect_errno(rmdir("/proc/version/x"), ENOTDIR))
+        fail(18);
+    /* what mkdir -p /proc/sys does: each component, EEXIST accepted */
+    if ((mkdir("/proc", 0755) != 0 && errno != EEXIST) ||
+            (mkdir("/proc/sys", 0755) != 0 && errno != EEXIST))
         fail(18);
     if (!expect_errno(stat("/proc/x", &fd_status), ENOENT) ||
             !expect_errno(stat("/proc/newfile", &fd_status), ENOENT))
@@ -510,6 +529,61 @@ int main(int argc, char **argv)
                 ENOTDIR) ||
                 !expect_errno(open("/proc/missing", O_PATH), ENOENT))
             fail(37);
+    }
+
+    /* 38 */
+    {
+        char text[256];
+        char copy[256];
+        int in, out, directory, path_only;
+        double before, after;
+        ssize_t length;
+        off_t zero = 0;
+        unlink("/tmp/procfs-basic-send");
+        out = open("/tmp/procfs-basic-send", O_RDWR | O_CREAT | O_TRUNC, 0600);
+        in = open("/proc/uptime", O_RDONLY);
+        if (out < 0 || in < 0) fail(38);
+        length = read(in, text, sizeof(text) - 1);
+        if (length <= 0) fail(38);
+        text[length] = '\0';
+        before = first_value(text);
+        sleep(2);
+        if (lseek(in, 0, SEEK_SET) != 0) fail(38);
+        length = sendfile(out, in, 0, 64);
+        if (length <= 0 || lseek(out, 0, SEEK_SET) != 0) fail(38);
+        length = read(out, copy, sizeof(copy) - 1);
+        if (length <= 0) fail(38);
+        copy[length] = '\0';
+        after = first_value(copy);
+        errno = 0;
+        if (after < before + 1.5) fail(38);
+        /* with an offset pointer at 0 as well */
+        sleep(1);
+        if (ftruncate(out, 0) != 0 || lseek(out, 0, SEEK_SET) != 0) fail(38);
+        length = sendfile(out, in, &zero, 64);
+        if (length <= 0 || lseek(out, 0, SEEK_SET) != 0) fail(38);
+        length = read(out, copy, sizeof(copy) - 1);
+        if (length <= 0) fail(38);
+        copy[length] = '\0';
+        errno = 0;
+        if (first_value(copy) < after + 0.9) fail(38);
+        path_only = open("/proc/uptime", O_PATH);
+        directory = open("/proc/sys", O_RDONLY);
+        if (path_only < 0 || directory < 0) fail(38);
+        if (!expect_errno((int)sendfile(out, path_only, 0, 16), EBADF) ||
+                !expect_errno((int)sendfile(out, directory, 0, 16), EINVAL))
+            fail(38);
+        close(in);
+        close(path_only);
+        close(directory);
+        /* a /proc fd as the output is not open for writing */
+        in = open("/tmp/procfs-basic-send", O_RDONLY);
+        out = open("/proc/version", O_RDONLY);
+        if (in < 0 || out < 0) fail(38);
+        if (!expect_errno((int)sendfile(out, in, 0, 16), EBADF)) fail(38);
+        close(in);
+        close(out);
+        unlink("/tmp/procfs-basic-send");
     }
 
     /* 35: execs this fixture, so it runs last */

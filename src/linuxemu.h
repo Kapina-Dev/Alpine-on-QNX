@@ -137,8 +137,11 @@ int guest_path_lookup(const char *host_directory, const char *path,
     size_t host_path_size, int *synthetic);
 /* 1 and the guest path when host_path is root+/proc… or root+/sys…. */
 int guest_path_synthetic(const char *host_path, char *guest, size_t size);
-/* The resolve forms above refuse (EACCES) a path that reaches /proc or
-   /sys: only procfs-aware call sites use guest_path_lookup. */
+/* Refuses a procfs-unaware call on a synthetic host_path: -1 with errno
+   EEXIST (creating, node exists), ENOENT/ENOTDIR (node missing) or EACCES. */
+int guest_path_refuse(const char *host_path, int creating);
+/* The resolve forms above refuse a path that reaches /proc or /sys through
+   guest_path_refuse: only procfs-aware call sites use guest_path_lookup. */
 int guest_path_getcwd(char *buffer, size_t size);
 int guest_path_readlink(const char *path, char *buffer, size_t size);
 int guest_path_chdir(const char *path);

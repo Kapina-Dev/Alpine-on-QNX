@@ -703,8 +703,13 @@ static int restore_one(const char *record, size_t length)
     }
     if (restore_functions[type] == 0 ||
             restore_functions[type]((int)fd, (int)hidden, (int)second,
-                path) != 0)
+                path) != 0) {
+        /* A procfs fd that can't be re-attached is only a shm file holding
+           stale text that accepts writes: close it, so the guest sees EBADF
+           as on Linux when the file has gone.  Other types keep their fd. */
+        if (type == GUEST_FD_PROCFS) close((int)fd);
         return -1;
+    }
     if (hidden >= 0) {
         int flags = fcntl((int)hidden, F_GETFD);
         if (flags >= 0) fcntl((int)hidden, F_SETFD, flags | FD_CLOEXEC);

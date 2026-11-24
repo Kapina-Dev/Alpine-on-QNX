@@ -312,15 +312,36 @@ int guest_path_synthetic(const char *host_path, char *guest, size_t size)
     return 1;
 }
 
+#define LINUX_ENOENT 2
+#define LINUX_ENOTDIR 20
+
+/* The one refusal of a procfs-unaware call on a synthetic path.  A call
+   that creates (creating: the new name of mkdir, mknod, symlink, link,
+   rename) finds an existing node and gets EEXIST; a missing node (or a
+   component under a file) gets the procfs lookup's ENOENT or ENOTDIR, as
+   Linux says; anything else on an existing node is EACCES.  Always -1. */
+int guest_path_refuse(const char *host_path, int creating)
+{
+    char guest[PATH_MAX];
+    struct stat64 status;
+    int32_t found;
+
+    errno = EACCES;
+    if (guest_path_synthetic(host_path, guest, sizeof(guest)) != 1) return -1;
+    found = linux_procfs_stat(guest, &status);
+    if (found == -LINUX_ENOENT) errno = ENOENT;
+    else if (found == -LINUX_ENOTDIR) errno = ENOTDIR;
+    else if (found == 0 && creating) errno = EEXIST;
+    return -1;
+}
+
 /* The resolve forms are for call sites that would hand the host path to a
    host call: a path into the synthetic tree has no host file, so they
    refuse it as Linux refuses changes to procfs. */
-static int refuse_synthetic(int result, int synthetic)
+static int refuse_synthetic(int result, int synthetic, const char *host_path,
+    int creating)
 {
-    if (result == 0 && synthetic) {
-        errno = EACCES;
-        return -1;
-    }
+    if (result == 0 && synthetic) return guest_path_refuse(host_path, creating);
     return result;
 }
 
@@ -330,7 +351,8 @@ int guest_path_resolve(const char *path, int allow_missing_leaf,
     int synthetic;
     int result = guest_path_lookup(0, path, allow_missing_leaf, 0,
         host_path, host_path_size, &synthetic);
-    return refuse_synthetic(result, synthetic);
+    return refuse_synthetic(result, synthetic, host_path,
+        allow_missing_leaf);
 }
 
 int guest_path_resolve_nofollow(const char *path, char *host_path,
@@ -339,7 +361,7 @@ int guest_path_resolve_nofollow(const char *path, char *host_path,
     int synthetic;
     int result = guest_path_lookup(0, path, 0, 1, host_path, host_path_size,
         &synthetic);
-    return refuse_synthetic(result, synthetic);
+    return refuse_synthetic(result, synthetic, host_path, 0);
 }
 
 int guest_path_resolve_at(const char *host_directory, const char *path,
@@ -359,7 +381,7 @@ int guest_path_resolve_at(const char *host_directory, const char *path,
     }
     result = guest_path_lookup(host_directory, path, allow_missing_leaf,
         nofollow, host_path, host_path_size, &synthetic);
-    return refuse_synthetic(result, synthetic);
+    return refuse_synthetic(result, synthetic, host_path, allow_missing_leaf);
 }
 
 int guest_path_from_host(const char *host_path, char *output, size_t size)

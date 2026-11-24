@@ -1,5 +1,8 @@
 /* File calls QNX lacks: vector positional I/O and sendfile64, emulated with
-   loops.  These run inside the SIGILL handler: no malloc, no stdio. */
+   loops.  These run inside the SIGILL handler: no stdio, and no malloc of
+   their own, but linux_statfs64 on a /proc or /sys path may reach the procfs
+   generators (read_pps), which malloc and open a transient close-on-exec
+   host fd; the allocation is freed before the call returns. */
 #include "linuxemu.h"
 #include "guest_fd.h"
 #include "linux_procfs.h"
@@ -146,9 +149,20 @@ static int32_t sendfile_transfer(int out_fd, int in_fd,
     int64_t offset = 0;
     uint32_t total = 0;
     int32_t error = 0;
+    int procfs_input = 0;
+    struct stat64 status;
 
     if (guest_fd_is_hidden(out_fd) || guest_fd_is_hidden(in_fd))
         return -LINUX_EBADF;
+    /* procfs: an O_PATH fd can't be read, a directory isn't a file to copy
+       from, and a procfs fd is never open for writing. */
+    if (guest_fd_is_typed(out_fd) && linux_procfs_fstat(out_fd, &status))
+        return -LINUX_EBADF;
+    if (guest_fd_is_typed(in_fd) && linux_procfs_fstat(in_fd, &status)) {
+        procfs_input = 1;
+        if (linux_procfs_path_only(in_fd)) return -LINUX_EBADF;
+        if (S_ISDIR(status.st_mode)) return -LINUX_EINVAL;
+    }
     if (lseek64(in_fd, 0, SEEK_CUR) < 0) {
         uint32_t arguments[6];
         /* a bad descriptor and the like keep their own error */
@@ -166,6 +180,10 @@ static int32_t sendfile_transfer(int out_fd, int in_fd,
         memcpy(&offset, offset_pointer, sizeof(offset));
         if (offset < 0) return -LINUX_EINVAL;
     }
+    /* a read starting at offset 0 sees fresh text, as for read/pread */
+    if (procfs_input && (offset_pointer != 0 ? offset == 0 :
+            lseek64(in_fd, 0, SEEK_CUR) == 0))
+        linux_procfs_refresh(in_fd);
     if (count > SENDFILE_MAX) count = SENDFILE_MAX;
     while (total < count) {
         uint32_t chunk = count - total;

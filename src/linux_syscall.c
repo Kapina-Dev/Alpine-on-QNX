@@ -440,17 +440,16 @@ static int lookup_at(int directory_fd, const char *guest_path,
 }
 
 /* The synthetic tree has no host file: calls that would act on one
-   (mkdir, unlink, rename, chmod, ...) are refused with EACCES. */
+   (mkdir, unlink, rename, chmod, ...) are refused by guest_path_refuse
+   (EEXIST for a name being created, ENOENT/ENOTDIR for a missing node,
+   else EACCES).  allow_missing_leaf is set exactly for the new names. */
 static int resolve_at(int directory_fd, const char *guest_path,
     int allow_missing_leaf, int nofollow, char *host_path, size_t host_path_size)
 {
     int synthetic;
     if (lookup_at(directory_fd, guest_path, allow_missing_leaf, nofollow,
             host_path, host_path_size, &synthetic) != 0) return -1;
-    if (synthetic) {
-        errno = EACCES;
-        return -1;
-    }
+    if (synthetic) return guest_path_refuse(host_path, allow_missing_leaf);
     return 0;
 }
 
