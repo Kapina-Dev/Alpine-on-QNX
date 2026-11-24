@@ -217,8 +217,12 @@ int32_t linux_sendfile64(int out_fd, int in_fd, int64_t *offset_pointer,
 int32_t linux_fallocate(int fd, uint32_t mode, int64_t offset, int64_t length)
 {
     int error;
+    struct stat64 status;
     if (guest_fd_is_hidden(fd)) return -LINUX_EBADF;
     if (offset < 0 || length <= 0) return -LINUX_EINVAL;
+    /* a procfs fd is not open for writing (Linux checks after EINVAL) */
+    if (guest_fd_is_typed(fd) && linux_procfs_fstat(fd, &status))
+        return -LINUX_EBADF;
     if (offset > INT64_MAX - length) return -LINUX_EFBIG;
     if (mode != 0) {
         /* KEEP_SIZE, punch hole, collapse and zero range have no QNX

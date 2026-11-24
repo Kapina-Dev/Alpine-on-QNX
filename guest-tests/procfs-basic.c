@@ -28,6 +28,11 @@
  *   23 execve of /proc/version fails EACCES
  *   24 readlink of /proc/self/exe is still argv[0]; /proc/self/fd/0 still
  *      answers when stdin is a terminal
+ *   25 fchmod on a /proc fd fails EPERM and the mode stays 0444
+ *   26 fchown and fchownat(fd, "", AT_EMPTY_PATH) on a /proc fd fail EPERM
+ *   27 fallocate on a /proc fd fails EBADF; the text still ends at EOF
+ *   28 statvfs("/proc").f_flag has ST_RELATIME (0x1000), not ST_NOATIME
+ *      (0x400)
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -38,6 +43,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -277,6 +283,40 @@ int main(int argc, char **argv)
         link[length] = '\0';
         errno = 0;
         if (strncmp(link, "/dev/", 5) != 0) fail(24);
+    }
+
+    /* 25 */
+    fd = open("/proc/version", O_RDONLY);
+    if (fd < 0) fail(25);
+    if (!expect_errno(fchmod(fd, 0600), EPERM)) fail(25);
+    if (fstat(fd, &fd_status) != 0) fail(25);
+    errno = 0;
+    if ((fd_status.st_mode & 07777) != 0444) fail(25);
+
+    /* 26 */
+    if (!expect_errno(fchown(fd, getuid(), getgid()), EPERM) ||
+            !expect_errno(fchownat(fd, "", getuid(), getgid(),
+                AT_EMPTY_PATH), EPERM))
+        fail(26);
+
+    /* 27 */
+    if (!expect_errno(fallocate(fd, 0, 0, 65536), EBADF)) fail(27);
+    if (lseek(fd, 0, SEEK_SET) != 0) fail(27);
+    length = read_all(fd, text, sizeof(text));
+    errno = 0;
+    if (length <= 0 || (size_t)length != strlen(text) ||
+            text[length - 1] != '\n')
+        fail(27);
+    close(fd);
+
+    /* 28 */
+    {
+        struct statvfs mount_status;
+        if (statvfs("/proc", &mount_status) != 0) fail(28);
+        errno = 0;
+        if ((mount_status.f_flag & 0x1000) == 0 ||
+                (mount_status.f_flag & 0x400) != 0)
+            fail(28);
     }
     return 0;
 }

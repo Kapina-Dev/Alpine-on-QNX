@@ -666,6 +666,8 @@ static int32_t linux_fchmod(int descriptor, uint32_t mode)
     int saved_errno;
 
     if (guest_fd_is_hidden(descriptor)) return -EBADF;
+    /* procfs nodes belong to root: Linux gives a non-owner EPERM */
+    if (procfs_fd(descriptor)) return -EPERM;
     if (fchmod(descriptor, (mode_t)(mode & 07777u)) == 0) return 0;
     saved_errno = errno;
     /* Linux changes only a socket inode's mode, which no path shows; QNX
@@ -731,6 +733,7 @@ int32_t linux_chown_at(int directory_fd, const char *guest_path,
                 (gid_t)gid));
         }
         if (guest_fd_is_hidden(directory_fd)) return -EBADF;
+        if (procfs_fd(directory_fd)) return -EPERM;
         return linux_host_result(fchown(directory_fd, (uid_t)uid,
             (gid_t)gid));
     }
@@ -745,6 +748,7 @@ int32_t linux_chown_at(int directory_fd, const char *guest_path,
 static int32_t linux_fchown(int descriptor, uint32_t uid, uint32_t gid)
 {
     if (guest_fd_is_hidden(descriptor)) return -EBADF;
+    if (procfs_fd(descriptor)) return -EPERM;
     return linux_host_result(fchown(descriptor, (uid_t)uid, (gid_t)gid));
 }
 

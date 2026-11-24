@@ -197,9 +197,9 @@ int32_t linux_procfs_statfs(const char *guest_path, size_t guest_size,
     put_u32(buffer, 4, 4096u);
     put_u32(buffer, 56, 255u);
     put_u32(buffer, 60, 4096u);
-    /* ST_NOSUID | ST_NODEV | ST_NOEXEC | ST_RELATIME: the mount options
-       Linux gives proc and sysfs. */
-    put_u32(buffer, 64, 0x2u | 0x4u | 0x8u | 0x400u);
+    /* ST_NOSUID | ST_NODEV | ST_NOEXEC | ST_RELATIME (0x1000; 0x400 is
+       ST_NOATIME): the mount options Linux gives proc and sysfs. */
+    put_u32(buffer, 64, 0x2u | 0x4u | 0x8u | 0x1000u);
     memcpy(out, buffer, guest_size);
     return 0;
 }
