@@ -38,8 +38,6 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static void *mutexer(void *arg)
 { (void)arg; pthread_mutex_lock(&mu); pthread_mutex_lock(&mu); return 0; }
 
-static void *stopped_target(void *arg) { (void)arg; for (;;) sleep(1000); return 0; }
-
 /* Read a small procfs text file into buf. */
 static int slurp(const char *path, char *buf, size_t cap, size_t *len)
 {
@@ -63,8 +61,6 @@ static void probe(const char *tag, pid_t pid)
     procfs_status st;
     int fd, nseg, n, r;
     unsigned long long vsize = 0, private_sz = 0, text_sz = 0;
-    unsigned long long hw_pages = 0, pgcount = 0;
-    long page = sysconf(_SC_PAGESIZE);
 
     snprintf(path, sizeof path, "/proc/%d/as", (int)pid);
     fd = open(path, O_RDONLY);
@@ -101,26 +97,6 @@ static void probe(const char *tag, pid_t pid)
             }
             printf("%s.mapinfo.segments=%d total_size=%llu private_size=%llu exec_size=%llu\n",
                 tag, n, U64(vsize), U64(private_sz), U64(text_sz));
-            /* Resident pages: PAGEDATA gives one entry per page with PG_* bits. */
-            for (int i = 0; i < n; ++i) {
-                static procfs_mapinfo pg[1024];
-                unsigned long long done = 0;
-                while (done < seg[i].size) {
-                    int got = 0;
-                    pg[0].vaddr = seg[i].vaddr + done;
-                    r = devctl(fd, DCMD_PROC_PAGEDATA, pg, sizeof pg, &got);
-                    if (r != EOK || got <= 0) break;
-                    for (int k = 0; k < got; ++k) {
-                        pgcount += pg[k].size / (unsigned long long)page;
-                        if (pg[k].flags & PG_HWMAPPED)
-                            hw_pages += pg[k].size / (unsigned long long)page;
-                        done += pg[k].size;
-                    }
-                }
-                if (r != EOK && i == 0) { printf("%s.pagedata=%s\n", tag, strerror(r)); break; }
-            }
-            printf("%s.pagedata.pages=%llu hwmapped_pages=%llu hwmapped_kb=%llu\n", tag,
-                pgcount, hw_pages, hw_pages * (unsigned long long)page / 1024);
         }
     }
 
@@ -175,7 +151,7 @@ static void probe(const char *tag, pid_t pid)
 
 int main(int argc, char **argv)
 {
-    pthread_t t[3];
+    pthread_t t[2];
     char tag[32];
     struct timespec ts;
     volatile char *touch;
@@ -187,7 +163,7 @@ int main(int argc, char **argv)
     printf("monotonic_nsec=%llu\n", U64(ts.tv_sec) * 1000000000ull + U64(ts.tv_nsec));
     printf("boot_time=%llu\n", U64(SYSPAGE_ENTRY(qtime)->boot_time));
 
-    /* Self: a sleeping thread, a mutex-blocked thread, a nanosleeping one. */
+    /* Self: a nanosleeping thread and a mutex-blocked thread. */
     pthread_create(&t[0], 0, sleeper, 0);
     pthread_mutex_lock(&mu);
     pthread_create(&t[1], 0, mutexer, 0);
@@ -201,7 +177,6 @@ int main(int argc, char **argv)
     for (int i = 0; i < (4 << 20); i += 4096) touch[i] = 1;
     printf("self.touched=4194304\n");
     probe("self.touched", getpid());
-    (void)stopped_target;
     for (int a = 1; a < argc; ++a) {
         snprintf(tag, sizeof tag, "pid%s", argv[a]);
         probe(tag, (pid_t)atoi(argv[a]));

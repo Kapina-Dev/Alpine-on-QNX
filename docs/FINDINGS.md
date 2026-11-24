@@ -1849,67 +1849,145 @@ check 19).
 `native-probes/phase5-self-probe.c` (built by `scripts/build-native-probes.sh`)
 prints, for its own pid and for pids given as arguments, what
 `DCMD_PROC_INFO`, `DCMD_PROC_MAPINFO`, `DCMD_PROC_TIDSTATUS` and the
-`/proc/<pid>/{vmstat,mappings}` files give. Run as devuser with a 3-thread
-self (main, a nanosleeping thread, a mutex-blocked thread) and the devuser
-sshd (pid 623571167). All of it is reached through
-`open("/proc/<pid>/as")` plus `devctl`, the same interface `pidin` uses, so
-it is a standard QNX interface, not Passport-specific. The `vmstat` and
-`mappings` text files also exist but are only a second view of the same data.
+`/proc/<pid>/{vmstat,mappings}` files give. Run as devuser on the Passport
+with a 3-thread self (main, a nanosleeping thread, a mutex-blocked thread)
+and the devuser sshd (pid 623571167). Everything is reached through
+`open("/proc/<pid>/as")` plus `devctl`, the interface `pidin` uses, and
+through the `vmstat` and `mappings` files beside it. Measured on the
+Passport; these are standard QNX interfaces, expected to hold on the Q20
+Classic and Q5 (not run there).
 
-**Chosen sources (rely on these on every device):**
+**Chosen sources.** "Measured" = read straight from a QNX field; "derived" =
+computed from measured values.
 
-| Linux field | QNX source |
-|---|---|
-| VmSize | sum of `procfs_mapinfo.size` over `DCMD_PROC_MAPINFO` (self: 2789376 bytes, 6983680 after a 4 MiB `mmap`; sshd 3837952). Equals `vmstat` `as_stats.map_size` (0x6a6 pages x 4096 = 6.648 MB) |
-| RssAnon | `debug_process_t.private_mem` from `DCMD_PROC_INFO` (sshd 331776 = 324K; self 1404928, then 5599232 after the 4 MiB `mmap`). Same as `vmstat` `anon_rsv` (sshd 0x51 = 324K) and as the MEMORY column of plain `pidin` (sshd `324k`) |
-| RssFile | VmSize minus `private_mem` (sshd 3837952 - 331776 = 3506176). QNX file mappings are `MAP_PRIVATE`, so there is no separate shared figure: `vmstat` `map_shared`, `map_phys`, `rss_wired`, `rss_object` and `rss_anon` are all 0 |
-| VmRSS | RssAnon + RssFile, i.e. the same number as VmSize (see below). Nothing on QNX reports a smaller resident set |
-| Thread state | `DCMD_PROC_TIDSTATUS` `debug_thread_t.state` (an `_THREAD_STATE` value from `<sys/states.h>`) |
-| Start time | `debug_process_t.start_time` (`DCMD_PROC_INFO`) |
+| Linux field | Source | Label |
+|---|---|---|
+| VmSize | sum of `procfs_mapinfo.size` over `DCMD_PROC_MAPINFO` | measured |
+| VmRSS | `vmstat` `as_stats.map_size`, in pages (= the count of `mappings` lines) | measured |
+| RssAnon | `debug_process_t.private_mem` from `DCMD_PROC_INFO` | measured |
+| RssFile | `max(0, VmRSS - RssAnon)`: resident non-private | derived |
+| RssShmem | 0 | unmeasured |
+| Thread state | `DCMD_PROC_TIDSTATUS` `debug_thread_t.state` | measured |
+| Start time | `debug_process_t.start_time` (`DCMD_PROC_INFO`) | measured |
 
-**RSS caveats:**
-- `rss_*` counters in `vmstat` are 0 for every process, so they are not a source.
-- `mappings` lists one line per page, each with `mi_paddr` non-zero: self 678
-  pages (2712 KB) before the `mmap`, 1702 after; sshd 936 pages (3744 KB),
-  against a `MAPINFO` total of 3748 KB. It counts only pages that have a
-  physical address, but touching the new region changed nothing (1702 lines
-  before and after): QNX backs `MAP_ANON` memory when it is mapped. So resident
-  = mapped here, and VmRSS = VmSize is the honest value, not a fake.
-- `DCMD_PROC_PAGEDATA` over every segment returned counts far above the real
-  page count (12258 pages for a 2.7 MB process) and the same total before and
-  after touching: the probe's per-entry sizing of that call isn't reliable, so
-  it is not used.
-- `DCMD_PROC_INFO.private_mem` includes the mapped stack reservation, and
-  `pidin mem` per-library code/data columns sum lower than `MAPINFO`'s total
-  (sshd: libraries and data 3204K, `MAPINFO` 3748K); the two aren't expected to
-  match exactly. The reliable cross-check is `private_mem` = `pidin` MEMORY.
+Linux defines RSS = anon + file + shmem, so RssFile absorbs everything
+resident and not private (QNX has no shmem figure).
 
-**Thread state:** `DCMD_PROC_TIDSTATUS` with `tid` set returns that thread or
-the next live one, and updates `tid`; loop until it fails. Observed states:
-`NANOSLEEP` (12) and `MUTEX` (13) for the two extra threads, `SIGWAITINFO` (11)
-for sshd's thread, and `REPLY` (6) for the probe's own thread while it asks
-procfs (so the caller must report itself as `R`, as the pinned spec says).
-`nsec_since_block` is 0 for running or ready threads and the blocked time in
-nanoseconds (ms resolution) otherwise. States not seen on the device but in
-`<sys/states.h>`: DEAD 0, RUNNING 1, READY 2, STOPPED 3, SEND 4, RECEIVE 5,
-REPLY 6, STACK 7, WAITTHREAD 8, WAITPAGE 9, SIGSUSPEND 10, SIGWAITINFO 11,
-NANOSLEEP 12, MUTEX 13, CONDVAR 14, JOIN 15, INTR 16, SEM 17, WAITCTX 18,
-NET_SEND 19, NET_REPLY 20. Mapping to Linux: RUNNING/READY -> `R`, STOPPED ->
-`T`, DEAD -> `Z`, every other state is a block -> `S`. Thread numbering is 1..n
-per process.
+**Relationships measured (this run, pages of 4096 bytes):**
 
-**Start time:** `start_time` is realtime (epoch) nanoseconds, not time since
-boot: the probe's own value 1795544191598826614 is its launch time (realtime
-1795544191 s), and sshd's 1795524406752069101 is 12:46:46 UTC, which agrees
-with the sshd `start time` of `Nov 24 12:46` in `pidin`. Linux `starttime`
-(clock ticks since boot at 100 Hz) = `(start_time - qtime.boot_time * 10^9) /
-10^7`, with `SYSPAGE_ENTRY(qtime)->boot_time` = 1795430183 (Nov 23 10:36:23
-UTC, the `BootTime` of `pidin info`). For sshd that is 9422375 ticks (94223.75
-s after boot). The thread's own `debug_thread_t.start_time` is the same clock.
-Also from `DCMD_PROC_INFO`: `utime`, `stime`, `cutime`, `cstime` in
-nanoseconds (sshd 158 ms, 214 ms, 1785.7 s, 195.3 s), `parent`, `pgrp`, `sid`,
-`num_threads`, `priority` (10), `sig_ignore`/`sig_pending`.
+| | MAPINFO total | `vmstat` `map_size` | `mappings` lines (paddr != 0) |
+|---|---|---|---|
+| self, before | 666 | 663 | 663 |
+| self, after 4 MiB `mmap` | 1690 | 1687 | 1687 |
+| self, after touching it | 1690 | 1687 | 1687 |
+| sshd | 937 | 936 | 936 |
 
-**Access:** another user's process is not readable as devuser (EPERM, see the
-Phase 5 probe above); the sshd above is the devuser's own. For a pid that
-can't be opened, `/proc/<pid>` needs a fallback outside this probe's findings.
+- `map_size` is not VmSize: it is smaller than the MAPINFO total by 1 to 3
+  pages and equals the number of `mappings` lines, each of which has a non-zero
+  `mi_paddr`, i.e. the resident pages. (Why MAPINFO has those few extra pages
+  is not established.)
+- `private_mem` = `vmstat` `anon_rsv` = the `pidin` MEMORY column: sshd
+  331776 bytes = `anon_rsv` 0x51 pages = `324k`.
+- The 4 MiB `mmap` raised MAPINFO, `map_size` and `private_mem` by 4 MiB (+1024
+  pages, +4194304 bytes) at `mmap` time; writing every page of it changed
+  nothing. So on QNX the anonymous memory is resident when mapped, and a
+  not-yet-touched page still counts in VmRSS.
+- Every MAPINFO segment of sshd has `MAP_PRIVATE` set (`private_size` =
+  `total_size` = 3837952), as does the file-backed `libc.so.3` mapping in the
+  `mappings` example (`mi_flags` 0x2). `vmstat` `map_shared`, `map_phys`,
+  `rss_wired`, `rss_object` and `rss_anon` are 0 for every process probed, so
+  they are not sources.
+- Unresolved: `pidin mem` for sshd lists its executable, libraries, data and
+  stack as 612K+12K, 568K+16K, 124K+4K, 72K+4K, 1552K+80K, process data 132K and
+  stack 28K, which sums to 3204K, while MAPINFO totals 3748K and `map_size` 3744K.
+  The `pidin` listing may not show every mapping; this was not run down, so it
+  is not a cross-check of VmSize or VmRSS. The checks that did hold are the
+  three equalities above.
+- `DCMD_PROC_PAGEDATA` was tried in the first version of the probe and gave
+  page counts far above the real number (12258 for a 2.7 MB process) that
+  did not change with the `mmap`; it was dropped.
+
+**Formats.** `/proc/<pid>/vmstat` is `key=value` lines (mode 0600, readable
+for the user's own pids only), counts in pages in hex with a human size:
+
+```
+as_stats.vm_region=14
+as_stats.map_size=0x15d (1.363MB)
+as_stats.anon_rsv=0x25 (148.000kB)
+```
+
+Keys: `vm_region vm_map map_size map_phys map_shared map_private rss_wired
+rss_object rss_anon flt_read flt_write flt_exec flt_zero flt_zfod flt_cow
+flt_hit flt_miss anon_rsv rlimit_data`.
+
+`/proc/<pid>/mappings` is CSV with a header line and then one line per mapped
+resident page (4 KiB: `mi_pgsize` 0x1000), 15 columns:
+
+```
+mi_vaddr,ri_flags,mi_flags,mi_pte_prot,mi_prot,ri_prot,ri_maxprot,mi_paddr,mi_hwattr,mi_pgsize,mi_sharecnt,dev,ino,ri_offset,object_name
+0x017ba000,0x00010062,0x00000002,0x00000005,0x00000005,0x00000005,0x0000000f,0x0000000010220000,0x00000e6e,0x00001000,00000000,0x00000802,0x00000000c0000029,0x00000000000b7000,/proc/boot/libc.so.3
+```
+
+sshd's file is 202891 bytes for 936 pages. Reading it as a guest-facing
+`maps` source is Phase 5 part 2's other concern; this probe only counted lines.
+
+**Thread state.** `DCMD_PROC_TIDSTATUS` with `tid` set returns that thread or
+the next live one and updates `tid`; loop until it fails. Observed: `NANOSLEEP`
+(12) and `MUTEX` (13) for the two extra threads, `SIGWAITINFO` (11) for sshd's
+thread, and `REPLY` (6) for the probe's own thread while it asks procfs, so the
+caller must report itself as `R`, as the pinned spec says. `nsec_since_block`
+is 0 for a running or ready thread and the blocked time (ms resolution)
+otherwise. Thread numbering is 1..n per process. The remaining values come from
+`<sys/states.h>` and were not observed: DEAD 0, RUNNING 1, READY 2, STOPPED 3,
+SEND 4, RECEIVE 5, REPLY 6, STACK 7, WAITTHREAD 8, WAITPAGE 9, SIGSUSPEND 10,
+SIGWAITINFO 11, NANOSLEEP 12, MUTEX 13, CONDVAR 14, JOIN 15, INTR 16, SEM 17,
+WAITCTX 18, NET_SEND 19, NET_REPLY 20. Mapping to Linux: RUNNING/READY -> `R`,
+STOPPED -> `T`, DEAD -> `Z`, every block state -> `S` (a design choice, not a
+measurement).
+
+**Start time.** `start_time` is realtime (epoch) nanoseconds, not time since
+boot: the probe's own 1795544426007932505 is its launch time (realtime
+1795544426 s), and sshd's 1795524406752069101 is 12:46:46 UTC, matching the
+`pidin` start time `Nov 24 12:46`. Derived Linux `starttime` (ticks at 100 Hz
+since boot) = `(start_time - qtime.boot_time * 10^9) / 10^7`, with
+`boot_time` = 1795430183 (Nov 23 10:36:23 UTC, the `BootTime` of `pidin info`):
+for sshd 9422375 ticks. Also in `DCMD_PROC_INFO`: `utime`, `stime`, `cutime`,
+`cstime` (nanoseconds), `parent`, `pgrp`, `sid`, `num_threads`, `priority`.
+
+**Access:** other users' processes can't be opened as devuser (EPERM, see the
+Phase 5 probe above); the sshd here is the devuser's own.
+
+**Evidence (trimmed from the probe's output; `sshd` = pid 623571167):**
+
+```
+page_size=4096
+boot_time=1795430183
+self.before.start_time_nsec=1795544426007932505
+self.before.private_mem=1355776
+self.before.mapinfo.segments=18 total_size=2727936 private_size=2727936 exec_size=589824
+self.before.thread tid=1 state=6(REPLY)
+self.before.thread tid=2 state=12(NANOSLEEP)
+self.before.thread tid=3 state=13(MUTEX)
+self.before.vmstat.map_size=0x297 (2.589MB)
+self.before.vmstat.rss_wired=0x0 / rss_object=0x0 / rss_anon=0x0
+self.before.vmstat.anon_rsv=0x14b (1.292MB)
+self.before.mappings.lines=663 paddr_nonzero=663 resident_kb=2652
+self.mapped.private_mem=5550080
+self.mapped.mapinfo.segments=19 total_size=6922240 private_size=6922240
+self.mapped.vmstat.map_size=0x697 (6.589MB)
+self.mapped.vmstat.anon_rsv=0x54b (5.292MB)
+self.mapped.mappings.lines=1687 paddr_nonzero=1687 resident_kb=6748
+self.touched.private_mem=5550080
+self.touched.mapinfo.segments=19 total_size=6922240 private_size=6922240
+self.touched.vmstat.map_size=0x697 (6.589MB)
+self.touched.mappings.lines=1687 paddr_nonzero=1687 resident_kb=6748
+sshd.start_time_nsec=1795524406752069101 utime=159000000 stime=216000000
+sshd.private_mem=331776
+sshd.mapinfo.segments=24 total_size=3837952 private_size=3837952 exec_size=2998272
+sshd.thread tid=1 state=11(SIGWAITINFO)
+sshd.vmstat.map_size=0x3a8 (3.656MB)
+sshd.vmstat.rss_wired=0x0 / rss_object=0x0 / rss_anon=0x0
+sshd.vmstat.anon_rsv=0x51 (324.000kB)
+sshd.mappings.lines=936 paddr_nonzero=936 resident_kb=3744
+pidin (plain): sshd MEMORY 324k; start time Nov 24 12:46
+```
