@@ -89,6 +89,7 @@ int procfs_append(struct procfs_buffer *b, const void *data, size_t length)
 struct row_context {
     unsigned index;
     int32_t pid, tid;
+    int fd;
 };
 
 static __thread struct row_context current;
@@ -111,6 +112,11 @@ int32_t procfs_tid(void)
     return current.tid;
 }
 
+int procfs_fd_number(void)
+{
+    return current.fd;
+}
+
 /* The pid /proc shows for the caller: the number getpid gives guests.
    Phase 6 pid virtualisation changes it here only. */
 static int32_t self_pid(void)
@@ -124,12 +130,14 @@ static void context_default(struct row_context *context)
     context->index = 0;
     context->pid = self_pid();
     context->tid = guest_thread_tid();
+    context->fd = -1;
 }
 
 static int placeholder(const char *pattern)
 {
     return pattern[0] == '%' &&
-        (pattern[1] == 'u' || pattern[1] == 'p' || pattern[1] == 't');
+        (pattern[1] == 'u' || pattern[1] == 'p' || pattern[1] == 't' ||
+            pattern[1] == 'd');
 }
 
 /* A decimal number at *path as Linux's procfs names one: digits only, no
@@ -162,6 +170,12 @@ static int bind_lookup(char kind, uint32_t value, struct row_context *context)
     if (kind == 'u') {
         if (value >= _syspage_ptr->num_cpu) return 0;
         context->index = value;
+        return 1;
+    }
+    if (kind == 'd') {
+        if (value >= (uint32_t)guest_fd_hidden_base() ||
+                fcntl((int)value, F_GETFD) == -1) return 0;
+        context->fd = (int)value;
         return 1;
     }
     if (any_number) {
@@ -292,6 +306,21 @@ static void expand_tid(int32_t tid, const char *name, pthread_t host,
     expand_number(step->e, step->used, step->rest, (uint32_t)tid);
 }
 
+struct fd_step {
+    struct expansion *e;
+    size_t used;
+    const char *rest;
+};
+
+static void expand_fd(int fd, enum guest_fd_type type, void *argument)
+{
+    struct fd_step *step = argument;
+    (void)type;
+    if (step->e->result != 0) return;
+    step->e->bound.fd = fd;
+    expand_number(step->e, step->used, step->rest, (uint32_t)fd);
+}
+
 /* e->text[0..used) is expanded; rest is the pattern still to expand. */
 static void expand(struct expansion *e, size_t used, const char *rest)
 {
@@ -315,6 +344,12 @@ static void expand(struct expansion *e, size_t used, const char *rest)
             e->bound.index = k;
             expand_number(e, used, mark + 2, k);
         }
+    } else if (mark[1] == 'd') {
+        struct fd_step step;
+        step.e = e;
+        step.used = used;
+        step.rest = mark + 2;
+        guest_fd_for_each_open(expand_fd, &step);
     } else if (mark[1] == 'p') {
         e->bound.pid = self_pid();
         e->bound.tid = guest_thread_main_tid();
@@ -520,6 +555,12 @@ static void fill_stat(const char *guest_path, enum node_kind kind,
     out->st_dev = sys ? SYS_DEVICE : PROC_DEVICE;
     out->st_ino = path_inode(guest_path);
     out->st_mode = directory ? (S_IFDIR | 0555) : (S_IFREG | 0444);
+    if (directory && per_process(guest_path)) {
+        size_t length = strlen(guest_path);
+        /* fd/ is private to the owner, as on Linux. */
+        if (length >= 3 && strcmp(guest_path + length - 3, "/fd") == 0)
+            out->st_mode = S_IFDIR | 0500;
+    }
     out->st_nlink = directory ? 2 : 1;
     /* Per-process nodes belong to the caller, as on Linux. */
     out->st_uid = per_process(guest_path) ? geteuid() : 0;

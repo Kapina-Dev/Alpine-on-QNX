@@ -153,6 +153,15 @@ int guest_fd_record_path(int fd, const char *host_path);
    A GUEST_FD_PROCFS object answers too, with root + its guest path, so *at
    calls with a procfs directory fd resolve into the synthetic tree. */
 int guest_fd_path(int fd, char *host_path, size_t size);
+/* The object type of a guest number (enum guest_fd_type), 0 when the
+   number is native or closed. */
+int guest_fd_type_of(int fd);
+/* Calls visit for each open guest number below the hidden base, in
+   ascending order, with its object type (0 = native).  Probes with
+   fcntl(F_GETFD); no lock is held across visit, so a number may close
+   meanwhile. */
+void guest_fd_for_each_open(void (*visit)(int fd, enum guest_fd_type type,
+    void *context), void *context);
 /* In linux_procfs.c: root + the guest path of a GUEST_FD_PROCFS object.
    0, or -1 with errno ENAMETOOLONG. */
 int linux_procfs_object_host_path(struct guest_fd_object *object,

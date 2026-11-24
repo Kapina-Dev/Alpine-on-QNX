@@ -42,7 +42,9 @@ enum procfs_kind { PROCFS_FILE, PROCFS_SYMLINK };
      %u  each CPU number below num_cpu (procfs_index());
      %p  the caller's pid; a lookup also accepts any of the caller's guest
          tids (/proc/<own tid> resolves but isn't listed) (procfs_pid());
-     %t  each of the caller's guest tids (procfs_tid()).
+     %t  each of the caller's guest tids (procfs_tid());
+     %d  each open guest fd below the hidden base (procfs_fd_number()); a lookup
+         accepts a number only while it is open.
    While present or generate runs, procfs_index/pid/tid give the values
    the path matched.  Outside /proc/%p/task/%t, procfs_tid() is the tid a
    /proc/<n> path named (the main thread's for the pid), or for a row
@@ -65,6 +67,7 @@ struct procfs_file {
 unsigned procfs_index(void);
 int32_t procfs_pid(void);
 int32_t procfs_tid(void);
+int procfs_fd_number(void);
 /* Within a scope the PPS-backed sources are read once and reused, so a
    listing or an open doesn't re-read per entry.  A scope never outlives one
    call, so every read at offset 0 starts fresh.  Scopes nest. */

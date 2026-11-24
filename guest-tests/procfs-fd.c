@@ -1,0 +1,315 @@
+/*
+ * /proc/self/fd (Phase 5 part 2, Task 5).
+ *
+ * Exit codes (also printed on stderr as "procfs-fd: check N failed"):
+ *   10  the listing is exactly the fds the fixture holds, below the limit
+ *   11  each fd/N link names its object (path, pipe, socket, anon inodes,
+ *       procfs path)
+ *   12  open(/proc/self/fd/N) opens the same file
+ *   13  a closed fd leaves the listing and its link is ENOENT
+ *   14  task/<tid>/fd and thread-self/fd are the same table
+ *   15  fd/ is dr-x------, a link is lrwxrwxrwx sized by its target
+ *   16  an unlinked file's link ends in " (deleted)"
+ *   17  a link for a number that is not open is ENOENT
+ *   18  a second thread opening and closing files never breaks a listing
+ */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
+#include <sys/resource.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/timerfd.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_FDS 4096
+
+static void fail(int check)
+{
+    fprintf(stderr, "procfs-fd: check %d failed (errno %d)\n", check, errno);
+    exit(check);
+}
+
+static int expect_errno(long result, int error)
+{
+    return result == -1 && errno == error;
+}
+
+/* Reads directory into set[] (1 per fd), leaving out the directory's own
+   descriptor.  The number of entries, or -1 when a name isn't a number
+   (or anything else is wrong). */
+static int list_fds(const char *directory, unsigned char *set)
+{
+    DIR *stream = opendir(directory);
+    struct dirent *entry;
+    int count = 0, own;
+    if (stream == 0) return -1;
+    own = dirfd(stream);
+    memset(set, 0, MAX_FDS);
+    while ((entry = readdir(stream)) != 0) {
+        char *end;
+        long number;
+        if (strcmp(entry->d_name, ".") == 0 ||
+                strcmp(entry->d_name, "..") == 0) continue;
+        errno = 0;
+        number = strtol(entry->d_name, &end, 10);
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9' ||
+                *end != '\0' || number < 0 || number >= MAX_FDS ||
+                set[number]) {
+            closedir(stream);
+            return -1;
+        }
+        if (number == own) continue;
+        set[number] = 1;
+        ++count;
+    }
+    closedir(stream);
+    return count;
+}
+
+static int link_is(int fd, const char *expected)
+{
+    char path[64], text[4096];
+    ssize_t length;
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    length = readlink(path, text, sizeof(text) - 1);
+    if (length < 0) {
+        fprintf(stderr, "procfs-fd: readlink %s failed\n", path);
+        return 0;
+    }
+    text[length] = '\0';
+    if (strcmp(text, expected) == 0) return 1;
+    fprintf(stderr, "procfs-fd: %s -> \"%s\", expected \"%s\"\n", path,
+        text, expected);
+    return 0;
+}
+
+static int link_is_format(int fd, const char *format, unsigned long long n)
+{
+    char expected[128];
+    snprintf(expected, sizeof(expected), format, n);
+    return link_is(fd, expected);
+}
+
+static unsigned long long inode_of(int fd)
+{
+    struct stat status;
+    if (fstat(fd, &status) != 0) return 0;
+    return (unsigned long long)status.st_ino;
+}
+
+struct worker {
+    volatile int stop, done;
+    volatile unsigned long cycles;
+};
+
+static void *worker_main(void *argument)
+{
+    struct worker *worker = argument;
+    unsigned long count;
+    for (count = 0; count != 5000 && !worker->stop; ++count) {
+        int a = open("/dev/null", O_RDONLY);
+        int b = open("/", O_RDONLY | O_DIRECTORY);
+        int pair[2];
+        if (pipe(pair) == 0) {
+            close(pair[0]);
+            close(pair[1]);
+        }
+        if (a >= 0) close(a);
+        if (b >= 0) close(b);
+        worker->cycles = count + 1;
+    }
+    worker->done = 1;
+    return 0;
+}
+
+int main(void)
+{
+    static unsigned char base[MAX_FDS], now[MAX_FDS], task[MAX_FDS];
+    unsigned char expected[MAX_FDS];
+    char path[256], target[256], text[256], dir_path[] = "/tmp/procfs-fd-dir";
+    char file_path[] = "/tmp/procfs-fd-file", moved[] = "/tmp/procfs-fd-moved";
+    int file, directory, pipe_fds[2], pair[2], event, epoll, timer, signals;
+    int notify, proc, copy, count, i, overlapped;
+    struct stat status, again;
+    struct rlimit limit;
+    sigset_t mask;
+    pthread_t thread;
+    struct worker worker;
+    long tid;
+
+    alarm(60);  /* check 18 alone takes ~15 s on the Passport */
+
+    /* 10 */
+    count = list_fds("/proc/self/fd", base);
+    if (count < 3 || !base[0] || !base[1] || !base[2]) fail(10);
+    getrlimit(RLIMIT_NOFILE, &limit);
+    for (i = 0; i != MAX_FDS; ++i)
+        if (base[i] && (rlim_t)i >= limit.rlim_cur) fail(10);
+
+    rmdir(dir_path);
+    unlink(file_path);
+    unlink(moved);
+    if (mkdir(dir_path, 0755) != 0) fail(10);
+    file = open(file_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    directory = open(dir_path, O_RDONLY | O_DIRECTORY);
+    event = eventfd(0, 0);
+    epoll = epoll_create1(0);
+    timer = timerfd_create(CLOCK_MONOTONIC, 0);
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    signals = signalfd(-1, &mask, 0);
+    notify = inotify_init();
+    proc = open("/proc/version", O_RDONLY);
+    if (file < 0 || directory < 0 || pipe(pipe_fds) != 0 ||
+            socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0 || event < 0 ||
+            epoll < 0 || timer < 0 || signals < 0 || notify < 0 ||
+            proc < 0)
+        fail(10);
+    memcpy(expected, base, sizeof(expected));
+    expected[file] = expected[directory] = expected[pipe_fds[0]] =
+        expected[pipe_fds[1]] = expected[pair[0]] = expected[pair[1]] =
+        expected[event] = expected[epoll] = expected[timer] =
+        expected[signals] = expected[notify] = expected[proc] = 1;
+    if (list_fds("/proc/self/fd", now) < 0 ||
+            memcmp(now, expected, sizeof(now)) != 0)
+        fail(10);
+
+    /* 11 */
+    if (!link_is(file, file_path) || !link_is(directory, dir_path) ||
+            !link_is_format(pipe_fds[0], "pipe:[%llu]",
+                inode_of(pipe_fds[0])) ||
+            !link_is_format(pipe_fds[1], "pipe:[%llu]",
+                inode_of(pipe_fds[1])) ||
+            !link_is_format(pair[0], "socket:[%llu]", inode_of(pair[0])) ||
+            !link_is_format(pair[1], "socket:[%llu]", inode_of(pair[1])) ||
+            !link_is(event, "anon_inode:[eventfd]") ||
+            !link_is(epoll, "anon_inode:[eventpoll]") ||
+            !link_is(timer, "anon_inode:[timerfd]") ||
+            !link_is(signals, "anon_inode:[signalfd]") ||
+            !link_is(notify, "anon_inode:inotify") ||
+            !link_is(proc, "/proc/version"))
+        fail(11);
+
+    /* 12 */
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", file);
+    copy = open(path, O_RDONLY);
+    if (copy < 0 || fstat(file, &status) != 0 || fstat(copy, &again) != 0 ||
+            status.st_ino != again.st_ino || status.st_dev != again.st_dev)
+        fail(12);
+    close(copy);
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", directory);
+    copy = open(path, O_RDONLY | O_DIRECTORY);
+    if (copy < 0 || fstat(directory, &status) != 0 ||
+            fstat(copy, &again) != 0 || status.st_ino != again.st_ino)
+        fail(12);
+    close(copy);
+
+    /* 13 */
+    close(notify);
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", notify);
+    if (!expect_errno(readlink(path, text, sizeof(text)), ENOENT))
+        fail(13);
+    expected[notify] = 0;
+    if (list_fds("/proc/self/fd", now) < 0 ||
+            memcmp(now, expected, sizeof(now)) != 0)
+        fail(13);
+
+    /* 14 */
+    tid = syscall(SYS_gettid);
+    snprintf(path, sizeof(path), "/proc/self/task/%ld/fd", tid);
+    if (list_fds(path, task) < 0 || memcmp(task, expected, sizeof(task)) != 0)
+        fail(14);
+    if (list_fds("/proc/thread-self/fd", task) < 0 ||
+            memcmp(task, expected, sizeof(task)) != 0)
+        fail(14);
+    snprintf(path, sizeof(path), "/proc/self/task/%ld/fd/%d", tid, file);
+    {
+        ssize_t length = readlink(path, target, sizeof(target) - 1);
+        if (length != (ssize_t)strlen(file_path)) fail(14);
+        target[length] = '\0';
+        if (strcmp(target, file_path) != 0) fail(14);
+    }
+
+    /* 15 */
+    if (lstat("/proc/self/fd", &status) != 0 ||
+            status.st_mode != (S_IFDIR | 0500))
+        fail(15);
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", file);
+    if (lstat(path, &status) != 0 || status.st_mode != (S_IFLNK | 0777) ||
+            status.st_size != (off_t)strlen(file_path))
+        fail(15);
+    if (!expect_errno(open(path, O_RDONLY | O_NOFOLLOW), ELOOP)) fail(15);
+
+    /* 16 */
+    if (unlink(file_path) != 0) fail(16);
+    snprintf(text, sizeof(text), "%s (deleted)", file_path);
+    if (!link_is(file, text)) fail(16);
+    if (rename(dir_path, moved) != 0) fail(16);
+    snprintf(text, sizeof(text), "%s (deleted)", dir_path);
+    if (!link_is(directory, text)) fail(16);
+    rename(moved, dir_path);
+    rmdir(dir_path);
+
+    /* 17 */
+    if (!expect_errno(readlink("/proc/self/fd/4000", text, sizeof(text)),
+                ENOENT) ||
+            !expect_errno(readlink("/proc/self/fd/x", text, sizeof(text)),
+                ENOENT) ||
+            !expect_errno(readlink("/proc/self/fd/01", text, sizeof(text)),
+                ENOENT) ||
+            !expect_errno(readlink("/proc/self/fd/-1", text, sizeof(text)),
+                ENOENT))
+        fail(17);
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", (int)limit.rlim_cur);
+    if (!expect_errno(readlink(path, text, sizeof(text)), ENOENT)) fail(17);
+
+    /* 18 */
+    {
+        struct timespec begin, end;
+        clock_gettime(CLOCK_MONOTONIC, &begin);
+        for (i = 0; i != 50; ++i)
+            if (list_fds("/proc/self/fd", now) < 0) fail(18);
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        fprintf(stderr, "procfs-fd: idle listing %.2f ms\n",
+            ((end.tv_sec - begin.tv_sec) * 1e3 +
+             (end.tv_nsec - begin.tv_nsec) / 1e6) / 50);
+    }
+    worker.stop = worker.done = 0;
+    worker.cycles = 0;
+    if (pthread_create(&thread, 0, worker_main, &worker) != 0) fail(18);
+    overlapped = 0;
+    for (i = 0; i < 200 || !worker.done; ++i) {
+        int n, j;
+        usleep(2000);
+        n = list_fds("/proc/self/fd", now);
+        if (n < 0) fail(18);
+        for (j = 0; j != MAX_FDS; ++j) {
+            if (expected[j] && !now[j]) fail(18);
+            if (now[j] && (rlim_t)j >= limit.rlim_cur) fail(18);
+        }
+        if (worker.cycles != 0 && !worker.done)
+            ++overlapped;
+    }
+    fprintf(stderr, "procfs-fd: %d listings, %lu worker cycles\n", i,
+        worker.cycles);
+    worker.stop = 1;
+    pthread_join(thread, 0);
+    if (overlapped == 0) fail(18);
+    if (list_fds("/proc/self/fd", now) < 0 ||
+            memcmp(now, expected, sizeof(now)) != 0)
+        fail(18);
+    return 0;
+}

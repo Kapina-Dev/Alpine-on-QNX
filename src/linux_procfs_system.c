@@ -8,6 +8,7 @@
  */
 #include "linuxemu.h"
 #include "linux_procfs.h"
+#include "guest_fd.h"
 
 #include <devctl.h>
 #include <errno.h>
@@ -724,6 +725,85 @@ static int generate_link_exe(struct procfs_buffer *b)
     return procfs_printf(b, "%s", image);
 }
 
+/* fd/N: where descriptor procfs_fd_number() points (Linux proc_fd_link).
+   A file or directory shows its guest path, with " (deleted)" once that
+   path no longer names the same inode; a terminal /dev/pts/N; the rest the
+   names Linux gives anon inodes, pipes and sockets. */
+static int append_fd_path(struct procfs_buffer *b, int fd, int type)
+{
+    char host[PATH_MAX], guest[PATH_MAX];
+    struct stat64 open_status, path_status;
+    const char *root = guest_path_root();
+    size_t root_length = strlen(root);
+    int deleted = 0;
+
+    if (guest_fd_path(fd, host, sizeof(host)) != 0) return -ENOENT;
+    if (type == GUEST_FD_PATH) {
+        if (fstat64(fd, &open_status) != 0) return -ENOENT;
+        deleted = stat64(host, &path_status) != 0 ||
+            path_status.st_dev != open_status.st_dev ||
+            path_status.st_ino != open_status.st_ino;
+    }
+    if (!deleted && type == GUEST_FD_PATH &&
+            guest_path_from_host(host, guest, sizeof(guest)) == 0)
+        return procfs_printf(b, "%s", guest);
+    /* Unlinked, or a procfs path: the recorded path minus the root. */
+    if (strncmp(host, root, root_length) != 0 ||
+            (host[root_length] != '\0' && host[root_length] != '/'))
+        return -ENOENT;
+    return procfs_printf(b, "%s%s", host[root_length] == '\0' ?
+        "/" : host + root_length, deleted ? " (deleted)" : "");
+}
+
+static int generate_link_fd(struct procfs_buffer *b)
+{
+    int fd = procfs_fd_number();
+    int type;
+    struct stat64 status;
+    const char *terminal;
+
+    if (fcntl(fd, F_GETFD) == -1) return -ENOENT;
+    type = guest_fd_type_of(fd);
+    switch (type) {
+    case GUEST_FD_PATH:
+    case GUEST_FD_PROCFS:
+        if (type == GUEST_FD_PATH && isatty(fd)) break;
+        return append_fd_path(b, fd, type);
+    case GUEST_FD_EVENTFD:
+    case GUEST_FD_WAKE_EVENTFD:
+        return procfs_printf(b, "anon_inode:[eventfd]");
+    case GUEST_FD_EPOLL:
+        return procfs_printf(b, "anon_inode:[eventpoll]");
+    case GUEST_FD_TIMERFD:
+        return procfs_printf(b, "anon_inode:[timerfd]");
+    case GUEST_FD_SIGNALFD:
+        return procfs_printf(b, "anon_inode:[signalfd]");
+    case GUEST_FD_INOTIFY:
+        return procfs_printf(b, "anon_inode:inotify");
+    case 0:
+        break;
+    default:
+        return procfs_printf(b, "anon_inode:[unknown]");
+    }
+    if (fstat64(fd, &status) != 0) return -ENOENT;
+    if (S_ISFIFO(status.st_mode))
+        return procfs_printf(b, "pipe:[%llu]",
+            (unsigned long long)status.st_ino);
+    if (S_ISSOCK(status.st_mode))
+        return procfs_printf(b, "socket:[%llu]",
+            (unsigned long long)status.st_ino);
+    terminal = isatty(fd) ? ttyname(fd) : 0;
+    if (terminal != 0) {
+        if (strncmp(terminal, "/dev/ttyp", 9) == 0)
+            return procfs_printf(b, "/dev/pts/%s", terminal + 9);
+        if (strncmp(terminal, "/dev/ptyp", 9) == 0)
+            return procfs_printf(b, "/dev/ptmx");
+        return procfs_printf(b, "%s", terminal);
+    }
+    if (type == GUEST_FD_PATH) return append_fd_path(b, fd, type);
+    return procfs_printf(b, "anon_inode:[unknown]");
+}
+
 static int generate_link_cwd(struct procfs_buffer *b)
 {
     return procfs_printf(b, "%s", guest_path_cwd());
@@ -1328,6 +1408,7 @@ const struct procfs_file procfs_files[] = {
     { "/proc/%p/cwd", generate_link_cwd, 0, PROCFS_SYMLINK, 0, 0 },
     { "/proc/%p/environ", generate_environ, 0, PROCFS_FILE, 0400, 0 },
     { "/proc/%p/exe", generate_link_exe, 0, PROCFS_SYMLINK, 0, 0 },
+    { "/proc/%p/fd/%d", generate_link_fd, 0, PROCFS_SYMLINK, 0, 0 },
     { "/proc/%p/maps", generate_maps, 0, PROCFS_FILE, 0, 0 },
     { "/proc/%p/oom_score_adj", generate_oom_score_adj, 0, PROCFS_FILE, 0644,
         write_oom_score_adj },
@@ -1341,6 +1422,7 @@ const struct procfs_file procfs_files[] = {
     { "/proc/%p/task/%t/environ", generate_environ, 0, PROCFS_FILE, 0400,
         0 },
     { "/proc/%p/task/%t/exe", generate_link_exe, 0, PROCFS_SYMLINK, 0, 0 },
+    { "/proc/%p/task/%t/fd/%d", generate_link_fd, 0, PROCFS_SYMLINK, 0, 0 },
     { "/proc/%p/task/%t/maps", generate_maps, 0, PROCFS_FILE, 0, 0 },
     { "/proc/%p/task/%t/oom_score_adj", generate_oom_score_adj, 0,
         PROCFS_FILE, 0644, write_oom_score_adj },
