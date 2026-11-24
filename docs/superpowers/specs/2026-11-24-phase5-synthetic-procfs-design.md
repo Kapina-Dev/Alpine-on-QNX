@@ -182,6 +182,12 @@ The probe is `proc-visibility.c`, run on the Passport as devuser (uid
 
 ## Constraints
 
+- **No device-specific values in code.** Linuxemu also runs on the Q20
+  Classic and the Q5 (dual-core). Every value comes at run time from the
+  syspage, PPS, `statvfs`, `ClockId` or QNX's process interface. When a
+  source or key is missing on a device, the file or field that needs it is
+  absent; there's never a Passport default. Tests check formats and
+  ranges, never Passport values. Verified only on the Passport so far.
 - Phase order is strict (user rule). Phase 6 items (pid virtualisation,
   process groups/sessions) are not pulled in. Where `/proc` fields depend
   on them (`pgrp`, `session`, `tty_nr`, `tpgid`), they come from QNX's
@@ -252,7 +258,7 @@ than 10/11) and a fast-forward merge. A release follows the last part.
 | Uptime | `CLOCK_MONOTONIC` (QNX monotonic counts from boot); idle field = sum of idle clocks |
 | Boot time (`btime`) | `CLOCK_REALTIME` minus uptime |
 | `MemTotal`/`MemFree`/`MemAvailable` | existing `qnx_total_ram` / `/sysram` typed memory in `src/linux_resource.c` (shared, not duplicated) |
-| `cpuinfo` | syspage `cpuinfo` (count, speed, flags) + the guest's ARM hwcaps Linuxemu already reports through `AT_HWCAP` |
+| `cpuinfo` | syspage `cpuinfo` (count, MIDR, speed, flags, name); `Features` from the syspage flags (Linuxemu passes no `AT_HWCAP` to guests) |
 | Per-process utime/stime/threads/start time | `DCMD_PROC_INFO` |
 | Per-thread state/CPU/name | `DCMD_PROC_TIDSTATUS` |
 | RSS/VSZ (`statm`, `status`) | QNX `vmstat`/`mappings`/`DCMD_PROC_MAPINFO`; which one is a part 3 probe item (the probe didn't read them) |
