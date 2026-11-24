@@ -133,6 +133,21 @@ static const struct procfs_file *find_file(const char *guest_path)
     return find_file_index(guest_path, 0);
 }
 
+/* Directories that exist whatever the PPS data says (power_supply is
+   empty without it); each is listed in its parent. */
+static const char *const always_directories[] = {
+    "/sys/class", "/sys/class/power_supply",
+};
+#define ALWAYS_COUNT (sizeof(always_directories) / sizeof(always_directories[0]))
+
+static int always_directory(const char *guest_path)
+{
+    size_t i;
+    for (i = 0; i != ALWAYS_COUNT; ++i)
+        if (strcmp(always_directories[i], guest_path) == 0) return 1;
+    return 0;
+}
+
 struct prefix_context {
     const char *directory;
     size_t length;
@@ -148,15 +163,12 @@ static int prefix_visit(const struct procfs_file *file, unsigned k,
     return row_present(file, k);
 }
 
-/* A proper prefix of the path of a file that exists now, ending at a '/';
-   or /sys/class and power_supply, which stay (power_supply empty) when
-   the PPS sources can't be read. */
+/* A proper prefix of the path of a file that exists now, ending at a '/',
+   or an always-present directory. */
 static int directory_of_files(const char *guest_path)
 {
     struct prefix_context prefix = { guest_path, strlen(guest_path) };
-    if (strcmp(guest_path, "/sys/class") == 0 ||
-            strcmp(guest_path, "/sys/class/power_supply") == 0)
-        return 1;
+    if (always_directory(guest_path)) return 1;
     return for_each_path(prefix_visit, &prefix);
 }
 
@@ -307,27 +319,36 @@ struct list_context {
     size_t used, total;
 };
 
-static int list_visit(const struct procfs_file *file, unsigned k,
-    const char *path, void *context)
+/* Adds the first component of path below the listed directory, unless
+   it is already there.  path must start with directory and a '/'. */
+static void list_add(struct list_context *list, const char *path)
 {
-    struct list_context *list = context;
-    const char *child, *cursor;
-    size_t length, seen;
+    const char *child = path + list->prefix_length + 1, *cursor;
+    size_t length = strcspn(child, "/"), seen;
 
-    if (strncmp(path, list->directory, list->prefix_length) != 0 ||
-            path[list->prefix_length] != '/' || !row_present(file, k))
-        return 0;
-    child = path + list->prefix_length + 1;
-    length = strcspn(child, "/");
     for (cursor = list->block, seen = 0; seen != list->total; ++seen) {
         if (strlen(cursor) == length && strncmp(cursor, child, length) == 0)
-            return 0;
+            return;
         cursor += strlen(cursor) + 1;
     }
     memcpy(list->block + list->used, child, length);
     list->block[list->used + length] = '\0';
     list->used += length + 1;
     ++list->total;
+}
+
+static int under_directory(const struct list_context *list, const char *path)
+{
+    return strncmp(path, list->directory, list->prefix_length) == 0 &&
+        path[list->prefix_length] == '/';
+}
+
+static int list_visit(const struct procfs_file *file, unsigned k,
+    const char *path, void *context)
+{
+    struct list_context *list = context;
+    if (under_directory(list, path) && row_present(file, k))
+        list_add(list, path);
     return 0;
 }
 
@@ -345,6 +366,8 @@ int linux_procfs_list(const char *guest_path, char **names, size_t *count)
         capacity += (strlen(procfs_files[i].path) + 12) *
             (strstr(procfs_files[i].path, "%u") ?
                 _syspage_ptr->num_cpu : 1u);
+    for (i = 0; i != ALWAYS_COUNT; ++i)
+        capacity += strlen(always_directories[i]) + 1;
     list.block = malloc(capacity);
     if (list.block == 0) return -LINUX_ENOMEM;
     memcpy(list.block, ".\0..\0", 5);
@@ -355,12 +378,9 @@ int linux_procfs_list(const char *guest_path, char **names, size_t *count)
     procfs_scope_enter();
     for_each_path(list_visit, &list);
     procfs_scope_leave();
-    if (strcmp(guest_path, "/sys/class") == 0 && list.total == 2) {
-        /* power_supply is always there, though empty without PPS data. */
-        memcpy(list.block + list.used, "power_supply", 13);
-        list.used += 13;
-        ++list.total;
-    }
+    for (i = 0; i != ALWAYS_COUNT; ++i)
+        if (under_directory(&list, always_directories[i]))
+            list_add(&list, always_directories[i]);
     *names = list.block;
     *count = list.total;
     return 0;
