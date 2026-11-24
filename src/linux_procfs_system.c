@@ -1248,6 +1248,64 @@ static int generate_statm(struct procfs_buffer *b)
         (unsigned long long)code_pages());
 }
 
+/* /proc/<pid>/maps, as Linux 5.15's show_map_vma prints each line: the
+   header "start-end perms offset major:minor inode " and, when there is a
+   name, spaces up to column 72 (a 64-bit kernel's seq_setwidth(25 + 8 * 6
+   - 1), so the name starts in column 74 as the pinned format says) and one
+   more before the name.  A name's newlines are escaped as \012
+   (seq_file_path).  major and minor split the dev as the guest's
+   major()/minor() split the st_dev that fstat gives it. */
+#define MAPS_NAME_COLUMN 72
+struct maps_context { struct procfs_buffer *b; int result; };
+
+static void maps_line(const struct guest_mapping_view *view, void *data)
+{
+    struct maps_context *context = data;
+    struct procfs_buffer *b = context->b;
+    uint64_t dev = view->dev;
+    unsigned major = (unsigned)(((dev >> 32) & 0xfffff000u) |
+        ((dev >> 8) & 0x00000fffu));
+    unsigned minor = (unsigned)(((dev >> 12) & 0xffffff00u) |
+        (dev & 0x000000ffu));
+    size_t line_start = b->length;
+    const char *cursor;
+
+    if (context->result != 0) return;
+    context->result = procfs_printf(b,
+        "%08lx-%08lx %c%c%c%c %08llx %02x:%02x %llu ",
+        (unsigned long)view->start, (unsigned long)view->end,
+        (view->perms & 4u) != 0 ? 'r' : '-',
+        (view->perms & 2u) != 0 ? 'w' : '-',
+        (view->perms & 1u) != 0 ? 'x' : '-',
+        view->shared ? 's' : 'p',
+        (unsigned long long)view->offset, major, minor,
+        (unsigned long long)view->inode);
+    if (context->result == 0 && view->name[0] != '\0') {
+        size_t width = b->length - line_start;
+        while (context->result == 0 && width < MAPS_NAME_COLUMN) {
+            context->result = procfs_append(b, " ", 1);
+            width++;
+        }
+        if (context->result == 0) context->result = procfs_append(b, " ", 1);
+        for (cursor = view->name; context->result == 0 && *cursor != '\0';
+                ++cursor)
+            context->result = *cursor == '\n' ?
+                procfs_append(b, "\\012", 4) : procfs_append(b, cursor, 1);
+    }
+    if (context->result == 0) context->result = procfs_append(b, "\n", 1);
+}
+
+/* The registry walk holds runtime_mapping_lock alone: procfs generation
+   runs with no fd-table lock held. */
+static int generate_maps(struct procfs_buffer *b)
+{
+    struct maps_context context;
+    context.b = b;
+    context.result = 0;
+    guest_memory_for_each_mapping(maps_line, &context);
+    return context.result;
+}
+
 const struct procfs_file procfs_files[] = {
     { "/proc/cpuinfo", generate_cpuinfo, 0, PROCFS_FILE, 0, 0 },
     { "/proc/loadavg", generate_loadavg, 0, PROCFS_FILE, 0, 0 },
@@ -1268,6 +1326,7 @@ const struct procfs_file procfs_files[] = {
     { "/proc/%p/cwd", generate_link_cwd, 0, PROCFS_SYMLINK, 0, 0 },
     { "/proc/%p/environ", generate_environ, 0, PROCFS_FILE, 0400, 0 },
     { "/proc/%p/exe", generate_link_exe, 0, PROCFS_SYMLINK, 0, 0 },
+    { "/proc/%p/maps", generate_maps, 0, PROCFS_FILE, 0, 0 },
     { "/proc/%p/oom_score_adj", generate_oom_score_adj, 0, PROCFS_FILE, 0644,
         write_oom_score_adj },
     { "/proc/%p/stat", generate_stat_process, 0, PROCFS_FILE, 0, 0 },
@@ -1280,6 +1339,7 @@ const struct procfs_file procfs_files[] = {
     { "/proc/%p/task/%t/environ", generate_environ, 0, PROCFS_FILE, 0400,
         0 },
     { "/proc/%p/task/%t/exe", generate_link_exe, 0, PROCFS_SYMLINK, 0, 0 },
+    { "/proc/%p/task/%t/maps", generate_maps, 0, PROCFS_FILE, 0, 0 },
     { "/proc/%p/task/%t/oom_score_adj", generate_oom_score_adj, 0,
         PROCFS_FILE, 0644, write_oom_score_adj },
     { "/proc/%p/task/%t/stat", generate_stat_task, 0, PROCFS_FILE, 0, 0 },

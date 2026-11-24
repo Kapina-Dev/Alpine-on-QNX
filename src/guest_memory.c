@@ -1,9 +1,13 @@
 #include "linuxemu.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 struct load_segment {
     uintptr_t map_start;
@@ -18,19 +22,70 @@ static uintptr_t current_break;
 static uintptr_t minimum_break;
 static uintptr_t break_mapping_end;
 
-#define MAX_RUNTIME_MAPPINGS 2048
+/* The mapping registry.  runtime_mappings holds what the guest mapped at
+   run time (mmap, brk, the main stack) and is what the runtime queries
+   below answer from; load_views holds the ELF loader's segments, for
+   /proc/self/maps only.  Each entry has two parts:
+   - the kind bits (executable, anonymous, readwrite) the patching and JIT
+     logic query, unchanged in meaning: they are what the callers passed;
+   - the identity /proc/self/maps prints: Linux's permissions (r=4 w=2
+     x=1), shared/growsdown, and for a file mapping its dev, inode,
+     offset and name.
+   Names are interned in name_table and referenced by index; a name nothing
+   references is freed after every change (collect_names_locked), so churn
+   doesn't grow it.  Everything is under runtime_mapping_lock. */
+#define MAX_RUNTIME_MAPPINGS 8192
+#define MAX_LOAD_VIEWS (MAX_LOAD_SEGMENTS * 6)
+#define MAPPING_FILE 1u        /* backed by a file: dev/inode/offset/name */
+#define MAPPING_SHARED 2u
+#define MAPPING_GROWSDOWN 4u   /* the main stack: never merges */
+#define MAPPING_SHARED_ANON 8u /* MAP_SHARED|MAP_ANONYMOUS; inode is a serial */
 struct runtime_mapping {
     uintptr_t start;
     uintptr_t end;
-    int executable;
-    int anonymous; /* private anonymous memory, not file backed */
-    int readwrite; /* protection is exactly PROT_READ | PROT_WRITE */
+    uint64_t offset;
+    uint64_t inode;
+    uint32_t dev;
+    int32_t name;            /* name_table index, -1 for none */
+    unsigned char executable;
+    unsigned char anonymous; /* private anonymous memory, not file backed */
+    unsigned char readwrite; /* protection is exactly PROT_READ | PROT_WRITE */
+    unsigned char perms;     /* r=4 w=2 x=1 */
+    unsigned char flags;     /* MAPPING_* */
 };
 
-static struct runtime_mapping runtime_mappings[MAX_RUNTIME_MAPPINGS];
+struct mapping_table {
+    struct runtime_mapping *items;
+    size_t count;
+    size_t capacity;
+    int compare_kinds;  /* entries merge only with equal kind bits */
+};
+
+static struct runtime_mapping runtime_mapping_items[MAX_RUNTIME_MAPPINGS];
+static struct runtime_mapping load_view_items[MAX_LOAD_VIEWS];
 static struct runtime_mapping runtime_mapping_scratch[MAX_RUNTIME_MAPPINGS + 2];
-static size_t runtime_mapping_count;
+static struct mapping_table runtime_table = {
+    runtime_mapping_items, 0, MAX_RUNTIME_MAPPINGS, 1
+};
+static struct mapping_table load_table = {
+    load_view_items, 0, MAX_LOAD_VIEWS, 0
+};
 static pthread_mutex_t runtime_mapping_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* One interned name: "guest\0host\0" in one block.  The deleted check of
+   a generation is cached per name (keyed by the inode it was made for). */
+struct mapping_name {
+    char *text;
+    unsigned char marked;
+    unsigned checked;        /* generation of the cached answer, 0 none */
+    uint32_t checked_dev;
+    uint64_t checked_inode;
+    int deleted;
+};
+static struct mapping_name *name_table;
+static size_t name_capacity;
+static uint64_t shared_anon_serial;
+static unsigned view_generation;
 
 static int ranges_overlap(uintptr_t first_start, uintptr_t first_end,
     uintptr_t second_start, uintptr_t second_end)
@@ -79,8 +134,15 @@ int guest_memory_initialize(long host_page_size)
     return 0;
 }
 
+static void record_load_views(uintptr_t map_start, uintptr_t segment_start,
+    uintptr_t map_end, const Elf32_Phdr *header,
+    const struct guest_mapping_source *source);
+static int table_replace_locked(struct mapping_table *table, uintptr_t start,
+    uintptr_t end, const struct runtime_mapping *replacement);
+
 int guest_memory_map_load_segment(int fd, const Elf32_Phdr *header,
-    uintptr_t load_bias, off_t file_size)
+    uintptr_t load_bias, off_t file_size,
+    const struct guest_mapping_source *source)
 {
     uintptr_t segment_start;
     uintptr_t segment_end;
@@ -149,6 +211,7 @@ int guest_memory_map_load_segment(int fd, const Elf32_Phdr *header,
     load_segments[load_segment_count].final_protection =
         protection_from_flags(header->p_flags);
     load_segment_count++;
+    record_load_views(map_start, segment_start, map_end, header, source);
     return 0;
 }
 
@@ -185,10 +248,10 @@ int guest_memory_is_executable(uintptr_t address, size_t length)
             return 1;
         }
     }
-    for (i = 0; i < runtime_mapping_count; ++i)
-        if (runtime_mappings[i].executable &&
-            address >= runtime_mappings[i].start &&
-            address + length <= runtime_mappings[i].end) {
+    for (i = 0; i < runtime_table.count; ++i)
+        if (runtime_table.items[i].executable &&
+            address >= runtime_table.items[i].start &&
+            address + length <= runtime_table.items[i].end) {
             return 1;
         }
     return 0;
@@ -204,9 +267,124 @@ void guest_memory_rollback(size_t segment_count)
     while (load_segment_count > segment_count) {
         struct load_segment *segment = &load_segments[load_segment_count - 1];
         munmap((void *)segment->map_start, segment->map_length);
+        pthread_mutex_lock(&runtime_mapping_lock);
+        (void)table_replace_locked(&load_table, segment->map_start,
+            segment->map_start + segment->map_length, 0);
+        pthread_mutex_unlock(&runtime_mapping_lock);
         memset(segment, 0, sizeof(*segment));
         load_segment_count--;
     }
+}
+
+static unsigned char perms_from_protection(int protection)
+{
+    unsigned char perms = 0;
+    if ((protection & PROT_READ) != 0) perms |= 4u;
+    if ((protection & PROT_WRITE) != 0) perms |= 2u;
+    if ((protection & PROT_EXEC) != 0) perms |= 1u;
+    return perms;
+}
+
+static int has_offset(const struct runtime_mapping *mapping)
+{
+    return (mapping->flags & (MAPPING_FILE | MAPPING_SHARED_ANON)) != 0;
+}
+
+/* Linux's vma merge test on the identity: same permissions and flags, and
+   the same file at a contiguous offset, or both private anonymous.  The
+   stack (VM_GROWSDOWN) merges with nothing. */
+static int identity_mergeable(const struct runtime_mapping *first,
+    const struct runtime_mapping *second)
+{
+    if (first->end != second->start || first->perms != second->perms ||
+        first->flags != second->flags ||
+        (first->flags & MAPPING_GROWSDOWN) != 0) return 0;
+    if (has_offset(first))
+        return first->dev == second->dev && first->inode == second->inode &&
+            first->name == second->name &&
+            first->offset + (uint64_t)(first->end - first->start) ==
+                second->offset;
+    return (first->flags & MAPPING_SHARED) == 0;
+}
+
+static int table_mergeable(const struct mapping_table *table,
+    const struct runtime_mapping *first, const struct runtime_mapping *second)
+{
+    if (table->compare_kinds &&
+        (first->executable != second->executable ||
+         first->anonymous != second->anonymous ||
+         first->readwrite != second->readwrite)) return 0;
+    return identity_mergeable(first, second);
+}
+
+/* The part [start, end) of mapping, its file offset moved along. */
+static struct runtime_mapping mapping_piece(const struct runtime_mapping *mapping,
+    uintptr_t start, uintptr_t end)
+{
+    struct runtime_mapping piece = *mapping;
+    if (has_offset(mapping))
+        piece.offset = mapping->offset + (uint64_t)(start - mapping->start);
+    piece.start = start;
+    piece.end = end;
+    return piece;
+}
+
+/* Frees every name no entry of either table references. */
+static void collect_names_locked(void)
+{
+    size_t i;
+    for (i = 0; i < name_capacity; ++i) name_table[i].marked = 0;
+    for (i = 0; i < runtime_table.count; ++i)
+        if (runtime_table.items[i].name >= 0)
+            name_table[runtime_table.items[i].name].marked = 1;
+    for (i = 0; i < load_table.count; ++i)
+        if (load_table.items[i].name >= 0)
+            name_table[load_table.items[i].name].marked = 1;
+    for (i = 0; i < name_capacity; ++i)
+        if (name_table[i].text != 0 && !name_table[i].marked) {
+            free(name_table[i].text);
+            memset(&name_table[i], 0, sizeof(name_table[i]));
+        }
+}
+
+/* The index of the interned (guest, host) name, or -1 when out of memory
+   (the mapping is then listed without a name). */
+static int32_t intern_name_locked(const char *guest, const char *host)
+{
+    size_t guest_length = strlen(guest);
+    size_t host_length = strlen(host);
+    size_t i;
+    size_t free_slot = name_capacity;
+    char *text;
+
+    for (i = 0; i < name_capacity; ++i) {
+        const char *existing = name_table[i].text;
+        if (existing == 0) {
+            if (free_slot == name_capacity) free_slot = i;
+            continue;
+        }
+        if (strcmp(existing, guest) == 0 &&
+            strcmp(existing + strlen(existing) + 1, host) == 0)
+            return (int32_t)i;
+    }
+    if (free_slot == name_capacity) {
+        size_t capacity = name_capacity == 0 ? 16 : 2 * name_capacity;
+        struct mapping_name *grown;
+        if (capacity > INT32_MAX) return -1;
+        grown = realloc(name_table, capacity * sizeof(*grown));
+        if (grown == 0) return -1;
+        memset(grown + name_capacity, 0,
+            (capacity - name_capacity) * sizeof(*grown));
+        name_table = grown;
+        name_capacity = capacity;
+    }
+    text = malloc(guest_length + host_length + 2);
+    if (text == 0) return -1;
+    memcpy(text, guest, guest_length + 1);
+    memcpy(text + guest_length + 1, host, host_length + 1);
+    memset(&name_table[free_slot], 0, sizeof(name_table[free_slot]));
+    name_table[free_slot].text = text;
+    return (int32_t)free_slot;
 }
 
 static int runtime_range_owned_locked(uintptr_t start, uintptr_t end)
@@ -215,60 +393,43 @@ static int runtime_range_owned_locked(uintptr_t start, uintptr_t end)
     while (cursor < end) {
         uintptr_t covered_end = cursor;
         size_t i;
-        for (i = 0; i < runtime_mapping_count; ++i)
-            if (runtime_mappings[i].start <= cursor &&
-                runtime_mappings[i].end > covered_end)
-                covered_end = runtime_mappings[i].end;
+        for (i = 0; i < runtime_table.count; ++i)
+            if (runtime_table.items[i].start <= cursor &&
+                runtime_table.items[i].end > covered_end)
+                covered_end = runtime_table.items[i].end;
         if (covered_end == cursor) return 0;
         cursor = covered_end;
     }
     return 1;
 }
 
-static int runtime_replace_locked(uintptr_t start, uintptr_t end,
-    int add_replacement, int executable, int anonymous, int readwrite)
+/* Removes [start, end) from table and, with replacement, records it there:
+   pieces of entries cut by the range keep their identity (a file piece's
+   offset moves with it), and neighbours merge as table_mergeable says.
+   0, or -1 when the table would overflow (nothing changes). */
+static int table_replace_locked(struct mapping_table *table, uintptr_t start,
+    uintptr_t end, const struct runtime_mapping *replacement)
 {
     size_t replacement_count = 0;
     size_t compacted_count = 0;
     size_t i;
+    int result = 0;
 
-    for (i = 0; i < runtime_mapping_count; ++i) {
-        struct runtime_mapping old = runtime_mappings[i];
-        if (!ranges_overlap(start, end, old.start, old.end))
-            runtime_mapping_scratch[replacement_count++] = old;
+    for (i = 0; i < table->count; ++i) {
+        const struct runtime_mapping *old = &table->items[i];
+        if (!ranges_overlap(start, end, old->start, old->end))
+            runtime_mapping_scratch[replacement_count++] = *old;
         else {
-            if (old.start < start) {
-                runtime_mapping_scratch[replacement_count].start = old.start;
-                runtime_mapping_scratch[replacement_count].end = start;
-                runtime_mapping_scratch[replacement_count].executable =
-                    old.executable;
-                runtime_mapping_scratch[replacement_count].anonymous =
-                    old.anonymous;
-                runtime_mapping_scratch[replacement_count].readwrite =
-                    old.readwrite;
-                replacement_count++;
-            }
-            if (old.end > end) {
-                runtime_mapping_scratch[replacement_count].start = end;
-                runtime_mapping_scratch[replacement_count].end = old.end;
-                runtime_mapping_scratch[replacement_count].executable =
-                    old.executable;
-                runtime_mapping_scratch[replacement_count].anonymous =
-                    old.anonymous;
-                runtime_mapping_scratch[replacement_count].readwrite =
-                    old.readwrite;
-                replacement_count++;
-            }
+            if (old->start < start)
+                runtime_mapping_scratch[replacement_count++] =
+                    mapping_piece(old, old->start, start);
+            if (old->end > end)
+                runtime_mapping_scratch[replacement_count++] =
+                    mapping_piece(old, end, old->end);
         }
     }
-    if (add_replacement) {
-        runtime_mapping_scratch[replacement_count].start = start;
-        runtime_mapping_scratch[replacement_count].end = end;
-        runtime_mapping_scratch[replacement_count].executable = executable;
-        runtime_mapping_scratch[replacement_count].anonymous = anonymous;
-        runtime_mapping_scratch[replacement_count].readwrite = readwrite;
-        replacement_count++;
-    }
+    if (replacement != 0)
+        runtime_mapping_scratch[replacement_count++] = *replacement;
     for (i = 1; i < replacement_count; ++i) {
         struct runtime_mapping item = runtime_mapping_scratch[i];
         size_t position = i;
@@ -282,14 +443,8 @@ static int runtime_replace_locked(uintptr_t start, uintptr_t end,
     }
     for (i = 0; i < replacement_count; ++i) {
         if (compacted_count != 0 &&
-            runtime_mapping_scratch[compacted_count - 1].end ==
-                runtime_mapping_scratch[i].start &&
-            runtime_mapping_scratch[compacted_count - 1].executable ==
-                runtime_mapping_scratch[i].executable &&
-            runtime_mapping_scratch[compacted_count - 1].anonymous ==
-                runtime_mapping_scratch[i].anonymous &&
-            runtime_mapping_scratch[compacted_count - 1].readwrite ==
-                runtime_mapping_scratch[i].readwrite) {
+            table_mergeable(table, &runtime_mapping_scratch[compacted_count - 1],
+                &runtime_mapping_scratch[i])) {
             runtime_mapping_scratch[compacted_count - 1].end =
                 runtime_mapping_scratch[i].end;
         } else {
@@ -297,11 +452,233 @@ static int runtime_replace_locked(uintptr_t start, uintptr_t end,
                 runtime_mapping_scratch[i];
         }
     }
-    if (compacted_count > MAX_RUNTIME_MAPPINGS) return -1;
-    memcpy(runtime_mappings, runtime_mapping_scratch,
-        compacted_count * sizeof(*runtime_mappings));
-    runtime_mapping_count = compacted_count;
+    if (compacted_count > table->capacity) result = -1;
+    else {
+        memcpy(table->items, runtime_mapping_scratch,
+            compacted_count * sizeof(*table->items));
+        table->count = compacted_count;
+    }
+    collect_names_locked();
+    return result;
+}
+
+int guest_memory_source_from_fd(int fd, const char *host_path,
+    struct guest_mapping_source *source)
+{
+    struct stat64 status;
+
+    /* host_path may be source->host_path itself. */
+    source->dev = 0;
+    source->inode = 0;
+    source->guest_path[0] = '\0';
+    if (host_path == 0 || strlen(host_path) >= sizeof(source->host_path))
+        source->host_path[0] = '\0';
+    else if (host_path != source->host_path)
+        strcpy(source->host_path, host_path);
+    if (fstat64(fd, &status) != 0) return -1;
+    source->dev = (uint32_t)status.st_dev;
+    source->inode = (uint64_t)status.st_ino;
+    if (source->host_path[0] == '\0') return 0;
+    host_path = source->host_path;
+    if (guest_path_from_host(host_path, source->guest_path,
+            sizeof(source->guest_path)) != 0) {
+        /* Unlinked already: its directory still resolves. */
+        char directory[PATH_MAX];
+        const char *slash = strrchr(host_path, '/');
+        size_t length;
+        source->guest_path[0] = '\0';
+        if (slash == 0 || slash == host_path ||
+            (size_t)(slash - host_path) >= sizeof(directory)) return 0;
+        memcpy(directory, host_path, (size_t)(slash - host_path));
+        directory[slash - host_path] = '\0';
+        if (guest_path_from_host(directory, source->guest_path,
+                sizeof(source->guest_path)) != 0) {
+            source->guest_path[0] = '\0';
+            return 0;
+        }
+        length = strlen(source->guest_path);
+        if (length == 1) length = 0;   /* the root: "/" + name */
+        if (length + strlen(slash) + 1 > sizeof(source->guest_path)) {
+            source->guest_path[0] = '\0';
+            return 0;
+        }
+        strcpy(source->guest_path + length, slash);
+    }
     return 0;
+}
+
+/* The identity part of an entry; kind bits are left 0. */
+static void set_identity_locked(struct runtime_mapping *mapping,
+    int protection, int shared, uint64_t offset,
+    const struct guest_mapping_source *source)
+{
+    mapping->perms = perms_from_protection(protection);
+    mapping->flags = shared ? MAPPING_SHARED : 0u;
+    mapping->name = -1;
+    if (source != 0) {
+        mapping->flags |= MAPPING_FILE;
+        mapping->dev = source->dev;
+        mapping->inode = source->inode;
+        mapping->offset = offset;
+        if (source->guest_path[0] != '\0')
+            mapping->name = intern_name_locked(source->guest_path,
+                source->host_path);
+    } else if (shared) {
+        /* Each shared anonymous mapping is its own object (Linux: a fresh
+           shmem file), so separate ones never merge. */
+        mapping->flags |= MAPPING_SHARED_ANON;
+        mapping->inode = ++shared_anon_serial;
+    }
+}
+
+int guest_memory_runtime_map_identity(uintptr_t address, size_t length,
+    int executable, int anonymous, int readwrite, int protection, int shared,
+    uint64_t offset, const struct guest_mapping_source *source)
+{
+    struct runtime_mapping mapping;
+    int result = 0;
+    if (length == 0 || length > UINTPTR_MAX - address) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset(&mapping, 0, sizeof(mapping));
+    mapping.start = address;
+    mapping.end = address + length;
+    mapping.executable = executable != 0;
+    mapping.anonymous = anonymous != 0;
+    mapping.readwrite = readwrite != 0;
+    pthread_mutex_lock(&runtime_mapping_lock);
+    set_identity_locked(&mapping, protection, shared, offset, source);
+    if (table_replace_locked(&runtime_table, mapping.start, mapping.end,
+            &mapping) != 0) {
+        errno = ENOMEM;
+        result = -1;
+    }
+    pthread_mutex_unlock(&runtime_mapping_lock);
+    return result;
+}
+
+int guest_memory_runtime_map_kind(uintptr_t address, size_t length,
+    int executable, int anonymous, int readwrite)
+{
+    return guest_memory_runtime_map_identity(address, length, executable,
+        anonymous, readwrite,
+        PROT_READ | PROT_WRITE | (executable ? PROT_EXEC : 0), 0, 0, 0);
+}
+
+int guest_memory_runtime_map(uintptr_t address, size_t length, int executable)
+{
+    return guest_memory_runtime_map_kind(address, length, executable, 0, 0);
+}
+
+int guest_memory_runtime_map_stack(uintptr_t address, size_t length)
+{
+    struct runtime_mapping mapping;
+    int result = 0;
+    if (length == 0 || length > UINTPTR_MAX - address) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset(&mapping, 0, sizeof(mapping));
+    mapping.start = address;
+    mapping.end = address + length;
+    mapping.perms = perms_from_protection(PROT_READ | PROT_WRITE);
+    mapping.flags = MAPPING_GROWSDOWN;
+    mapping.name = -1;
+    pthread_mutex_lock(&runtime_mapping_lock);
+    if (table_replace_locked(&runtime_table, mapping.start, mapping.end,
+            &mapping) != 0) {
+        errno = ENOMEM;
+        result = -1;
+    }
+    pthread_mutex_unlock(&runtime_mapping_lock);
+    return result;
+}
+
+/* Re-records [address, address + length) with a new protection, keeping each
+   piece's anonymous/file kind and identity. Returns 1 if the range is not
+   wholly tracked. */
+int guest_memory_runtime_protect(uintptr_t address, size_t length,
+    int protection)
+{
+    uintptr_t end;
+    uintptr_t cursor;
+    int result = 0;
+    if (length == 0 || length > UINTPTR_MAX - address) {
+        errno = EINVAL;
+        return -1;
+    }
+    end = address + length;
+    pthread_mutex_lock(&runtime_mapping_lock);
+    if (!runtime_range_owned_locked(address, end)) {
+        pthread_mutex_unlock(&runtime_mapping_lock);
+        return 1;
+    }
+    cursor = address;
+    while (cursor < end) {
+        size_t i;
+        uintptr_t piece_end = end;
+        struct runtime_mapping piece;
+        for (i = 0; i < runtime_table.count; ++i)
+            if (runtime_table.items[i].start <= cursor &&
+                runtime_table.items[i].end > cursor) break;
+        if (i == runtime_table.count) {   /* owned_locked said covered */
+            errno = ENOMEM;
+            result = -1;
+            break;
+        }
+        if (runtime_table.items[i].end < piece_end)
+            piece_end = runtime_table.items[i].end;
+        piece = mapping_piece(&runtime_table.items[i], cursor, piece_end);
+        piece.executable = (protection & PROT_EXEC) != 0;
+        piece.readwrite = protection == (PROT_READ | PROT_WRITE);
+        piece.perms = perms_from_protection(protection);
+        if (table_replace_locked(&runtime_table, cursor, piece_end,
+                &piece) != 0) {
+            errno = ENOMEM;
+            result = -1;
+            break;
+        }
+        cursor = piece_end;
+    }
+    pthread_mutex_unlock(&runtime_mapping_lock);
+    return result;
+}
+
+void guest_memory_load_protect(uintptr_t address, size_t length,
+    int protection)
+{
+    uintptr_t end;
+    uintptr_t cursor;
+    if (length == 0 || length > UINTPTR_MAX - address) return;
+    end = address + length;
+    pthread_mutex_lock(&runtime_mapping_lock);
+    cursor = address;
+    while (cursor < end) {
+        size_t i;
+        uintptr_t next = end;
+        for (i = 0; i < load_table.count; ++i) {
+            const struct runtime_mapping *view = &load_table.items[i];
+            if (view->start <= cursor && view->end > cursor) break;
+            if (view->start > cursor && view->start < next)
+                next = view->start;
+        }
+        if (i == load_table.count) {
+            cursor = next;
+            continue;
+        }
+        {
+            struct runtime_mapping piece;
+            uintptr_t piece_end = load_table.items[i].end < end ?
+                load_table.items[i].end : end;
+            piece = mapping_piece(&load_table.items[i], cursor, piece_end);
+            piece.perms = perms_from_protection(protection);
+            if (table_replace_locked(&load_table, cursor, piece_end,
+                    &piece) != 0) break;
+            cursor = piece_end;
+        }
+    }
+    pthread_mutex_unlock(&runtime_mapping_lock);
 }
 
 int guest_memory_range_owned(uintptr_t address, size_t length)
@@ -331,73 +708,6 @@ int guest_memory_runtime_owned(uintptr_t address, size_t length)
     return owned;
 }
 
-int guest_memory_runtime_map_kind(uintptr_t address, size_t length,
-    int executable, int anonymous, int readwrite)
-{
-    uintptr_t end;
-    int result = -1;
-    if (length == 0 || length > UINTPTR_MAX - address) {
-        errno = EINVAL;
-        return -1;
-    }
-    end = address + length;
-    pthread_mutex_lock(&runtime_mapping_lock);
-    if (runtime_replace_locked(address, end, 1, executable, anonymous,
-            readwrite) == 0) {
-        result = 0;
-    } else errno = ENOMEM;
-    pthread_mutex_unlock(&runtime_mapping_lock);
-    return result;
-}
-
-int guest_memory_runtime_map(uintptr_t address, size_t length, int executable)
-{
-    return guest_memory_runtime_map_kind(address, length, executable, 0, 0);
-}
-
-/* Re-records [address, address + length) with a new protection, keeping each
-   piece's anonymous/file kind. Returns 1 if the range is not wholly tracked. */
-int guest_memory_runtime_protect(uintptr_t address, size_t length,
-    int executable, int readwrite)
-{
-    uintptr_t end;
-    uintptr_t cursor;
-    int result = 0;
-    if (length == 0 || length > UINTPTR_MAX - address) {
-        errno = EINVAL;
-        return -1;
-    }
-    end = address + length;
-    pthread_mutex_lock(&runtime_mapping_lock);
-    if (!runtime_range_owned_locked(address, end)) {
-        pthread_mutex_unlock(&runtime_mapping_lock);
-        return 1;
-    }
-    cursor = address;
-    while (cursor < end) {
-        size_t i;
-        uintptr_t piece_end = end;
-        int anonymous = 0;
-        for (i = 0; i < runtime_mapping_count; ++i)
-            if (runtime_mappings[i].start <= cursor &&
-                runtime_mappings[i].end > cursor) {
-                anonymous = runtime_mappings[i].anonymous;
-                if (runtime_mappings[i].end < piece_end)
-                    piece_end = runtime_mappings[i].end;
-                break;
-            }
-        if (runtime_replace_locked(cursor, piece_end, 1, executable,
-                anonymous, readwrite) != 0) {
-            errno = ENOMEM;
-            result = -1;
-            break;
-        }
-        cursor = piece_end;
-    }
-    pthread_mutex_unlock(&runtime_mapping_lock);
-    return result;
-}
-
 /* One wholly tracked run of private anonymous, read-write, non-executable
    memory: the only kind mremap may grow or move. */
 int guest_memory_runtime_is_plain(uintptr_t address, size_t length)
@@ -412,13 +722,13 @@ int guest_memory_runtime_is_plain(uintptr_t address, size_t length)
     while (cursor < end) {
         size_t i;
         uintptr_t next = cursor;
-        for (i = 0; i < runtime_mapping_count; ++i)
-            if (runtime_mappings[i].start <= cursor &&
-                runtime_mappings[i].end > cursor) {
-                if (runtime_mappings[i].executable ||
-                    !runtime_mappings[i].anonymous ||
-                    !runtime_mappings[i].readwrite) plain = 0;
-                next = runtime_mappings[i].end;
+        for (i = 0; i < runtime_table.count; ++i)
+            if (runtime_table.items[i].start <= cursor &&
+                runtime_table.items[i].end > cursor) {
+                if (runtime_table.items[i].executable ||
+                    !runtime_table.items[i].anonymous ||
+                    !runtime_table.items[i].readwrite) plain = 0;
+                next = runtime_table.items[i].end;
                 break;
             }
         if (next == cursor || !plain) { plain = 0; break; }
@@ -438,19 +748,19 @@ int guest_memory_runtime_anonymous_at(uintptr_t address, uintptr_t limit,
         size_t i;
         int anonymous = 0;
         uintptr_t next = limit;
-        for (i = 0; i < runtime_mapping_count; ++i) {
-            if (runtime_mappings[i].start <= cursor &&
-                runtime_mappings[i].end > cursor) {
-                anonymous = runtime_mappings[i].anonymous;
-                next = runtime_mappings[i].end;
+        for (i = 0; i < runtime_table.count; ++i) {
+            if (runtime_table.items[i].start <= cursor &&
+                runtime_table.items[i].end > cursor) {
+                anonymous = runtime_table.items[i].anonymous;
+                next = runtime_table.items[i].end;
                 break;
             }
             /* Untracked gap: it runs to the next mapping's start. */
-            if (runtime_mappings[i].start > cursor &&
-                runtime_mappings[i].start < next)
-                next = runtime_mappings[i].start;
+            if (runtime_table.items[i].start > cursor &&
+                runtime_table.items[i].start < next)
+                next = runtime_table.items[i].start;
         }
-        if (i == runtime_mapping_count) anonymous = 0;
+        if (i == runtime_table.count) anonymous = 0;
         if (first < 0) first = anonymous;
         else if (anonymous != first) break;
         cursor = next < limit ? next : limit;
@@ -464,7 +774,7 @@ void guest_memory_runtime_unmap(uintptr_t address, size_t length)
 {
     if (length == 0 || length > UINTPTR_MAX - address) return;
     pthread_mutex_lock(&runtime_mapping_lock);
-    runtime_replace_locked(address, address + length, 0, 0, 0, 0);
+    table_replace_locked(&runtime_table, address, address + length, 0);
     pthread_mutex_unlock(&runtime_mapping_lock);
 }
 
@@ -472,6 +782,99 @@ void guest_memory_after_fork(void)
 {
     pthread_mutex_t fresh_lock = PTHREAD_MUTEX_INITIALIZER;
     runtime_mapping_lock = fresh_lock;
+}
+
+/* " (deleted)" is due when the name's host path no longer reaches the
+   mapped file (dev and inode); cached per name for one generation. */
+static int name_deleted_locked(struct mapping_name *name,
+    const struct runtime_mapping *mapping)
+{
+    const char *host = name->text + strlen(name->text) + 1;
+    struct stat64 status;
+
+    if (name->checked == view_generation &&
+        name->checked_dev == mapping->dev &&
+        name->checked_inode == mapping->inode) return name->deleted;
+    name->deleted = host[0] != '\0' &&
+        (stat64(host, &status) != 0 ||
+         (uint32_t)status.st_dev != mapping->dev ||
+         (uint64_t)status.st_ino != mapping->inode);
+    name->checked = view_generation;
+    name->checked_dev = mapping->dev;
+    name->checked_inode = mapping->inode;
+    return name->deleted;
+}
+
+static void emit_view_locked(const struct runtime_mapping *mapping,
+    uintptr_t start_stack,
+    void (*visit)(const struct guest_mapping_view *, void *), void *context)
+{
+    struct guest_mapping_view view;
+
+    memset(&view, 0, sizeof(view));
+    view.start = mapping->start;
+    view.end = mapping->end;
+    view.perms = mapping->perms;
+    view.shared = (mapping->flags & MAPPING_SHARED) != 0;
+    if ((mapping->flags & MAPPING_FILE) != 0) {
+        view.offset = mapping->offset;
+        view.dev = mapping->dev;
+        view.inode = mapping->inode;
+        if (mapping->name >= 0) {
+            struct mapping_name *name = &name_table[mapping->name];
+            snprintf(view.name, sizeof(view.name), "%s%s", name->text,
+                name_deleted_locked(name, mapping) ? " (deleted)" : "");
+        }
+    } else if ((mapping->flags & MAPPING_SHARED_ANON) != 0) {
+        /* Linux backs it with an unlinked shmem file named dev/zero; its
+           dev and inode have no counterpart here and are 0. */
+        view.offset = mapping->offset;
+        strcpy(view.name, "/dev/zero (deleted)");
+    } else if (minimum_break != 0 && mapping->start <= current_break &&
+        mapping->end >= align_up(minimum_break, page_size)) {
+        strcpy(view.name, "[heap]");
+    } else if (start_stack != 0 && mapping->start <= start_stack &&
+        mapping->end >= start_stack) {
+        strcpy(view.name, "[stack]");
+    }
+    visit(&view, context);
+}
+
+void guest_memory_for_each_mapping(
+    void (*visit)(const struct guest_mapping_view *, void *), void *context)
+{
+    uintptr_t arg_start, arg_end, env_start, env_end, start_stack;
+    size_t runtime_index = 0;
+    size_t load_index = 0;
+    struct runtime_mapping current;
+    int have_current = 0;
+
+    guest_process_layout(&arg_start, &arg_end, &env_start, &env_end,
+        &start_stack);
+    pthread_mutex_lock(&runtime_mapping_lock);
+    if (++view_generation == 0) ++view_generation;
+    while (runtime_index < runtime_table.count ||
+        load_index < load_table.count) {
+        const struct runtime_mapping *next;
+        if (load_index == load_table.count ||
+            (runtime_index < runtime_table.count &&
+             runtime_table.items[runtime_index].start <
+                load_table.items[load_index].start))
+            next = &runtime_table.items[runtime_index++];
+        else next = &load_table.items[load_index++];
+        if (next->start < GUEST_MIN_ADDRESS || next->end > GUEST_MAX_ADDRESS)
+            continue;
+        if (have_current && identity_mergeable(&current, next)) {
+            current.end = next->end;
+            continue;
+        }
+        if (have_current)
+            emit_view_locked(&current, start_stack, visit, context);
+        current = *next;
+        have_current = 1;
+    }
+    if (have_current) emit_view_locked(&current, start_stack, visit, context);
+    pthread_mutex_unlock(&runtime_mapping_lock);
 }
 
 int guest_brk_initialize(uintptr_t initial_break)
@@ -526,4 +929,41 @@ uintptr_t guest_brk_set(uintptr_t requested)
     }
     current_break = requested;
     return current_break;
+}
+
+/* What Linux's ELF loader maps for the segment: the file pages
+   [map_start, page end of p_filesz) from the file at p_offset rounded down
+   to the page, then the rest of p_memsz as anonymous read-write memory
+   (executable too for an executable segment), as vm_brk_flags maps bss. */
+static void record_load_views(uintptr_t map_start, uintptr_t segment_start,
+    uintptr_t map_end, const Elf32_Phdr *header,
+    const struct guest_mapping_source *source)
+{
+    int protection = protection_from_flags(header->p_flags);
+    uintptr_t file_end = map_start;
+    struct runtime_mapping view;
+
+    if (header->p_filesz != 0) {
+        file_end = align_up(segment_start + header->p_filesz, page_size);
+        if (file_end > map_end) file_end = map_end;
+    }
+    pthread_mutex_lock(&runtime_mapping_lock);
+    if (file_end > map_start) {
+        memset(&view, 0, sizeof(view));
+        view.start = map_start;
+        view.end = file_end;
+        set_identity_locked(&view, protection, 0,
+            (uint64_t)header->p_offset - (uint64_t)(segment_start - map_start),
+            source);
+        (void)table_replace_locked(&load_table, view.start, view.end, &view);
+    }
+    if (map_end > file_end) {
+        memset(&view, 0, sizeof(view));
+        view.start = file_end;
+        view.end = map_end;
+        set_identity_locked(&view,
+            PROT_READ | PROT_WRITE | (protection & PROT_EXEC), 0, 0, 0);
+        (void)table_replace_locked(&load_table, view.start, view.end, &view);
+    }
+    pthread_mutex_unlock(&runtime_mapping_lock);
 }

@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <semaphore.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -50,9 +51,41 @@ uintptr_t align_down(uintptr_t value, uintptr_t alignment);
 uintptr_t align_up(uintptr_t value, uintptr_t alignment);
 int read_exact_at(int fd, void *buffer, size_t length, off64_t offset);
 
+/* The file behind a mapping, for /proc/self/maps: dev and inode from
+   fstat (dev is the host st_dev, as linux_stat64_store stores it), and the
+   guest path of host_path ("" when the fd has no path record or it lies
+   outside the root).  host_path is kept for the "(deleted)" check. */
+struct guest_mapping_source {
+    uint32_t dev;
+    uint64_t inode;
+    char guest_path[PATH_MAX];
+    char host_path[PATH_MAX];
+};
+/* Fills source from fd and its host path (0 when it has none).  0, or -1
+   with errno when fstat fails. */
+int guest_memory_source_from_fd(int fd, const char *host_path,
+    struct guest_mapping_source *source);
+
+/* One /proc/self/maps line. */
+struct guest_mapping_view {
+    uintptr_t start, end;
+    unsigned perms;      /* r=4 w=2 x=1 */
+    int shared;
+    uint64_t offset;
+    uint32_t dev;        /* host st_dev, as linux_stat64_store stores it */
+    uint64_t inode;
+    char name[PATH_MAX + 16];   /* "" for none; "(deleted)" appended */
+};
+/* Calls visit for each guest mapping in address order, merged as Linux
+   merges them; holds runtime_mapping_lock throughout (visit must take no
+   lock that is held around a registry call). */
+void guest_memory_for_each_mapping(
+    void (*visit)(const struct guest_mapping_view *, void *), void *context);
+
 int guest_memory_initialize(long page_size);
 int guest_memory_map_load_segment(int fd, const Elf32_Phdr *header,
-    uintptr_t load_bias, off_t file_size);
+    uintptr_t load_bias, off_t file_size,
+    const struct guest_mapping_source *source);
 int guest_memory_finalize(void);
 int guest_memory_is_executable(uintptr_t address, size_t length);
 size_t guest_memory_segment_count(void);
@@ -60,10 +93,24 @@ void guest_memory_rollback(size_t segment_count);
 int guest_memory_range_owned(uintptr_t address, size_t length);
 int guest_memory_runtime_owned(uintptr_t address, size_t length);
 int guest_memory_runtime_map(uintptr_t address, size_t length, int executable);
+/* Records anonymous private read-write memory (read-write-execute when
+   executable) with the given kind bits. */
 int guest_memory_runtime_map_kind(uintptr_t address, size_t length,
     int executable, int anonymous, int readwrite);
+/* Records a guest mmap: the kind bits the runtime queries answer from,
+   and its identity for /proc/self/maps: host protection (PROT_*), shared,
+   and the file (source, 0 for anonymous memory) at offset. */
+int guest_memory_runtime_map_identity(uintptr_t address, size_t length,
+    int executable, int anonymous, int readwrite, int protection, int shared,
+    uint64_t offset, const struct guest_mapping_source *source);
+/* The main guest stack: kind bits all 0, listed as [stack]. */
+int guest_memory_runtime_map_stack(uintptr_t address, size_t length);
+/* executable and readwrite follow protection (PROT_*). */
 int guest_memory_runtime_protect(uintptr_t address, size_t length,
-    int executable, int readwrite);
+    int protection);
+/* mprotect of ELF-loaded memory: updates its /proc/self/maps view. */
+void guest_memory_load_protect(uintptr_t address, size_t length,
+    int protection);
 int guest_memory_runtime_is_plain(uintptr_t address, size_t length);
 /* 1 when the runtime mapping at address is private anonymous memory, 0 when
    it is file backed or untracked; *run_end is where that answer next

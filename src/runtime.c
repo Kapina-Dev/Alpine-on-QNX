@@ -149,7 +149,7 @@ uintptr_t create_guest_stack(int guest_argc, char **guest_argv,
     if (lower_bound < GUEST_MIN_ADDRESS ||
         lower_bound >= GUEST_MAX_ADDRESS ||
         GUEST_STACK_SIZE > GUEST_MAX_ADDRESS - lower_bound ||
-        guest_memory_runtime_map(lower_bound, GUEST_STACK_SIZE, 0) != 0) {
+        guest_memory_runtime_map_stack(lower_bound, GUEST_STACK_SIZE) != 0) {
         munmap(mapping, GUEST_STACK_SIZE);
         errno = ENOMEM;
         return 0;

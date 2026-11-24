@@ -1336,6 +1336,7 @@ static int32_t linux_mmap2(ucontext_t *context)
     size_t mapped_length;
     uintptr_t mapped_address;
     uintptr_t host_page_size = (uintptr_t)runtime_page_size();
+    struct guest_mapping_source file_identity;
 
     if (translate_protection(context->uc_mcontext.cpu.gpr[2],
             &host_protection) != 0) return -EINVAL;
@@ -1468,11 +1469,27 @@ static int32_t linux_mmap2(ucontext_t *context)
         munmap(result, mapped_length);
         return -(int32_t)linux_errno_number(saved_errno);
     }
-    if (guest_memory_runtime_map_kind(mapped_address, mapped_length,
+    /* The file's identity for /proc/self/maps, from the guest fd (a copied
+       mapping's host memory is anonymous): fstat, and the guest path of
+       its path record when it has one. */
+    if ((linux_flags & LINUX_MAP_ANONYMOUS) == 0) {
+        int descriptor = (int)context->uc_mcontext.cpu.gpr[4];
+        if (guest_fd_path(descriptor, file_identity.host_path,
+                sizeof(file_identity.host_path)) != 0)
+            file_identity.host_path[0] = '\0';
+        if (guest_memory_source_from_fd(descriptor,
+                file_identity.host_path[0] != '\0' ?
+                    file_identity.host_path : 0, &file_identity) != 0)
+            memset(&file_identity, 0, sizeof(file_identity));
+    }
+    if (guest_memory_runtime_map_identity(mapped_address, mapped_length,
             (host_protection & PROT_EXEC) != 0,
             (linux_flags & LINUX_MAP_ANONYMOUS) != 0 &&
                 (linux_flags & LINUX_MAP_PRIVATE) != 0,
-            host_protection == (PROT_READ | PROT_WRITE)) != 0) {
+            host_protection == (PROT_READ | PROT_WRITE), host_protection,
+            (linux_flags & LINUX_MAP_SHARED) != 0, (uint64_t)offset,
+            (linux_flags & LINUX_MAP_ANONYMOUS) == 0 ?
+                &file_identity : 0) != 0) {
         int saved_errno = errno;
         trace_internal_failure("linuxemu: runtime mapping registry full\n");
         arm_patch_forget_range(mapped_address, mapped_length);
@@ -1534,6 +1551,7 @@ static int32_t linux_mprotect_runtime(uintptr_t address, size_t length,
             !guest_memory_is_executable(address, mapped_length)) return -EACCES;
         if (mprotect((void *)address, mapped_length, host_protection) != 0)
             return -(int32_t)linux_errno_number(errno);
+        guest_memory_load_protect(address, mapped_length, host_protection);
         return 0;
     }
     if ((host_protection & PROT_EXEC) != 0) {
@@ -1580,8 +1598,7 @@ static int32_t linux_mprotect_runtime(uintptr_t address, size_t length,
             (PROT_EXEC | PROT_READ))
         report_anonymous_exec_candidates(address, mapped_length);
     if (guest_memory_runtime_protect(address, mapped_length,
-            (host_protection & PROT_EXEC) != 0,
-            host_protection == (PROT_READ | PROT_WRITE)) != 0)
+            host_protection) != 0)
         return -(int32_t)linux_errno_number(errno);
     return 0;
 }

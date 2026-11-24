@@ -164,6 +164,7 @@ static int load_elf_object(const char *path, uintptr_t dynamic_bias,
     Elf32_Ehdr elf_header;
     Elf32_Phdr *program_headers = 0;
     struct stat64 file_status;
+    struct guest_mapping_source file_identity;
     size_t headers_size;
     size_t i;
     size_t attempt;
@@ -187,7 +188,8 @@ static int load_elf_object(const char *path, uintptr_t dynamic_bias,
     fd = open(path, O_RDONLY);
     if (fd < 0 || fstat64(fd, &file_status) != 0 || file_status.st_size < 0 ||
         (uint64_t)file_status.st_size > SIZE_MAX ||
-        read_exact_at(fd, &elf_header, sizeof(elf_header), 0) != 0) goto done;
+        read_exact_at(fd, &elf_header, sizeof(elf_header), 0) != 0 ||
+        guest_memory_source_from_fd(fd, path, &file_identity) != 0) goto done;
 
     if (memcmp(elf_header.e_ident, ELFMAG, SELFMAG) != 0 ||
         elf_header.e_ident[EI_CLASS] != ELFCLASS32 ||
@@ -253,7 +255,7 @@ static int load_elf_object(const char *path, uintptr_t dynamic_bias,
             Elf32_Phdr *header = &program_headers[i];
             if (header->p_type == PT_LOAD && header->p_memsz != 0 &&
                 guest_memory_map_load_segment(fd, header, load_bias,
-                    file_status.st_size) != 0) break;
+                    file_status.st_size, &file_identity) != 0) break;
             if (header->p_type == PT_LOAD && header->p_memsz != 0 &&
                 load_bias + header->p_vaddr + header->p_memsz > data_end)
                 data_end = load_bias + header->p_vaddr + header->p_memsz;
