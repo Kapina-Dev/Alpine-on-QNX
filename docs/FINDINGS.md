@@ -1707,3 +1707,51 @@ libraries, patched by Linuxemu like any other guest code; Phase 9 does
 not ship a modified bionic. If a later phase finds code that patching
 can't reach safely (a refused library that matters, or a cost that
 patching can't meet), this decision is revisited with that evidence.
+
+## 2026-11-24 — Phase 5 probe: what devuser can read (Passport, devuser)
+
+`native-probes/phase5-proc-visibility.c`, run as devuser (uid 101431000) with
+the rootfs path and two other users' pids (73731, 8198), prints one
+`key=value` line per fact.
+
+**Processes:**
+- Own `/proc/self/as` and `/proc/<own pid>`: `open` and
+  `devctl(DCMD_PROC_INFO)` work (uid, thread count, utime/stime).
+- Pid 1 and both other users' pids: `open` of `/proc/<pid>` and
+  `/proc/<pid>/as` give `Operation not permitted` (EPERM). `pidin` can't
+  name them either.
+- `ClockId(pid, tid)` + `clock_gettime` needs no permission. Pid 1's
+  threads 1..4 (`num_cpu` = 4) are the per-CPU idle threads and read
+  73403.65, 82347.16, 86434.93 and 87390.33 s against a monotonic clock of
+  87946 s. `ClockId(73731,1)` and `ClockId(8198,1)` work too (0.008 and
+  0.011 s).
+- QNX `uptime` fails as devuser ("couldn't get boot time: Permission
+  denied").
+
+**Syspage (identical for all four CPUs):** `cpuinfo.cpu` = `0x512f06f1`
+(MIDR: implementer 0x51, variant 0x2, part 0x06f, revision 1), `speed` =
+2265 (MHz), `flags` = `0xc000047e`, `name` = `QCT Krait (MP)`.
+`qtime.boot_time` = 1795430183 (realtime 1795518128, so 87945 s up, matching
+the monotonic clock).
+
+**Mount:** `statvfs64` of the installed rootfs: `f_basetype` = `qnx6`,
+`f_bsize` 4096, 7306236 blocks, 5786417 free, `f_fsid` 10240, `f_flag`
+0x24. **`fsys_get_mount_dev` doesn't exist**: no SDK header declares it and
+linking against the SDK's libc fails with an undefined reference (`dlsym`
+finds nothing either). `/proc/mounts` therefore can't name the device
+(`/dev/emmc/user0`) from the SDK; it has to use `none`.
+
+**Other sources:**
+- Battery and charger JSON is readable at `/pps/system/BattMgr/status`
+  (`BatteryInfo`, `ChargerInfo`, `InputSourceInfo` attributes). Reading it
+  needs a buffer big enough for the whole object: a short `head -c` read
+  fails with "Message too long".
+- Model: `/pps/services/deviceproperties` has `modelfullname::BlackBerry
+  Passport` and `modelnumber::SQW100-4`.
+- CPU name and speed are also in `/pps/services/hw_info/inventory`.
+
+**Linuxemu side:**
+- The installed rootfs (`/accounts/1000/shared/misc/linuxemu/rootfs`) has
+  `/etc/mtab -> ../proc/mounts` and empty `/proc` and `/sys` directories.
+- Linuxemu passes no `AT_HWCAP` to guests, so a guest can't learn the CPU
+  features from the auxiliary vector.

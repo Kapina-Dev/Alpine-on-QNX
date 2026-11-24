@@ -47,6 +47,8 @@ set -x
 "$cc" $common_flags -DGENERATED_THUMB=1 -DPROBE_MODE='"thumb"' \
     -o "$build_dir/executable-memory-thumb" \
     "$project_dir/native-probes/executable-memory.c"
+"$cc" $common_flags -std=gnu99 -o "$build_dir/phase5-proc-visibility" \
+    "$project_dir/native-probes/phase5-proc-visibility.c"
 "$cc" $common_flags -marm -o "$build_dir/tls-registers" \
     "$project_dir/native-probes/tls-registers.c"
 "$cc" $common_flags -marm -o "$build_dir/tpidrurw-switch" \
