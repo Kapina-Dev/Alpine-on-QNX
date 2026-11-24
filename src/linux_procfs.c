@@ -149,11 +149,14 @@ static int prefix_visit(const struct procfs_file *file, unsigned k,
 }
 
 /* A proper prefix of the path of a file that exists now, ending at a '/';
-   or power_supply, which stays (empty) when its sources can't be read. */
+   or /sys/class and power_supply, which stay (power_supply empty) when
+   the PPS sources can't be read. */
 static int directory_of_files(const char *guest_path)
 {
     struct prefix_context prefix = { guest_path, strlen(guest_path) };
-    if (strcmp(guest_path, "/sys/class/power_supply") == 0) return 1;
+    if (strcmp(guest_path, "/sys/class") == 0 ||
+            strcmp(guest_path, "/sys/class/power_supply") == 0)
+        return 1;
     return for_each_path(prefix_visit, &prefix);
 }
 
@@ -352,6 +355,12 @@ int linux_procfs_list(const char *guest_path, char **names, size_t *count)
     procfs_scope_enter();
     for_each_path(list_visit, &list);
     procfs_scope_leave();
+    if (strcmp(guest_path, "/sys/class") == 0 && list.total == 2) {
+        /* power_supply is always there, though empty without PPS data. */
+        memcpy(list.block + list.used, "power_supply", 13);
+        list.used += 13;
+        ++list.total;
+    }
     *names = list.block;
     *count = list.total;
     return 0;

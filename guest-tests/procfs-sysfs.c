@@ -17,6 +17,9 @@
  *   15 usb/online is "0\n" or "1\n"
  *   16 devicetree model is nonempty and ends with exactly one NUL byte
  *   17 stat of a /sys file gives st_size 4096 and st_dev 0x16
+ *   18 whatever the battery data: /sys lists class, /sys/class lists
+ *      power_supply, and stat succeeds on /sys/class and
+ *      /sys/class/power_supply (so walking from / agrees with direct access)
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -237,6 +240,18 @@ static void check_stat(void)
     if (status.st_size != 4096 || status.st_dev != 0x16) fail_plain(17);
 }
 
+static void check_walk(void)
+{
+    struct stat status;
+    if (listed("/sys", "class") != 1) fail_plain(18);
+    if (listed("/sys/class", "power_supply") != 1) fail_plain(18);
+    if (stat("/sys/class", &status) != 0 || !S_ISDIR(status.st_mode))
+        fail(18);
+    if (stat("/sys/class/power_supply", &status) != 0 ||
+            !S_ISDIR(status.st_mode))
+        fail(18);
+}
+
 int main(void)
 {
     alarm(20);
@@ -245,5 +260,6 @@ int main(void)
     check_usb();
     check_model();
     check_stat();
+    check_walk();
     return 0;
 }
