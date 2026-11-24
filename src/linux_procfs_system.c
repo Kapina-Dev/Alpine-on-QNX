@@ -859,7 +859,7 @@ static void scan_threads(struct thread_scan *scan)
 struct self_sample {
     struct thread_scan thread;
     char state;                 /* R S T Z */
-    int have_info, have_status;
+    int have_info, have_status, thread_gone;
     debug_process_t info;       /* DCMD_PROC_INFO */
     debug_thread_t status;      /* DCMD_PROC_TIDSTATUS of the thread */
     uint64_t vm_bytes;          /* MAPINFO total, 0 if unknown */
@@ -936,16 +936,21 @@ static int sample_self(struct self_sample *s, int memory)
         s->have_info = devctl(fd, DCMD_PROC_INFO, &s->info, sizeof(s->info),
             0) == EOK;
         s->status.tid = s->thread.host;
-        s->have_status = devctl(fd, DCMD_PROC_TIDSTATUS, &s->status,
-            sizeof(s->status), 0) == EOK && s->status.tid == s->thread.host;
+        if (devctl(fd, DCMD_PROC_TIDSTATUS, &s->status, sizeof(s->status),
+                0) == EOK) {
+            s->have_status = s->status.tid == s->thread.host;
+            s->thread_gone = !s->have_status;
+        }
         if (memory) s->vm_bytes = mapped_bytes(fd);
         close(fd);
     }
     if (memory) s->resident_pages = resident_pages();
     /* The caller is running; QNX would show it blocked on this very
-       request to procfs. */
+       request to procfs.  A thread TIDSTATUS skips over has ended (Z);
+       if QNX gives no answer at all it is shown sleeping. */
     if (s->thread.want == guest_thread_tid()) s->state = 'R';
-    else s->state = s->have_status ? state_letter(s->status.state) : 'Z';
+    else if (s->have_status) s->state = state_letter(s->status.state);
+    else s->state = s->thread_gone ? 'Z' : 'S';
     return 0;
 }
 

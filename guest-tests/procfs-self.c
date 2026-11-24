@@ -73,6 +73,13 @@
  *      carried across the exec writes "0" and fails read with EBADF
  *   35 after it unmaps a page in the middle of its argv strings, cmdline
  *      reads (no fault) exactly the bytes below the hole
+ *   36 /proc/self/cmdline opened before fork and made fd 0 (as a shell
+ *      redirects for an external command): a child that execs this
+ *      fixture reads the parent's cmdline from its stdin
+ *   37 the same fd read in a fork child (no exec) after lseek(0) gives the
+ *      parent's cmdline
+ *   38 a write in a fork child to the parent's oom_score_adj fd fails
+ *      ESRCH
  *   22 (last, it execs) execve("/proc/self/exe", ["x", "again"]) runs this
  *      fixture again, whose /proc/self/exe is still its guest path
  */
@@ -806,6 +813,86 @@ static int child_main(int argc, char **argv)
     return 0;
 }
 
+/* The exec'd child of check 36: stdin is the parent's /proc/<pid>/cmdline,
+   which held argv[2] alone. */
+static int stdin_main(char **argv)
+{
+    char text[4096];
+    size_t used = 0, size = strlen(argv[2]) + 1;
+    for (;;) {
+        ssize_t count = read(0, text + used, sizeof(text) - used);
+        if (count < 0) {
+            fprintf(stderr, "procfs-self: stdin read (errno %d)\n", errno);
+            return 36;
+        }
+        if (count == 0) break;
+        used += (size_t)count;
+        if (used == sizeof(text)) return 36;
+    }
+    if (used != size || memcmp(text, argv[2], size) != 0) {
+        fprintf(stderr, "procfs-self: stdin held %zu bytes\n", used);
+        return 36;
+    }
+    return 0;
+}
+
+/* 36 - 38: descriptors of the parent's /proc/<pid> in a child. */
+static void check_inherited(int argc, char **argv)
+{
+    char text[4096];
+    ssize_t length;
+    int fd, saved, status;
+    pid_t child;
+
+    /* 36 */
+    if (argc != 1) fail(36);
+    fd = open("/proc/self/cmdline", O_RDONLY);
+    saved = dup(0);
+    if (fd < 0 || saved < 0 || dup2(fd, 0) != 0) fail(36);
+    child = fork();
+    if (child < 0) fail(36);
+    if (child == 0) {
+        char *arguments[] = { argv[0], "stdin-cmdline", argv[0], 0 };
+        execv(argv[0], arguments);
+        _exit(36);
+    }
+    if (dup2(saved, 0) != 0) fail(36);
+    close(saved);
+    if (waitpid(child, &status, 0) != child) fail(36);
+    errno = 0;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail(36);
+
+    /* 37 */
+    child = fork();
+    if (child < 0) fail(37);
+    if (child == 0) {
+        if (lseek(fd, 0, SEEK_SET) != 0) _exit(37);
+        length = read(fd, text, sizeof(text));
+        if (length != (ssize_t)strlen(argv[0]) + 1 ||
+                memcmp(text, argv[0], (size_t)length) != 0)
+            _exit(37);
+        _exit(0);
+    }
+    close(fd);
+    if (waitpid(child, &status, 0) != child) fail(37);
+    errno = 0;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail(37);
+
+    /* 38 */
+    fd = open("/proc/self/oom_score_adj", O_WRONLY);
+    if (fd < 0) fail(38);
+    child = fork();
+    if (child < 0) fail(38);
+    if (child == 0) {
+        if (!expect_errno((int)write(fd, "0", 1), ESRCH)) _exit(38);
+        _exit(0);
+    }
+    close(fd);
+    if (waitpid(child, &status, 0) != child) fail(38);
+    errno = 0;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail(38);
+}
+
 static void check_exec_child(char **argv)
 {
     static char big[BIG_ARGUMENTS][BIG_LENGTH];
@@ -825,8 +912,6 @@ static void check_exec_child(char **argv)
     child = fork();
     if (child < 0) fail(32);
     if (child == 0) {
-        /* Opened here: an fd of the parent's /proc/<pid> names the
-           parent. */
         fd = open("/proc/self/oom_score_adj", O_WRONLY);
         if (fd < 0) _exit(34);
         snprintf(number, sizeof(number), "%d", fd);
@@ -857,6 +942,8 @@ int main(int argc, char **argv)
 
     alarm(20);
     if (argc == 2 && strcmp(argv[1], "again") == 0) return again_main();
+    if (argc == 3 && strcmp(argv[1], "stdin-cmdline") == 0)
+        return stdin_main(argv);
     if (argc >= 3 && strcmp(argv[1], "child") == 0)
         return child_main(argc, argv);
     if (argv[0][0] != '/') {
@@ -984,6 +1071,7 @@ int main(int argc, char **argv)
     check_stat(argv);
     check_oom();
     check_exec_child(argv);
+    check_inherited(argc, argv);
 
     /* 22 (last) */
     {

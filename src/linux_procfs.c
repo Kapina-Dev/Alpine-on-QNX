@@ -21,6 +21,7 @@
 #define LINUX_O_PATH 0x00200000u
 
 #define LINUX_ENOENT 2
+#define LINUX_ESRCH 3
 #define LINUX_EBADF 9
 #define LINUX_ENOMEM 12
 #define LINUX_EACCES 13
@@ -91,6 +92,9 @@ struct row_context {
 };
 
 static __thread struct row_context current;
+/* Set while matching the path of a descriptor bound to another process
+   (foreign_path): %p and %t then take any number. */
+static __thread int any_number;
 
 unsigned procfs_index(void)
 {
@@ -160,6 +164,11 @@ static int bind_lookup(char kind, uint32_t value, struct row_context *context)
         context->index = value;
         return 1;
     }
+    if (any_number) {
+        if (kind == 'p') context->pid = number;
+        context->tid = number;
+        return 1;
+    }
     if (guest_thread_exists(number)) context->tid = number;
     else if (kind == 'p' && number == self_pid())
         context->tid = guest_thread_main_tid();
@@ -221,12 +230,21 @@ static const struct procfs_file *find_file(const char *guest_path)
     return find_file_context(guest_path, &context);
 }
 
-/* The file row at guest_path (present now), under its own scope; or 0. */
+static int foreign_path(const char *guest_path);
+
+/* The file row at guest_path (present now), under its own scope; or 0.
+   For a path bound to another process (foreign_path) the row its
+   pattern names, whatever the number. */
 static const struct procfs_file *file_row(const char *guest_path)
 {
     const struct procfs_file *file;
     procfs_scope_enter();
     file = find_file(guest_path);
+    if (file == 0 && foreign_path(guest_path)) {
+        any_number = 1;
+        file = find_file(guest_path);
+        any_number = 0;
+    }
     procfs_scope_leave();
     return file != 0 && file->kind == PROCFS_FILE ? file : 0;
 }
@@ -463,6 +481,32 @@ static int per_process(const char *guest_path)
 {
     return strncmp(guest_path, "/proc/", 6) == 0 &&
         guest_path[6] >= '0' && guest_path[6] <= '9';
+}
+
+/* A /proc/<n> path whose n is neither the caller's pid nor one of its
+   guest tids: the binding of a descriptor opened by another process (the
+   parent, before fork).  Linuxemu can't generate another process's files,
+   so such a descriptor keeps the text its process last generated (the shm
+   is shared across fork) and its writes are ESRCH. */
+static int foreign_path(const char *guest_path)
+{
+    const char *cursor = guest_path + 6;
+    uint32_t value;
+    if (!per_process(guest_path) || !parse_number(&cursor, &value) ||
+            (*cursor != '\0' && *cursor != '/'))
+        return 0;
+    return (int32_t)value != self_pid() &&
+        !guest_thread_exists((int32_t)value);
+}
+
+/* node_kind of a foreign path, matching %p and %t as any number. */
+static enum node_kind foreign_kind(const char *guest_path)
+{
+    enum node_kind kind;
+    any_number = 1;
+    kind = node_kind(guest_path);
+    any_number = 0;
+    return kind;
 }
 
 static void fill_stat(const char *guest_path, enum node_kind kind,
@@ -706,7 +750,7 @@ static int32_t procfs_read(struct guest_fd_object *object, int fd,
     if (data->directory) return -LINUX_EISDIR;
     position = lseek(fd, 0, SEEK_CUR);
     if (position < 0) return host_error();
-    if (position == 0) {
+    if (position == 0 && !foreign_path(data->path)) {
         int32_t result = regenerate(data->path, fd);
         if (result != 0) return result;
     }
@@ -727,6 +771,7 @@ static int32_t procfs_write(struct guest_fd_object *object, int fd,
     (void)fd;
     if (data->path_only || data->directory || data->access == 0)
         return -LINUX_EBADF;
+    if (foreign_path(data->path)) return -LINUX_ESRCH;
     procfs_scope_enter();
     file = find_file_context(data->path, &context);
     if (file == 0) result = -LINUX_ENOENT;
@@ -833,7 +878,18 @@ static int32_t attach_object(int fd, const char *guest_path,
     data->access = access;
     memcpy(data->path, guest_path, path_length + 1);
     if (directory && !path_only) {
-        result = linux_procfs_list(guest_path, &data->names, &data->count);
+        /* Another process's directory (exec restore): its entries can't
+           be listed here, so only "." and "..". */
+        if (foreign_path(guest_path)) {
+            data->names = malloc(5);
+            if (data->names == 0) result = -LINUX_ENOMEM;
+            else {
+                memcpy(data->names, ".\0..\0", 5);
+                data->count = 2;
+            }
+        } else
+            result = linux_procfs_list(guest_path, &data->names,
+                &data->count);
         data->parent_inode = parent_inode(guest_path);
     }
     if (result == 0 && guest_fd_attach(fd, object) != 0) result = host_error();
@@ -851,6 +907,10 @@ static int procfs_restore(int fd, int hidden_fd, int second_hidden_fd,
         guest_path[0] == READ_WRITE_MARK ? 2 : 0;
     const char *path = guest_path + (path_only || access != 0 ? 1 : 0);
     enum node_kind kind = node_kind(path);
+    /* An fd the parent opened before fork names the parent's /proc/<n>:
+       it is re-attached as it was, with the text already in the shm. */
+    if (kind == NODE_MISSING && foreign_path(path))
+        kind = foreign_kind(path);
     (void)hidden_fd;
     (void)second_hidden_fd;
     if (kind == NODE_MISSING || kind == NODE_UNDER_FILE ||
@@ -1036,7 +1096,8 @@ void linux_procfs_refresh(int fd)
     data = guest_fd_object_data(object);
     /* A failed generation leaves the previous text; the read reports
        nothing different from a read of the old contents. */
-    if (!data->directory && !data->path_only && data->access != 1)
+    if (!data->directory && !data->path_only && data->access != 1 &&
+            !foreign_path(data->path))
         (void)regenerate(data->path, fd);
     guest_fd_put(object);
 }
