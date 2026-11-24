@@ -41,6 +41,16 @@ int32_t linux_procfs_readlink(const char *guest_path, char *buffer,
 int32_t linux_procfs_statfs(const char *guest_path, size_t guest_size,
     void *out);
 int linux_procfs_is_directory(const char *guest_path); /* 1/0 */
+/* Entries of a directory: ".", "..", then each distinct child name in
+   table order.  *names is one malloc'd block of NUL-separated names.
+   0, or a negative Linux errno. */
+int linux_procfs_list(const char *guest_path, char **names, size_t *count);
+/* getdents64 support: the current entry of a procfs directory object, like
+   guest_fd_object_directory_entry (1 entry, 0 at the end, -1 and errno). */
+struct guest_fd_object;
+int linux_procfs_directory_entry(struct guest_fd_object *object,
+    uint64_t *inode, const char **name, int64_t *offset);
+void linux_procfs_directory_advance(struct guest_fd_object *object);
 /* fd carries GUEST_FD_PROCFS: fills *out, returns 1; else 0. */
 int linux_procfs_fstat(int fd, struct stat64 *out);
 /* Before a positional read at offset 0 on a procfs fd: regenerate. */

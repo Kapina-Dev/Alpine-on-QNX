@@ -1,4 +1,5 @@
 #include "guest_fd.h"
+#include "linux_procfs.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -366,6 +367,8 @@ int guest_fd_object_directory_entry(struct guest_fd_object *object,
     uint64_t *inode, const char **name, int64_t *offset)
 {
     struct path_data *data;
+    if (object != 0 && object->type == GUEST_FD_PROCFS)
+        return linux_procfs_directory_entry(object, inode, name, offset);
     if (object == 0 || object->type != GUEST_FD_PATH) {
         errno = EBADF;
         return -1;
@@ -381,7 +384,12 @@ int guest_fd_object_directory_entry(struct guest_fd_object *object,
 
 void guest_fd_object_directory_advance(struct guest_fd_object *object)
 {
-    struct path_data *data = guest_fd_object_data(object);
+    struct path_data *data;
+    if (object->type == GUEST_FD_PROCFS) {
+        linux_procfs_directory_advance(object);
+        return;
+    }
+    data = guest_fd_object_data(object);
     if (data->cursor < data->count) ++data->cursor;
 }
 
@@ -435,7 +443,7 @@ int guest_fd_dispatch_set_status(int fd, int host_flags)
 
 #define RECORDS_PREFIX "LINUXEMU_FD_RECORDS="
 
-static guest_fd_restore_fn restore_functions[GUEST_FD_BINDER + 1];
+static guest_fd_restore_fn restore_functions[GUEST_FD_PROCFS + 1];
 static int carried_hidden[2 * GUEST_FD_SLOTS];
 static int carried_hidden_count;
 
@@ -457,7 +465,7 @@ static int body_hidden(const char *body, int out[2])
 void guest_fd_register_restore(enum guest_fd_type type,
     guest_fd_restore_fn restore)
 {
-    if ((int)type > 0 && type <= GUEST_FD_BINDER)
+    if ((int)type > 0 && type <= GUEST_FD_PROCFS)
         restore_functions[type] = restore;
 }
 
@@ -661,7 +669,7 @@ static int restore_one(const char *record, size_t length)
     long fd, type, hidden, second = -1;
     size_t hex_length, i;
     if (parse_number(&cursor, 0, hidden_base - 1, &fd) != 0 ||
-            parse_number(&cursor, 0, GUEST_FD_BINDER, &type) != 0 ||
+            parse_number(&cursor, 0, GUEST_FD_PROCFS, &type) != 0 ||
             parse_number(&cursor, -1, INT_MAX, &hidden) != 0) return -1;
     /* A second number ending in ':' is a second hidden fd ("hidden:second:"
        body); hex digits never contain ':'. */

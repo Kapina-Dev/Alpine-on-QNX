@@ -469,6 +469,14 @@ static int procfs_fd(int fd)
     return guest_fd_is_typed(fd) && linux_procfs_fstat(fd, &status);
 }
 
+/* fd is an open procfs directory (a positional read on it is EISDIR). */
+static int procfs_directory_fd(int fd)
+{
+    struct stat64 status;
+    return guest_fd_is_typed(fd) && linux_procfs_fstat(fd, &status) &&
+        S_ISDIR(status.st_mode);
+}
+
 static int32_t linux_open_path(int directory_fd, const char *guest_path,
     uint32_t flags, uint32_t mode)
 {
@@ -1758,6 +1766,10 @@ void linux_syscall_dispatch(ucontext_t *context)
     case LINUX_NR_PREAD64: {
         uint64_t offset = (uint64_t)context->uc_mcontext.cpu.gpr[4] |
             ((uint64_t)context->uc_mcontext.cpu.gpr[5] << 32);
+        if (procfs_directory_fd((int)context->uc_mcontext.cpu.gpr[0])) {
+            result = -EISDIR;
+            break;
+        }
         if (offset == 0)
             linux_procfs_refresh((int)context->uc_mcontext.cpu.gpr[0]);
         result = linux_result(pread64((int)context->uc_mcontext.cpu.gpr[0],
@@ -1796,7 +1808,10 @@ void linux_syscall_dispatch(ucontext_t *context)
         uint32_t flags = kind ? context->uc_mcontext.cpu.gpr[5] : 0;
         if ((number == 361 || number == 392) && offset == 0)
             linux_procfs_refresh((int)context->uc_mcontext.cpu.gpr[0]);
-        if ((number == 362 || number == 393) &&
+        if ((number == 361 || number == 392) &&
+                procfs_directory_fd((int)context->uc_mcontext.cpu.gpr[0]))
+            result = -EISDIR;
+        else if ((number == 362 || number == 393) &&
                 procfs_fd((int)context->uc_mcontext.cpu.gpr[0]))
             result = -EBADF;
         else if (number == 361 || number == 392)

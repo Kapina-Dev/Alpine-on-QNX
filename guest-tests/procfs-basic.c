@@ -33,6 +33,20 @@
  *   27 fallocate on a /proc fd fails EBADF; the text still ends at EOF
  *   28 statvfs("/proc").f_flag has ST_RELATIME (0x1000), not ST_NOATIME
  *      (0x400)
+ *   30 getdents64 of /proc holds exactly the table of names (".", "..",
+ *      sys, uptime, version)
+ *   31 /proc/sys lists ".", ".." and kernel once
+ *   32 openat(dirfd, "version") reads the version text; fstatat(dirfd,
+ *      "uptime") is 0444
+ *   33 chdir("/proc"): getcwd "/proc", open("version") works, chdir("..")
+ *      is "/"; fchdir(dirfd) gives "/proc" again
+ *   34 fork: the child lseek(0)+reads the parent's /proc/uptime fd and
+ *      gets fresh text
+ *   36 opendir("/proc/version") fails ENOTDIR
+ *   35 (last, it execs) exec carry: a /proc/uptime fd without FD_CLOEXEC
+ *      survives execve of this fixture, with no FD_CLOEXEC from a plain open (fstat 0444, st_dev 0x15, a later
+ *      read is larger); a /proc/version fd left close-on-exec is gone
+ *      (EBADF)
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -40,7 +54,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -96,6 +112,59 @@ static int uptime_format(const char *text)
     return *text == '\0';
 }
 
+/* Check 30 expects exactly this, in any order. */
+static const char *const proc_names[] = { ".", "..", "sys", "uptime",
+    "version" };
+static const char *const sys_names[] = { ".", "..", "kernel" };
+
+/* Lists directory path; each name must be in names[0..count) exactly once
+   and nothing else may appear.  Returns 1 when it matches. */
+static int directory_matches(const char *path, const char *const *names,
+    size_t count)
+{
+    DIR *directory = opendir(path);
+    struct dirent *entry;
+    int seen[16] = { 0 };
+    size_t i, total = 0;
+    if (directory == 0) return 0;
+    while ((entry = readdir(directory)) != 0) {
+        for (i = 0; i != count; ++i)
+            if (strcmp(entry->d_name, names[i]) == 0) break;
+        if (i == count || seen[i]) { closedir(directory); return 0; }
+        seen[i] = 1;
+        ++total;
+    }
+    closedir(directory);
+    return total == count;
+}
+
+/* The exec'd image of check 35: argv[2] is the carried /proc/uptime fd,
+   argv[3] the /proc/version fd that was close-on-exec. */
+static int carry_main(char **argv)
+{
+    char text[4096];
+    struct stat status;
+    int fd = atoi(argv[2]), gone = atoi(argv[3]);
+    double before, after;
+    if (fstat(fd, &status) != 0) return 35;
+    if ((status.st_mode & 07777) != 0444 || !S_ISREG(status.st_mode) ||
+            status.st_dev != 0x15) {
+        errno = 0;
+        return 35;
+    }
+    if (lseek(fd, 0, SEEK_SET) != 0 || read_all(fd, text, sizeof(text)) <= 0)
+        return 35;
+    before = first_value(text);
+    usleep(1100000);
+    if (lseek(fd, 0, SEEK_SET) != 0 || read_all(fd, text, sizeof(text)) <= 0)
+        return 35;
+    after = first_value(text);
+    errno = 0;
+    if (after < before + 1.0) return 35;
+    if (fstat(gone, &status) == 0 || errno != EBADF) return 35;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     char text[4096], other[4096], link[4096];
@@ -107,8 +176,8 @@ int main(int argc, char **argv)
     int fd, i, first_fd;
     static const char prefix[] = "Linux version 5.15.0-linuxemu ";
 
-    (void)argc;
     alarm(20);
+    if (argc == 4 && strcmp(argv[1], "carry") == 0) return carry_main(argv);
 
     /* 10 */
     fd = open("/proc/version", O_RDONLY);
@@ -317,6 +386,110 @@ int main(int argc, char **argv)
         if ((mount_status.f_flag & 0x1000) == 0 ||
                 (mount_status.f_flag & 0x400) != 0)
             fail(28);
+    }
+    /* 30, 31 */
+    if (!directory_matches("/proc", proc_names,
+            sizeof(proc_names) / sizeof(proc_names[0])))
+        fail(30);
+    if (!directory_matches("/proc/sys", sys_names,
+            sizeof(sys_names) / sizeof(sys_names[0])))
+        fail(31);
+
+    /* 32 */
+    {
+        int directory = open("/proc", O_RDONLY | O_DIRECTORY);
+        if (directory < 0) fail(32);
+        fd = openat(directory, "version", O_RDONLY);
+        if (fd < 0) fail(32);
+        length = read_all(fd, text, sizeof(text));
+        if (length <= 0 || strncmp(text, prefix, sizeof(prefix) - 1) != 0)
+            fail(32);
+        close(fd);
+        if (fstatat(directory, "uptime", &file_status, 0) != 0) fail(32);
+        errno = 0;
+        if ((file_status.st_mode & 07777) != 0444 ||
+                !S_ISREG(file_status.st_mode))
+            fail(32);
+
+        /* 33 */
+        if (chdir("/") != 0 || fchdir(directory) != 0) fail(33);
+        if (getcwd(link, sizeof(link)) == 0 || strcmp(link, "/proc") != 0)
+            fail(33);
+        if (chdir("/") != 0) fail(33);
+        close(directory);
+        if (chdir("/proc") != 0) fail(33);
+        if (getcwd(link, sizeof(link)) == 0 || strcmp(link, "/proc") != 0)
+            fail(33);
+        fd = open("version", O_RDONLY);
+        if (fd < 0) fail(33);
+        length = read_all(fd, text, sizeof(text));
+        close(fd);
+        if (length <= 0) fail(33);
+        if (chdir("..") != 0) fail(33);
+        if (getcwd(link, sizeof(link)) == 0 || strcmp(link, "/") != 0)
+            fail(33);
+    }
+
+    /* 34 */
+    {
+        int status;
+        pid_t child;
+        fd = open("/proc/uptime", O_RDONLY);
+        if (fd < 0) fail(34);
+        if (read_all(fd, text, sizeof(text)) <= 0) fail(34);
+        before = first_value(text);
+        usleep(1100000);
+        child = fork();
+        if (child < 0) fail(34);
+        if (child == 0) {
+            char fresh[4096];
+            if (lseek(fd, 0, SEEK_SET) != 0 ||
+                    read_all(fd, fresh, sizeof(fresh)) <= 0 ||
+                    !uptime_format(fresh) || first_value(fresh) <= before)
+                _exit(1);
+            _exit(0);
+        }
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+                WEXITSTATUS(status) != 0) {
+            errno = 0;
+            fail(34);
+        }
+        close(fd);
+    }
+
+    /* 36 */
+    errno = 0;
+    if (opendir("/proc/version") != 0 || errno != ENOTDIR) fail(36);
+
+    /* 35: execs this fixture, so it runs last */
+    {
+        int carried = open("/proc/uptime", O_RDONLY);
+        int closing = open("/proc/version", O_RDONLY | O_CLOEXEC);
+        char number[2][16];
+        char *arguments[5];
+        int flags;
+        if (carried < 0 || closing < 0) fail(35);
+        /* an fd opened without O_CLOEXEC is not close-on-exec, and one
+           opened with it is */
+        flags = fcntl(carried, F_GETFD);
+        if (flags < 0 || (flags & FD_CLOEXEC) != 0) {
+            errno = 0;
+            fail(35);
+        }
+        flags = fcntl(closing, F_GETFD);
+        if (flags < 0 || (flags & FD_CLOEXEC) == 0) {
+            errno = 0;
+            fail(35);
+        }
+        snprintf(number[0], sizeof(number[0]), "%d", carried);
+        snprintf(number[1], sizeof(number[1]), "%d", closing);
+        arguments[0] = argv[0];
+        arguments[1] = "carry";
+        arguments[2] = number[0];
+        arguments[3] = number[1];
+        arguments[4] = 0;
+        execv(argv[0], arguments);
+        fail(35);
     }
     return 0;
 }

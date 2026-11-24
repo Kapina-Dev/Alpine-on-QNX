@@ -204,11 +204,57 @@ int32_t linux_procfs_statfs(const char *guest_path, size_t guest_size,
     return 0;
 }
 
-/* The object's data: is-directory and the guest path. */
+/* The object's data: is-directory, the directory listing (names is one
+   block of NUL-separated names, built at open) with its read position, the
+   inode of ".." and the guest path. */
 struct procfs_data {
     int directory;
+    char *names;
+    size_t count, cursor;
+    uint64_t parent_inode;
     char path[];
 };
+
+/* Entries of a directory: ".", "..", then each distinct child name in
+   table order. */
+int linux_procfs_list(const char *guest_path, char **names, size_t *count)
+{
+    enum node_kind kind = node_kind(guest_path);
+    size_t prefix_length = strlen(guest_path) + 1, i, used, total = 2;
+    size_t capacity = 5;
+    char *block;
+
+    if (kind != NODE_DIRECTORY)
+        return kind == NODE_FILE ? -LINUX_ENOTDIR : (int)node_error(kind);
+    for (i = 0; i != procfs_file_count; ++i)
+        capacity += strlen(procfs_files[i].path) + 1;
+    block = malloc(capacity);
+    if (block == 0) return -LINUX_ENOMEM;
+    memcpy(block, ".\0..\0", 5);
+    used = 5;
+    for (i = 0; i != procfs_file_count; ++i) {
+        const char *path = procfs_files[i].path, *child, *cursor;
+        size_t length, seen;
+        if (strncmp(path, guest_path, prefix_length - 1) != 0 ||
+                path[prefix_length - 1] != '/')
+            continue;
+        child = path + prefix_length;
+        length = strcspn(child, "/");
+        for (cursor = block, seen = 0; seen != total; ++seen) {
+            if (strlen(cursor) == length && strncmp(cursor, child, length) == 0)
+                break;
+            cursor += strlen(cursor) + 1;
+        }
+        if (seen != total) continue;
+        memcpy(block + used, child, length);
+        block[used + length] = '\0';
+        used += length + 1;
+        ++total;
+    }
+    *names = block;
+    *count = total;
+    return 0;
+}
 
 static int32_t host_error(void)
 {
@@ -216,9 +262,9 @@ static int32_t host_error(void)
 }
 
 /* Generates the file's text and replaces the shm contents with it. */
-static int32_t regenerate(const struct procfs_data *data, int fd)
+static int32_t regenerate(const char *path, int fd)
 {
-    const struct procfs_file *file = find_file(data->path);
+    const struct procfs_file *file = find_file(path);
     struct procfs_buffer buffer = { 0, 0, 0 };
     size_t written = 0;
     int32_t result;
@@ -249,7 +295,7 @@ static int32_t procfs_read(struct guest_fd_object *object, int fd,
     position = lseek(fd, 0, SEEK_CUR);
     if (position < 0) return host_error();
     if (position == 0) {
-        int32_t result = regenerate(data, fd);
+        int32_t result = regenerate(data->path, fd);
         if (result != 0) return result;
     }
     count = read(fd, buffer, length);
@@ -274,9 +320,128 @@ static int procfs_get_status(struct guest_fd_object *object, int fd)
     return flags < 0 ? flags : (flags & ~O_ACCMODE) | O_RDONLY;
 }
 
+static void procfs_release(struct guest_fd_object *object)
+{
+    struct procfs_data *data = guest_fd_object_data(object);
+    free(data->names);
+}
+
+/* Exec record body, like a path's: no hidden fd, then the hex guest path.
+   The shm fd itself survives exec; procfs_restore re-attaches the object. */
+static int procfs_serialize(struct guest_fd_object *object, int fd,
+    char *buffer, size_t size)
+{
+    static const char digits[] = "0123456789abcdef";
+    struct procfs_data *data = guest_fd_object_data(object);
+    size_t length = strlen(data->path), i;
+    (void)fd;
+    if (size < 3 + 2 * length + 1) return -1;
+    memcpy(buffer, "-1:", 3);
+    for (i = 0; i != length; ++i) {
+        unsigned char byte = (unsigned char)data->path[i];
+        buffer[3 + 2 * i] = digits[byte >> 4];
+        buffer[3 + 2 * i + 1] = digits[byte & 15];
+    }
+    buffer[3 + 2 * length] = '\0';
+    return (int)(3 + 2 * length);
+}
+
 static const struct guest_fd_ops procfs_ops = {
-    procfs_read, procfs_write, 0, procfs_get_status, 0, 0, 0, 0, 0
+    procfs_read, procfs_write, 0, procfs_get_status, 0, procfs_release,
+    procfs_serialize, 0, 0
 };
+
+/* The inode a directory's ".." reports: a synthetic parent's own, or for
+   /proc and /sys the rootfs "/", through the resolver. */
+static uint64_t parent_inode(const char *guest_path)
+{
+    char parent[PATH_MAX], host_path[PATH_MAX];
+    const char *slash = strrchr(guest_path, '/');
+    size_t length = (size_t)(slash - guest_path);
+    struct stat64 status;
+
+    if (length != 0) {
+        memcpy(parent, guest_path, length);
+        parent[length] = '\0';
+        return path_inode(parent);
+    }
+    if (guest_path_resolve("/", 0, host_path, sizeof(host_path)) == 0 &&
+            stat64(host_path, &status) == 0)
+        return (uint64_t)status.st_ino;
+    return path_inode("/");
+}
+
+/* Wraps fd (the shm backing, already admitted) in an object for the node
+   at guest_path, building a directory's listing.  0, or a negative Linux
+   errno with fd left to the caller. */
+static int32_t attach_object(int fd, const char *guest_path, int directory)
+{
+    size_t path_length = strlen(guest_path);
+    struct guest_fd_object *object = guest_fd_object_new(GUEST_FD_PROCFS,
+        &procfs_ops, fd, sizeof(struct procfs_data) + path_length + 1);
+    struct procfs_data *data;
+    int32_t result = 0;
+
+    if (object == 0) return host_error();
+    data = guest_fd_object_data(object);
+    data->directory = directory;
+    memcpy(data->path, guest_path, path_length + 1);
+    if (directory) {
+        result = linux_procfs_list(guest_path, &data->names, &data->count);
+        data->parent_inode = parent_inode(guest_path);
+    }
+    if (result == 0 && guest_fd_attach(fd, object) != 0) result = host_error();
+    guest_fd_put(object);
+    return result;
+}
+
+/* Exec restore: the shm fd survived with its text; the record gives the
+   guest path.  A file keeps its last text until a read at offset 0. */
+static int procfs_restore(int fd, int hidden_fd, int second_hidden_fd,
+    const char *guest_path)
+{
+    enum node_kind kind = node_kind(guest_path);
+    (void)hidden_fd;
+    (void)second_hidden_fd;
+    if (kind != NODE_FILE && kind != NODE_DIRECTORY) return -1;
+    return attach_object(fd, guest_path, kind == NODE_DIRECTORY) == 0 ?
+        0 : -1;
+}
+
+int linux_procfs_directory_entry(struct guest_fd_object *object,
+    uint64_t *inode, const char **name, int64_t *offset)
+{
+    struct procfs_data *data = guest_fd_object_data(object);
+    const char *cursor = data->names;
+    char child[PATH_MAX];
+    size_t i;
+
+    if (!data->directory) {
+        errno = ENOTDIR;
+        return -1;
+    }
+    if (data->cursor >= data->count) return 0;
+    for (i = 0; i != data->cursor; ++i) cursor += strlen(cursor) + 1;
+    if (data->cursor == 0) *inode = path_inode(data->path);
+    else if (data->cursor == 1) *inode = data->parent_inode;
+    else {
+        if ((size_t)snprintf(child, sizeof(child), "%s/%s", data->path,
+                cursor) >= sizeof(child)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        *inode = path_inode(child);
+    }
+    *name = cursor;
+    *offset = (int64_t)data->cursor + 1;
+    return 1;
+}
+
+void linux_procfs_directory_advance(struct guest_fd_object *object)
+{
+    struct procfs_data *data = guest_fd_object_data(object);
+    if (data->cursor < data->count) ++data->cursor;
+}
 
 int linux_procfs_object_host_path(struct guest_fd_object *object,
     char *host_path, size_t size)
@@ -296,9 +461,6 @@ int32_t linux_procfs_open(const char *guest_path, uint32_t linux_flags,
 {
     enum node_kind kind = node_kind(guest_path);
     uint32_t access_mode = linux_flags & LINUX_O_ACCMODE;
-    struct guest_fd_object *object;
-    struct procfs_data *data;
-    size_t path_length = strlen(guest_path);
     int fd;
     int32_t result;
 
@@ -330,23 +492,15 @@ int32_t linux_procfs_open(const char *guest_path, uint32_t linux_flags,
     }
     fd = guest_fd_admit(guest_fd_unnamed_shm("/linuxemu-procfs-", 0));
     if (fd < 0) return host_error();
-    object = guest_fd_object_new(GUEST_FD_PROCFS, &procfs_ops, fd,
-        sizeof(struct procfs_data) + path_length + 1);
-    if (object == 0) {
-        result = host_error();
-        close(fd);
-        return result;
-    }
-    data = guest_fd_object_data(object);
-    data->directory = kind == NODE_DIRECTORY;
-    memcpy(data->path, guest_path, path_length + 1);
-    result = data->directory ? 0 : regenerate(data, fd);
+    result = kind == NODE_DIRECTORY ? 0 : regenerate(guest_path, fd);
+    if (result == 0)
+        result = attach_object(fd, guest_path, kind == NODE_DIRECTORY);
     if (result == 0 && lseek(fd, 0, SEEK_SET) != 0) result = host_error();
-    if (result == 0 && (linux_flags & LINUX_O_CLOEXEC) != 0 &&
-            fcntl(fd, F_SETFD, FD_CLOEXEC) != 0)
+    /* shm_open leaves FD_CLOEXEC set (and QNX's F_SETFD returns the old
+       flags, not 0), so set or clear it as the guest asked. */
+    if (result == 0 && fcntl(fd, F_SETFD,
+            (linux_flags & LINUX_O_CLOEXEC) != 0 ? FD_CLOEXEC : 0) < 0)
         result = host_error();
-    if (result == 0 && guest_fd_attach(fd, object) != 0) result = host_error();
-    guest_fd_put(object);
     if (result != 0) {
         guest_fd_clear(fd);
         close(fd);
@@ -387,12 +541,12 @@ void linux_procfs_refresh(int fd)
     data = guest_fd_object_data(object);
     /* A failed generation leaves the previous text; the read reports
        nothing different from a read of the old contents. */
-    if (!data->directory) (void)regenerate(data, fd);
+    if (!data->directory) (void)regenerate(data->path, fd);
     guest_fd_put(object);
 }
 
-/* Part 1 has nothing to register: procfs fds carry no restore or receive
-   hook (an fd that survives exec reads its last text as a plain file). */
+/* A procfs fd that survives exec is restored by procfs_restore. */
 void linux_procfs_register(void)
 {
+    guest_fd_register_restore(GUEST_FD_PROCFS, procfs_restore);
 }
