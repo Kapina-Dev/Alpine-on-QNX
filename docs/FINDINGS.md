@@ -1843,3 +1843,73 @@ entries without `O_PATH`, and the trace shows it reading both entries'
 speed. The Krait clocks each core separately, so one policy per CPU is
 the true layout. The CPU line gained `@ 2.27 GHz` (test: `procfs-sysfs`
 check 19).
+
+## 2026-11-24 — Phase 5 part 2 probe: RSS, VmSize, thread state, start time (Passport, devuser)
+
+`native-probes/phase5-self-probe.c` (built by `scripts/build-native-probes.sh`)
+prints, for its own pid and for pids given as arguments, what
+`DCMD_PROC_INFO`, `DCMD_PROC_MAPINFO`, `DCMD_PROC_TIDSTATUS` and the
+`/proc/<pid>/{vmstat,mappings}` files give. Run as devuser with a 3-thread
+self (main, a nanosleeping thread, a mutex-blocked thread) and the devuser
+sshd (pid 623571167). All of it is reached through
+`open("/proc/<pid>/as")` plus `devctl`, the same interface `pidin` uses, so
+it is a standard QNX interface, not Passport-specific. The `vmstat` and
+`mappings` text files also exist but are only a second view of the same data.
+
+**Chosen sources (rely on these on every device):**
+
+| Linux field | QNX source |
+|---|---|
+| VmSize | sum of `procfs_mapinfo.size` over `DCMD_PROC_MAPINFO` (self: 2789376 bytes, 6983680 after a 4 MiB `mmap`; sshd 3837952). Equals `vmstat` `as_stats.map_size` (0x6a6 pages x 4096 = 6.648 MB) |
+| RssAnon | `debug_process_t.private_mem` from `DCMD_PROC_INFO` (sshd 331776 = 324K; self 1404928, then 5599232 after the 4 MiB `mmap`). Same as `vmstat` `anon_rsv` (sshd 0x51 = 324K) and as the MEMORY column of plain `pidin` (sshd `324k`) |
+| RssFile | VmSize minus `private_mem` (sshd 3837952 - 331776 = 3506176). QNX file mappings are `MAP_PRIVATE`, so there is no separate shared figure: `vmstat` `map_shared`, `map_phys`, `rss_wired`, `rss_object` and `rss_anon` are all 0 |
+| VmRSS | RssAnon + RssFile, i.e. the same number as VmSize (see below). Nothing on QNX reports a smaller resident set |
+| Thread state | `DCMD_PROC_TIDSTATUS` `debug_thread_t.state` (an `_THREAD_STATE` value from `<sys/states.h>`) |
+| Start time | `debug_process_t.start_time` (`DCMD_PROC_INFO`) |
+
+**RSS caveats:**
+- `rss_*` counters in `vmstat` are 0 for every process, so they are not a source.
+- `mappings` lists one line per page, each with `mi_paddr` non-zero: self 678
+  pages (2712 KB) before the `mmap`, 1702 after; sshd 936 pages (3744 KB),
+  against a `MAPINFO` total of 3748 KB. It counts only pages that have a
+  physical address, but touching the new region changed nothing (1702 lines
+  before and after): QNX backs `MAP_ANON` memory when it is mapped. So resident
+  = mapped here, and VmRSS = VmSize is the honest value, not a fake.
+- `DCMD_PROC_PAGEDATA` over every segment returned counts far above the real
+  page count (12258 pages for a 2.7 MB process) and the same total before and
+  after touching: the probe's per-entry sizing of that call isn't reliable, so
+  it is not used.
+- `DCMD_PROC_INFO.private_mem` includes the mapped stack reservation, and
+  `pidin mem` per-library code/data columns sum lower than `MAPINFO`'s total
+  (sshd: libraries and data 3204K, `MAPINFO` 3748K); the two aren't expected to
+  match exactly. The reliable cross-check is `private_mem` = `pidin` MEMORY.
+
+**Thread state:** `DCMD_PROC_TIDSTATUS` with `tid` set returns that thread or
+the next live one, and updates `tid`; loop until it fails. Observed states:
+`NANOSLEEP` (12) and `MUTEX` (13) for the two extra threads, `SIGWAITINFO` (11)
+for sshd's thread, and `REPLY` (6) for the probe's own thread while it asks
+procfs (so the caller must report itself as `R`, as the pinned spec says).
+`nsec_since_block` is 0 for running or ready threads and the blocked time in
+nanoseconds (ms resolution) otherwise. States not seen on the device but in
+`<sys/states.h>`: DEAD 0, RUNNING 1, READY 2, STOPPED 3, SEND 4, RECEIVE 5,
+REPLY 6, STACK 7, WAITTHREAD 8, WAITPAGE 9, SIGSUSPEND 10, SIGWAITINFO 11,
+NANOSLEEP 12, MUTEX 13, CONDVAR 14, JOIN 15, INTR 16, SEM 17, WAITCTX 18,
+NET_SEND 19, NET_REPLY 20. Mapping to Linux: RUNNING/READY -> `R`, STOPPED ->
+`T`, DEAD -> `Z`, every other state is a block -> `S`. Thread numbering is 1..n
+per process.
+
+**Start time:** `start_time` is realtime (epoch) nanoseconds, not time since
+boot: the probe's own value 1795544191598826614 is its launch time (realtime
+1795544191 s), and sshd's 1795524406752069101 is 12:46:46 UTC, which agrees
+with the sshd `start time` of `Nov 24 12:46` in `pidin`. Linux `starttime`
+(clock ticks since boot at 100 Hz) = `(start_time - qtime.boot_time * 10^9) /
+10^7`, with `SYSPAGE_ENTRY(qtime)->boot_time` = 1795430183 (Nov 23 10:36:23
+UTC, the `BootTime` of `pidin info`). For sshd that is 9422375 ticks (94223.75
+s after boot). The thread's own `debug_thread_t.start_time` is the same clock.
+Also from `DCMD_PROC_INFO`: `utime`, `stime`, `cutime`, `cstime` in
+nanoseconds (sshd 158 ms, 214 ms, 1785.7 s, 195.3 s), `parent`, `pgrp`, `sid`,
+`num_threads`, `priority` (10), `sig_ignore`/`sig_pending`.
+
+**Access:** another user's process is not readable as devuser (EPERM, see the
+Phase 5 probe above); the sshd above is the devuser's own. For a pid that
+can't be opened, `/proc/<pid>` needs a fallback outside this probe's findings.
