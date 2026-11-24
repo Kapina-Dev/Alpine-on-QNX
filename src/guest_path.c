@@ -1,4 +1,5 @@
 #include "linuxemu.h"
+#include "linux_procfs.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -90,6 +91,12 @@ restart:
             }
             memcpy(component, cursor, component_length);
             component[component_length] = '\0';
+            /* /proc and /sys are Linuxemu's (linux_procfs.c): the walk
+               stops there and the rootfs is never consulted for them.  A
+               symlink restart comes back here, so links into the tree
+               stop too. */
+            if (parent[0] == '\0' && (strcmp(component, "proc") == 0 ||
+                    strcmp(component, "sys") == 0)) break;
             length = snprintf(host_candidate, sizeof(host_candidate), "%s%s/%s",
                 root_path, parent, component);
             if (length < 0 || (size_t)length >= sizeof(host_candidate)) {
@@ -207,112 +214,152 @@ int guest_path_initialize(const char *root)
     return 0;
 }
 
+/* /proc, /sys, or a path below either. */
+static int synthetic_guest_path(const char *guest)
+{
+    return (strncmp(guest, "/proc", 5) == 0 &&
+            (guest[5] == '\0' || guest[5] == '/')) ||
+        (strncmp(guest, "/sys", 4) == 0 &&
+            (guest[4] == '\0' || guest[4] == '/'));
+}
+
+int guest_path_lookup(const char *host_directory, const char *path,
+    int allow_missing_leaf, int nofollow, char *host_path,
+    size_t host_path_size, int *synthetic)
+{
+    char combined[PATH_MAX * 2];
+    char guest_path[PATH_MAX];
+    char resolved[PATH_MAX];
+    char leaf[PATH_MAX];
+    int length;
+
+    *synthetic = 0;
+    if (path == 0 || path[0] == '\0') {
+        errno = ENOENT;
+        return -1;
+    }
+    if (root_path[0] == '\0') {
+        errno = ENOENT;
+        return -1;
+    }
+    if (path[0] != '/' && host_directory != 0) {
+        const char *guest_directory;
+        size_t root_length = strlen(root_path);
+        if (strncmp(host_directory, root_path, root_length) != 0 ||
+            (host_directory[root_length] != '\0' &&
+                host_directory[root_length] != '/')) {
+            errno = EACCES;
+            return -1;
+        }
+        guest_directory = host_directory + root_length;
+        if (guest_directory[0] == '\0') guest_directory = "/";
+        length = snprintf(combined, sizeof(combined), "%s/%s",
+            guest_directory, path);
+        if (length < 0 || (size_t)length >= sizeof(combined)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        path = combined;
+    }
+    if (normalize_guest_path(path, guest_path, sizeof(guest_path)) != 0)
+        return -1;
+    length = resolve_guest_device(guest_path, host_path, host_path_size);
+    if (length != 0) return length > 0 ? 0 : -1;
+    if (!nofollow) {
+        if (resolve_guest_symlinks(guest_path, allow_missing_leaf,
+                resolved, sizeof(resolved)) != 0) return -1;
+        *synthetic = synthetic_guest_path(resolved);
+        length = snprintf(host_path, host_path_size, "%s%s", root_path,
+            resolved);
+    } else if (strcmp(guest_path, "/") == 0) {
+        length = snprintf(host_path, host_path_size, "%s", root_path);
+    } else {
+        /* The leaf itself is not followed: only its parent is walked. */
+        char *slash = strrchr(guest_path, '/');
+        strcpy(leaf, slash + 1);
+        if (slash == guest_path) strcpy(guest_path, "/");
+        else *slash = '\0';
+        if (resolve_guest_symlinks(guest_path, 0, resolved,
+                sizeof(resolved)) != 0) return -1;
+        *synthetic = synthetic_guest_path(resolved) ||
+            (strcmp(resolved, "/") == 0 && (strcmp(leaf, "proc") == 0 ||
+                strcmp(leaf, "sys") == 0));
+        length = snprintf(host_path, host_path_size, "%s%s%s%s", root_path,
+            resolved, strcmp(resolved, "/") == 0 ? "" : "/", leaf);
+    }
+    if (length < 0 || (size_t)length >= host_path_size) {
+        *synthetic = 0;
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
+int guest_path_synthetic(const char *host_path, char *guest, size_t size)
+{
+    size_t root_length = strlen(root_path);
+    const char *rest;
+
+    if (root_path[0] == '\0' || host_path == 0 ||
+        strncmp(host_path, root_path, root_length) != 0) return 0;
+    rest = host_path + root_length;
+    if (!synthetic_guest_path(rest)) return 0;
+    if (strlen(rest) + 1 > size) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    strcpy(guest, rest);
+    return 1;
+}
+
+/* The resolve forms are for call sites that would hand the host path to a
+   host call: a path into the synthetic tree has no host file, so they
+   refuse it as Linux refuses changes to procfs. */
+static int refuse_synthetic(int result, int synthetic)
+{
+    if (result == 0 && synthetic) {
+        errno = EACCES;
+        return -1;
+    }
+    return result;
+}
+
 int guest_path_resolve(const char *path, int allow_missing_leaf,
     char *host_path, size_t host_path_size)
 {
-    char guest_path[PATH_MAX];
-    char resolved_guest_path[PATH_MAX];
-    char candidate[PATH_MAX];
-    int length;
-
-    if (root_path[0] == '\0' ||
-        normalize_guest_path(path, guest_path, sizeof(guest_path)) != 0) return -1;
-    length = resolve_guest_device(guest_path, host_path, host_path_size);
-    if (length != 0) return length > 0 ? 0 : -1;
-    if (resolve_guest_symlinks(guest_path, allow_missing_leaf,
-            resolved_guest_path, sizeof(resolved_guest_path)) != 0) return -1;
-    length = snprintf(candidate, sizeof(candidate), "%s%s", root_path,
-        resolved_guest_path);
-    if (length < 0 || (size_t)length >= sizeof(candidate)) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
-    if (strlen(candidate) + 1 > host_path_size) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
-    strcpy(host_path, candidate);
-    return 0;
+    int synthetic;
+    int result = guest_path_lookup(0, path, allow_missing_leaf, 0,
+        host_path, host_path_size, &synthetic);
+    return refuse_synthetic(result, synthetic);
 }
 
 int guest_path_resolve_nofollow(const char *path, char *host_path,
     size_t host_path_size)
 {
-    char guest_path[PATH_MAX];
-    char parent[PATH_MAX];
-    char resolved_parent[PATH_MAX];
-    char leaf[PATH_MAX];
-    char *slash;
-    int length;
-
-    if (root_path[0] == '\0' ||
-        normalize_guest_path(path, guest_path, sizeof(guest_path)) != 0)
-        return -1;
-    length = resolve_guest_device(guest_path, host_path, host_path_size);
-    if (length != 0) return length > 0 ? 0 : -1;
-    if (strcmp(guest_path, "/") == 0) {
-        if (strlen(root_path) + 1 > host_path_size) {
-            errno = ENAMETOOLONG;
-            return -1;
-        }
-        strcpy(host_path, root_path);
-        return 0;
-    }
-    strcpy(parent, guest_path);
-    slash = strrchr(parent, '/');
-    strcpy(leaf, slash + 1);
-    if (slash == parent) strcpy(parent, "/");
-    else *slash = '\0';
-    if (resolve_guest_symlinks(parent, 0, resolved_parent,
-            sizeof(resolved_parent)) != 0) return -1;
-    length = snprintf(host_path, host_path_size, "%s%s%s%s", root_path,
-        resolved_parent, strcmp(resolved_parent, "/") == 0 ? "" : "/", leaf);
-    if (length < 0 || (size_t)length >= host_path_size) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
-    return 0;
+    int synthetic;
+    int result = guest_path_lookup(0, path, 0, 1, host_path, host_path_size,
+        &synthetic);
+    return refuse_synthetic(result, synthetic);
 }
 
 int guest_path_resolve_at(const char *host_directory, const char *path,
     int allow_missing_leaf, int nofollow, char *host_path,
     size_t host_path_size)
 {
-    char combined[PATH_MAX * 2];
-    const char *guest_directory;
-    size_t root_length;
-    int length;
+    int synthetic;
+    int result;
 
     if (path == 0 || path[0] == '\0') {
         errno = ENOENT;
         return -1;
     }
-    if (path[0] == '/')
-        return nofollow ? guest_path_resolve_nofollow(path, host_path,
-            host_path_size) : guest_path_resolve(path, allow_missing_leaf,
-            host_path, host_path_size);
-    if (host_directory == 0 || root_path[0] == '\0') {
+    if (path[0] != '/' && (host_directory == 0 || root_path[0] == '\0')) {
         errno = EBADF;
         return -1;
     }
-    root_length = strlen(root_path);
-    if (strncmp(host_directory, root_path, root_length) != 0 ||
-        (host_directory[root_length] != '\0' &&
-            host_directory[root_length] != '/')) {
-        errno = EACCES;
-        return -1;
-    }
-    guest_directory = host_directory + root_length;
-    if (guest_directory[0] == '\0') guest_directory = "/";
-    length = snprintf(combined, sizeof(combined), "%s/%s", guest_directory,
-        path);
-    if (length < 0 || (size_t)length >= sizeof(combined)) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
-    return nofollow ? guest_path_resolve_nofollow(combined, host_path,
-        host_path_size) : guest_path_resolve(combined, allow_missing_leaf,
-        host_path, host_path_size);
+    result = guest_path_lookup(host_directory, path, allow_missing_leaf,
+        nofollow, host_path, host_path_size, &synthetic);
+    return refuse_synthetic(result, synthetic);
 }
 
 int guest_path_from_host(const char *host_path, char *output, size_t size)
@@ -380,6 +427,7 @@ int guest_path_readlink(const char *path, char *buffer, size_t size)
     const char *target;
     char guest_terminal[PATH_MAX];
     ssize_t count;
+    int synthetic;
 
     if (normalize_guest_path(path, normalized, sizeof(normalized)) != 0)
         return -1;
@@ -422,8 +470,22 @@ int guest_path_readlink(const char *path, char *buffer, size_t size)
         }
     }
 
-    if (guest_path_resolve_nofollow(path, candidate, sizeof(candidate)) != 0)
+    if (guest_path_lookup(0, path, 0, 1, candidate, sizeof(candidate),
+            &synthetic) != 0)
         return -1;
+    if (synthetic) {
+        int32_t result;
+        if (guest_path_synthetic(candidate, normalized,
+                sizeof(normalized)) != 1) return -1;
+        result = linux_procfs_readlink(normalized, buffer, size);
+        /* procfs errors (ENOENT, ENOTDIR, EINVAL) have the same numbers
+           on QNX and Linux. */
+        if (result < 0) {
+            errno = (int)-result;
+            return -1;
+        }
+        return (int)result;
+    }
     count = readlink(candidate, buffer, size);
     return count < 0 ? -1 : (int)count;
 }
@@ -439,6 +501,20 @@ int guest_path_chdir(const char *path)
     if (normalize_guest_path(path, normalized, sizeof(normalized)) != 0 ||
         resolve_guest_symlinks(normalized, 0, resolved, sizeof(resolved)) != 0)
         return -1;
+    if (synthetic_guest_path(resolved)) {
+        int32_t result = linux_procfs_stat(resolved, &status);
+        /* ENOENT and ENOTDIR: the same numbers on QNX and Linux. */
+        if (result != 0) {
+            errno = (int)-result;
+            return -1;
+        }
+        if (!linux_procfs_is_directory(resolved)) {
+            errno = ENOTDIR;
+            return -1;
+        }
+        strcpy(guest_cwd, resolved);
+        return 0;
+    }
     length = snprintf(host_path, sizeof(host_path), "%s%s", root_path,
         resolved);
     if (length < 0 || (size_t)length >= sizeof(host_path)) {

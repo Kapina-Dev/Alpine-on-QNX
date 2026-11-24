@@ -27,7 +27,8 @@ enum guest_fd_type {
     GUEST_FD_SIGNALFD,
     GUEST_FD_INOTIFY,
     GUEST_FD_ASHMEM,
-    GUEST_FD_BINDER
+    GUEST_FD_BINDER,
+    GUEST_FD_PROCFS
 };
 
 struct guest_fd_object;
@@ -148,8 +149,14 @@ int guest_fd_is_typed(int fd);
 /* Path records (GUEST_FD_PATH): the host path an fd was opened by, for
    *at directory fds, fchdir and getdents. */
 int guest_fd_record_path(int fd, const char *host_path);
-/* 0, or -1 with errno EBADF (no record) or ENAMETOOLONG (buffer too small). */
+/* 0, or -1 with errno EBADF (no record) or ENAMETOOLONG (buffer too small).
+   A GUEST_FD_PROCFS object answers too, with root + its guest path, so *at
+   calls with a procfs directory fd resolve into the synthetic tree. */
 int guest_fd_path(int fd, char *host_path, size_t size);
+/* In linux_procfs.c: root + the guest path of a GUEST_FD_PROCFS object.
+   0, or -1 with errno ENAMETOOLONG. */
+int linux_procfs_object_host_path(struct guest_fd_object *object,
+    char *host_path, size_t size);
 /* getdents on a referenced GUEST_FD_PATH object.  The first call takes a
    snapshot of the directory into the shared object; entries are then served
    from it, so deleting entries while iterating (rm -r) never shifts the

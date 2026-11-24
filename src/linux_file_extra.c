@@ -2,6 +2,7 @@
    loops.  These run inside the SIGILL handler: no malloc, no stdio. */
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "linux_procfs.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -280,11 +281,19 @@ int32_t linux_statfs64(const char *guest_path, size_t guest_size, void *out)
 {
     char host_path[PATH_MAX];
     struct statvfs64 status;
+    int synthetic;
 
     if (guest_size != 84 && guest_size != 88) return -LINUX_EINVAL;
     if (guest_path == 0 || out == 0) return -LINUX_EFAULT;
-    if (guest_path_resolve(guest_path, 0, host_path, sizeof(host_path)) != 0)
+    if (guest_path_lookup(0, guest_path, 0, 0, host_path, sizeof(host_path),
+            &synthetic) != 0)
         return host_errno_result();
+    if (synthetic) {
+        char guest[PATH_MAX];
+        if (guest_path_synthetic(host_path, guest, sizeof(guest)) != 1)
+            return host_errno_result();
+        return linux_procfs_statfs(guest, guest_size, out);
+    }
     if (statvfs64(host_path, &status) != 0) return host_errno_result();
     return linux_statfs64_store(&status, guest_size, out);
 }

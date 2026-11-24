@@ -309,6 +309,11 @@ int guest_fd_path(int fd, char *host_path, size_t size)
     struct path_data *data;
     size_t length;
     int result = 0;
+    if (object != 0 && object->type == GUEST_FD_PROCFS) {
+        result = linux_procfs_object_host_path(object, host_path, size);
+        guest_fd_put(object);
+        return result;
+    }
     if (object == 0 || object->type != GUEST_FD_PATH) {
         guest_fd_put(object);
         errno = EBADF;

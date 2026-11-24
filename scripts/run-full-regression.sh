@@ -50,6 +50,7 @@ run_suite run-linuxemu-smoke
 run_suite run-loader-negative-tests
 run_suite run-dynamic-smoke
 run_suite run-filesystem-smoke
+run_suite run-procfs-smoke
 run_suite run-process-smoke
 run_suite run-terminal-time-smoke
 run_suite run-network-smoke

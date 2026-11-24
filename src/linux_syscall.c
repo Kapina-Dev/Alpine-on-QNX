@@ -1,6 +1,7 @@
 #include "linuxemu.h"
 #include "linux_diagnostics.h"
 #include "guest_fd.h"
+#include "linux_procfs.h"
 
 #include <errno.h>
 #include <dirent.h>
@@ -86,6 +87,7 @@
 #define LINUX_NR_GETCWD 183
 #define LINUX_NR_VFORK 190
 #define LINUX_NR_MMAP2 192
+#define LINUX_NR_TRUNCATE64 193
 #define LINUX_NR_FTRUNCATE64 194
 #define LINUX_NR_STAT64 195
 #define LINUX_NR_LSTAT64 196
@@ -413,19 +415,58 @@ static int typed_vector_io(int fd, const struct iovec *vectors, int count,
     return 1;
 }
 
-static int resolve_at(int directory_fd, const char *guest_path,
-    int allow_missing_leaf, int nofollow, char *host_path, size_t host_path_size)
+/* Resolves like resolve_at; a path that reaches /proc or /sys sets
+   *synthetic and leaves root + the guest path in host_path.  Only the
+   procfs-aware call sites use it. */
+static int lookup_at(int directory_fd, const char *guest_path,
+    int allow_missing_leaf, int nofollow, char *host_path,
+    size_t host_path_size, int *synthetic)
 {
     char base[PATH_MAX];
+    *synthetic = 0;
     if ((guest_path == 0 || guest_path[0] != '/') &&
             directory_fd != LINUX_AT_FDCWD) {
         if (guest_fd_path(directory_fd, base, sizeof(base)) != 0) return -1;
-        return guest_path_resolve_at(base, guest_path,
-            allow_missing_leaf, nofollow, host_path, host_path_size);
+        if (guest_path == 0 || guest_path[0] == '\0') {
+            errno = ENOENT;
+            return -1;
+        }
+        return guest_path_lookup(base, guest_path, allow_missing_leaf,
+            nofollow, host_path, host_path_size, synthetic);
     }
-    return nofollow ? guest_path_resolve_nofollow(guest_path, host_path,
-        host_path_size) : guest_path_resolve(guest_path, allow_missing_leaf,
-        host_path, host_path_size);
+    return guest_path_lookup(0, guest_path, allow_missing_leaf, nofollow,
+        host_path, host_path_size, synthetic);
+}
+
+/* The synthetic tree has no host file: calls that would act on one
+   (mkdir, unlink, rename, chmod, ...) are refused with EACCES. */
+static int resolve_at(int directory_fd, const char *guest_path,
+    int allow_missing_leaf, int nofollow, char *host_path, size_t host_path_size)
+{
+    int synthetic;
+    if (lookup_at(directory_fd, guest_path, allow_missing_leaf, nofollow,
+            host_path, host_path_size, &synthetic) != 0) return -1;
+    if (synthetic) {
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
+}
+
+/* The guest path of a host path lookup_at marked synthetic. */
+static int32_t synthetic_guest(const char *host_path, char *guest,
+    size_t size)
+{
+    errno = ENOENT;
+    return guest_path_synthetic(host_path, guest, size) == 1 ? 0 :
+        -(int32_t)linux_errno_number(errno);
+}
+
+/* fd is an open procfs file or directory. */
+static int procfs_fd(int fd)
+{
+    struct stat64 status;
+    return guest_fd_is_typed(fd) && linux_procfs_fstat(fd, &status);
 }
 
 static int32_t linux_open_path(int directory_fd, const char *guest_path,
@@ -434,6 +475,7 @@ static int32_t linux_open_path(int directory_fd, const char *guest_path,
     char host_path[PATH_MAX];
     int host_flags;
     int fd;
+    int synthetic;
 
     if (linux_open_flags(flags, &host_flags) != 0) return -EINVAL;
     if (guest_path != 0 && strcmp(guest_path, "/dev/ptmx") == 0) {
@@ -459,12 +501,18 @@ static int32_t linux_open_path(int directory_fd, const char *guest_path,
         }
         return -(int32_t)linux_errno_number(saved_errno);
     }
-    if (resolve_at(directory_fd, guest_path, (host_flags & O_CREAT) != 0,
+    if (lookup_at(directory_fd, guest_path, (host_flags & O_CREAT) != 0,
             (flags & LINUX_O_NOFOLLOW) != 0 ||
             (flags & (LINUX_O_CREAT | LINUX_O_EXCL)) ==
                 (LINUX_O_CREAT | LINUX_O_EXCL), host_path,
-            sizeof(host_path)) != 0)
+            sizeof(host_path), &synthetic) != 0)
         return -(int32_t)linux_errno_number(errno);
+    if (synthetic) {
+        char guest[PATH_MAX];
+        int32_t status = synthetic_guest(host_path, guest, sizeof(guest));
+        return status != 0 ? status :
+            linux_procfs_open(guest, flags, host_flags);
+    }
     fd = guest_fd_admit(open(host_path, host_flags, (mode_t)(mode & 07777u)));
     if (fd >= 0 && guest_fd_record_path(fd, host_path) != 0)
         guest_fd_clear(fd);
@@ -475,27 +523,39 @@ int32_t linux_host_stat_at(int directory_fd, const char *guest_path,
     uint32_t at_flags, struct stat64 *out)
 {
     char host_path[PATH_MAX];
+    char guest[PATH_MAX];
     int follow = (at_flags & LINUX_AT_SYMLINK_NOFOLLOW) == 0;
     int result;
+    int synthetic;
 
     if ((at_flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | 0x1000u)) != 0)
         return -EINVAL;
     if (guest_path == 0) return -EFAULT;
     if ((at_flags & 0x1000u) != 0 && guest_path[0] == '\0') {
         if (directory_fd == LINUX_AT_FDCWD) {
-            if (resolve_at(directory_fd, ".", 0, 0, host_path,
-                    sizeof(host_path)) != 0)
+            if (lookup_at(directory_fd, ".", 0, 0, host_path,
+                    sizeof(host_path), &synthetic) != 0)
                 return -(int32_t)linux_errno_number(errno);
+            if (synthetic) {
+                int32_t status = synthetic_guest(host_path, guest,
+                    sizeof(guest));
+                return status != 0 ? status : linux_procfs_stat(guest, out);
+            }
             result = stat64(host_path, out);
         } else {
             if (guest_fd_is_hidden(directory_fd)) return -EBADF;
+            if (linux_procfs_fstat(directory_fd, out)) return 0;
             result = fstat64(directory_fd, out);
         }
         return result != 0 ? -(int32_t)linux_errno_number(errno) : 0;
     }
-    if (resolve_at(directory_fd, guest_path, 0, !follow, host_path,
-            sizeof(host_path)) != 0)
+    if (lookup_at(directory_fd, guest_path, 0, !follow, host_path,
+            sizeof(host_path), &synthetic) != 0)
         return -(int32_t)linux_errno_number(errno);
+    if (synthetic) {
+        int32_t status = synthetic_guest(host_path, guest, sizeof(guest));
+        return status != 0 ? status : linux_procfs_stat(guest, out);
+    }
     result = follow ? stat64(host_path, out) : lstat64(host_path, out);
     if (result != 0) return -(int32_t)linux_errno_number(errno);
     return 0;
@@ -551,10 +611,16 @@ static int32_t linux_faccessat(int directory_fd, const char *guest_path,
     uint32_t mode)
 {
     char host_path[PATH_MAX];
+    int synthetic;
     if ((mode & ~7u) != 0) return -EINVAL;
-    if (resolve_at(directory_fd, guest_path, 0, 0, host_path,
-            sizeof(host_path)) != 0)
+    if (lookup_at(directory_fd, guest_path, 0, 0, host_path,
+            sizeof(host_path), &synthetic) != 0)
         return -(int32_t)linux_errno_number(errno);
+    if (synthetic) {
+        char guest[PATH_MAX];
+        int32_t status = synthetic_guest(host_path, guest, sizeof(guest));
+        return status != 0 ? status : linux_procfs_access(guest, mode);
+    }
     return linux_host_result(access(host_path, (int)mode));
 }
 
@@ -628,7 +694,6 @@ static int32_t access_from_status(const struct stat64 *status, uint32_t mode)
 static int32_t linux_faccessat2(int directory_fd, const char *guest_path,
     uint32_t mode, uint32_t flags)
 {
-    char host_path[PATH_MAX];
     struct stat64 status;
     if ((mode & ~7u) != 0 || (flags & ~(LINUX_AT_EACCESS |
             LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH)) != 0)
@@ -646,10 +711,7 @@ static int32_t linux_faccessat2(int directory_fd, const char *guest_path,
         if (result != 0) return result;
         if (S_ISLNK(status.st_mode)) return 0;
     }
-    if (resolve_at(directory_fd, guest_path, 0, 0, host_path,
-            sizeof(host_path)) != 0)
-        return -(int32_t)linux_errno_number(errno);
-    return linux_host_result(access(host_path, (int)mode));
+    return linux_faccessat(directory_fd, guest_path, mode);
 }
 
 int32_t linux_chown_at(int directory_fd, const char *guest_path,
@@ -770,6 +832,16 @@ static int32_t linux_fstatfs64(int descriptor, size_t guest_size,
     if (guest_fd_is_hidden(descriptor)) return -EBADF;
     if (guest_size != 84 && guest_size != 88) return -EINVAL;
     if (guest_buffer == 0) return -EFAULT;
+    if (procfs_fd(descriptor)) {
+        char host_path[PATH_MAX];
+        char guest[PATH_MAX];
+        int32_t result;
+        if (guest_fd_path(descriptor, host_path, sizeof(host_path)) != 0)
+            return -(int32_t)linux_errno_number(errno);
+        result = synthetic_guest(host_path, guest, sizeof(guest));
+        return result != 0 ? result :
+            linux_procfs_statfs(guest, guest_size, guest_buffer);
+    }
     if (fstatvfs64(descriptor, &status) != 0)
         return -(int32_t)linux_errno_number(errno);
     return linux_statfs64_store(&status, guest_size, guest_buffer);
@@ -778,7 +850,8 @@ static int32_t linux_fstatfs64(int descriptor, size_t guest_size,
 static int32_t linux_fstat_fd(int fd, void *guest_status)
 {
     struct stat64 status;
-    if (fstat64(fd, &status) != 0) return -(int32_t)linux_errno_number(errno);
+    if (!linux_procfs_fstat(fd, &status) && fstat64(fd, &status) != 0)
+        return -(int32_t)linux_errno_number(errno);
     linux_stat64_store(guest_status, &status);
     return 0;
 }
@@ -1060,6 +1133,7 @@ void linux_syscall_register_fd_types(void)
     linux_signalfd_register();
     linux_inotify_register();
     linux_epoll_register();
+    linux_procfs_register();
 }
 
 static int32_t linux_execve(const char *guest_path, char *const guest_argv[],
@@ -1178,8 +1252,8 @@ static int32_t linux_uname(void *guest_buffer)
     if (uname(&host) != 0) return -(int32_t)linux_errno_number(errno);
     fields[0] = "Linux";
     fields[1] = host.nodename;
-    fields[2] = "5.15.0-linuxemu";
-    fields[3] = "Linuxemu on BlackBerry 10/QNX";
+    fields[2] = LINUXEMU_UTS_RELEASE;
+    fields[3] = LINUXEMU_UTS_VERSION;
     fields[4] = "armv7l";
     fields[5] = "";
     memset(buffer, 0, 65 * 6);
@@ -1262,7 +1336,7 @@ static int32_t linux_mmap2(ucontext_t *context)
     if ((linux_flags & LINUX_MAP_ANONYMOUS) != 0) {
         host_descriptor = -1;
         offset = 0;
-    }
+    } else if (procfs_fd(host_descriptor)) return -ENODEV;
     /* Private file mappings that are executable or writable are read in
        with pread instead of mapped from the file: executable ones because
        of the code patching, writable ones because QNX's MAP_PRIVATE file
@@ -1680,6 +1754,8 @@ void linux_syscall_dispatch(ucontext_t *context)
     case LINUX_NR_PREAD64: {
         uint64_t offset = (uint64_t)context->uc_mcontext.cpu.gpr[4] |
             ((uint64_t)context->uc_mcontext.cpu.gpr[5] << 32);
+        if (offset == 0)
+            linux_procfs_refresh((int)context->uc_mcontext.cpu.gpr[0]);
         result = linux_result(pread64((int)context->uc_mcontext.cpu.gpr[0],
             (void *)context->uc_mcontext.cpu.gpr[1],
             (size_t)context->uc_mcontext.cpu.gpr[2], (off64_t)offset));
@@ -1696,6 +1772,11 @@ void linux_syscall_dispatch(ucontext_t *context)
             if ((int64_t)offset < 0) { result = -EINVAL; break; }
             offset = 0;
         }
+        /* procfs fds are read-only, as Linux opens them */
+        if (procfs_fd((int)context->uc_mcontext.cpu.gpr[0])) {
+            result = -EBADF;
+            break;
+        }
         result = linux_result(pwrite64((int)context->uc_mcontext.cpu.gpr[0],
             (const void *)context->uc_mcontext.cpu.gpr[1],
             (size_t)context->uc_mcontext.cpu.gpr[2], (off64_t)offset));
@@ -1709,7 +1790,12 @@ void linux_syscall_dispatch(ucontext_t *context)
             ((uint64_t)context->uc_mcontext.cpu.gpr[4] << 32);
         int kind = number >= 392;
         uint32_t flags = kind ? context->uc_mcontext.cpu.gpr[5] : 0;
-        if (number == 361 || number == 392)
+        if ((number == 361 || number == 392) && offset == 0)
+            linux_procfs_refresh((int)context->uc_mcontext.cpu.gpr[0]);
+        if ((number == 362 || number == 393) &&
+                procfs_fd((int)context->uc_mcontext.cpu.gpr[0]))
+            result = -EBADF;
+        else if (number == 361 || number == 392)
             result = linux_preadv((int)context->uc_mcontext.cpu.gpr[0],
                 (const struct iovec *)context->uc_mcontext.cpu.gpr[1],
                 (int32_t)context->uc_mcontext.cpu.gpr[2], (int64_t)offset,
@@ -1744,8 +1830,27 @@ void linux_syscall_dispatch(ucontext_t *context)
     case LINUX_NR_FTRUNCATE64: {
         uint64_t length = (uint64_t)context->uc_mcontext.cpu.gpr[2] |
             ((uint64_t)context->uc_mcontext.cpu.gpr[3] << 32);
+        /* Linux: EINVAL for an fd not open for writing */
+        if (procfs_fd((int)context->uc_mcontext.cpu.gpr[0])) {
+            result = -EINVAL;
+            break;
+        }
         result = linux_host_result(ftruncate64(
             (int)context->uc_mcontext.cpu.gpr[0], (off64_t)length));
+        break;
+    }
+    case LINUX_NR_TRUNCATE64: {
+        /* the 64-bit length is an aligned pair in r2, r3 */
+        uint64_t length = (uint64_t)context->uc_mcontext.cpu.gpr[2] |
+            ((uint64_t)context->uc_mcontext.cpu.gpr[3] << 32);
+        char host_path[PATH_MAX];
+        if ((int64_t)length < 0) result = -EINVAL;
+        else if (resolve_at(LINUX_AT_FDCWD,
+                (const char *)context->uc_mcontext.cpu.gpr[0], 0, 0,
+                host_path, sizeof(host_path)) != 0)
+            result = -(int32_t)linux_errno_number(errno);
+        else result = linux_host_result(truncate64(host_path,
+            (off64_t)length));
         break;
     }
     case LINUX_NR_READV:
@@ -1966,15 +2071,11 @@ void linux_syscall_dispatch(ucontext_t *context)
             pthread_mutex_unlock(&fd_replace_lock);
         }
         break;
-    case LINUX_NR_ACCESS: {
-        char host_path[PATH_MAX];
-        if (guest_path_resolve((const char *)context->uc_mcontext.cpu.gpr[0],
-                0, host_path, sizeof(host_path)) != 0)
-            result = -(int32_t)linux_errno_number(errno);
-        else result = linux_host_result(access(host_path,
-            (int)context->uc_mcontext.cpu.gpr[1]));
+    case LINUX_NR_ACCESS:
+        result = linux_faccessat(LINUX_AT_FDCWD,
+            (const char *)context->uc_mcontext.cpu.gpr[0],
+            context->uc_mcontext.cpu.gpr[1]);
         break;
-    }
     case LINUX_NR_IOCTL:
         result = linux_ioctl((int)context->uc_mcontext.cpu.gpr[0],
             context->uc_mcontext.cpu.gpr[1],
@@ -2173,6 +2274,7 @@ void linux_syscall_dispatch(ucontext_t *context)
     case LINUX_NR_READLINKAT:
         {
             char host_path[PATH_MAX];
+            int synthetic;
             const char *link_path =
                 (const char *)context->uc_mcontext.cpu.gpr[1];
             /* Paths from the guest's root or cwd take readlink's route,
@@ -2183,11 +2285,18 @@ void linux_syscall_dispatch(ucontext_t *context)
                     (char *)context->uc_mcontext.cpu.gpr[2],
                     (size_t)context->uc_mcontext.cpu.gpr[3]);
                 if (result < 0) result = -linux_errno_number(errno);
-            } else if (resolve_at((int32_t)context->uc_mcontext.cpu.gpr[0],
+            } else if (lookup_at((int32_t)context->uc_mcontext.cpu.gpr[0],
                     (const char *)context->uc_mcontext.cpu.gpr[1], 0, 1,
-                    host_path, sizeof(host_path)) != 0)
+                    host_path, sizeof(host_path), &synthetic) != 0)
                 result = -linux_errno_number(errno);
-            else {
+            else if (synthetic) {
+                char guest[PATH_MAX];
+                result = synthetic_guest(host_path, guest, sizeof(guest));
+                if (result == 0)
+                    result = linux_procfs_readlink(guest,
+                        (char *)context->uc_mcontext.cpu.gpr[2],
+                        (size_t)context->uc_mcontext.cpu.gpr[3]);
+            } else {
                 result = (int32_t)readlink(host_path,
                     (char *)context->uc_mcontext.cpu.gpr[2],
                     (size_t)context->uc_mcontext.cpu.gpr[3]);

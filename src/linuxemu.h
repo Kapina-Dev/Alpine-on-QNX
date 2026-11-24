@@ -118,6 +118,9 @@ void arm_patch_rollback(size_t patch_count);
 
 int load_guest_image(const char *path, struct guest_image *image);
 
+#define LINUXEMU_UTS_RELEASE "5.15.0-linuxemu"
+#define LINUXEMU_UTS_VERSION "Linuxemu on BlackBerry 10/QNX"
+
 int guest_path_initialize(const char *root);
 int guest_path_resolve(const char *path, int allow_missing_leaf,
     char *host_path, size_t host_path_size);
@@ -126,6 +129,16 @@ int guest_path_resolve_nofollow(const char *path, char *host_path,
 int guest_path_resolve_at(const char *host_directory, const char *path,
     int allow_missing_leaf, int nofollow, char *host_path,
     size_t host_path_size);
+/* Resolve like guest_path_resolve{,_nofollow,_at}; a path that reaches
+   /proc or /sys yields root+guest path in host_path and *synthetic = 1
+   instead of being walked further.  host_directory 0 = relative to cwd. */
+int guest_path_lookup(const char *host_directory, const char *path,
+    int allow_missing_leaf, int nofollow, char *host_path,
+    size_t host_path_size, int *synthetic);
+/* 1 and the guest path when host_path is root+/proc… or root+/sys…. */
+int guest_path_synthetic(const char *host_path, char *guest, size_t size);
+/* The resolve forms above refuse (EACCES) a path that reaches /proc or
+   /sys: only procfs-aware call sites use guest_path_lookup. */
 int guest_path_getcwd(char *buffer, size_t size);
 int guest_path_readlink(const char *path, char *buffer, size_t size);
 int guest_path_chdir(const char *path);
