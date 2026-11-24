@@ -304,15 +304,29 @@ static uint64_t qnx_free_ram(void)
     return free_bytes;
 }
 
+/* Total and free RAM in bytes, for sysinfo and /proc/meminfo.  Free is 0
+   when "/sysram" can't be opened.  Returns -1 when the total is unknown. */
+int linux_resource_memory(uint64_t *total, uint64_t *free_bytes)
+{
+    uint64_t all = qnx_total_ram();
+    uint64_t avail = qnx_free_ram();
+    if (all == 0) return -1;
+    if (avail > all) avail = all;
+    *total = all;
+    *free_bytes = avail;
+    return 0;
+}
+
 static int32_t linux_sysinfo(void *guest)
 {
     unsigned char info[64];
     struct timespec now;
     uint64_t total, avail, unit = 1;
     if (guest == 0) return -EFAULT;
-    total = qnx_total_ram();
-    avail = qnx_free_ram();
-    if (avail > total) avail = total;
+    if (linux_resource_memory(&total, &avail) != 0) {
+        total = 0;
+        avail = 0;
+    }
     while (total / unit > 0xffffffffull) unit <<= 1;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
         return -(int32_t)linux_errno_number(errno);

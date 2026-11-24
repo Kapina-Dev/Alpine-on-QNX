@@ -34,8 +34,8 @@
  *   28 statvfs("/proc").f_flag has ST_RELATIME (0x1000), not ST_NOATIME
  *      (0x400)
  *   30 getdents64 of /proc holds exactly the table of names (".", "..",
- *      sys, uptime, version)
- *   31 /proc/sys lists ".", ".." and kernel once
+ *      cpuinfo, loadavg, meminfo, mounts, stat, sys, uptime, version)
+ *   31 /proc/sys lists ".", "..", kernel and vm once
  *   32 openat(dirfd, "version") reads the version text; fstatat(dirfd,
  *      "uptime") is 0444
  *   33 chdir("/proc"): getcwd "/proc", open("version") works, chdir("..")
@@ -113,9 +113,9 @@ static int uptime_format(const char *text)
 }
 
 /* Check 30 expects exactly this, in any order. */
-static const char *const proc_names[] = { ".", "..", "sys", "uptime",
-    "version" };
-static const char *const sys_names[] = { ".", "..", "kernel" };
+static const char *const proc_names[] = { ".", "..", "cpuinfo", "loadavg",
+    "meminfo", "mounts", "stat", "sys", "uptime", "version" };
+static const char *const sys_names[] = { ".", "..", "kernel", "vm" };
 
 /* Lists directory path; each name must be in names[0..count) exactly once
    and nothing else may appear.  Returns 1 when it matches. */

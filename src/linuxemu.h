@@ -293,6 +293,7 @@ int32_t linux_poll_mask_begin(const void *guest_set, uint32_t size,
     struct linux_poll_mask *mask);
 void linux_poll_mask_end(struct linux_poll_mask *mask, int interrupted);
 int32_t linux_resource_syscall(uint32_t number, uint32_t args[6]);
+int linux_resource_memory(uint64_t *total, uint64_t *free_bytes);
 void linux_resource_note_exec(const uint32_t args[6]);
 void linux_resource_after_fork(void);
 int32_t linux_ioctl(int fd, uint32_t request, void *guest_argument);

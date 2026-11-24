@@ -30,6 +30,7 @@ run_rootfs_fixture()
 }
 
 run_rootfs_fixture procfs-basic
+run_rootfs_fixture procfs-system
 
 echo "linuxemu_procfs_smoke_failures=$failures"
 test "$failures" -eq 0
