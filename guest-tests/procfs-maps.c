@@ -5,8 +5,8 @@
  * Checks (the exit code is the check number, also printed on stderr with
  * errno; alarm(20) ends a hang):
  *   10 maps reads and every line parses; each line is exactly the kernel
- *      format of its own fields (name padded to column 74); lines are
- *      sorted and don't overlap; each lies in 0x10000..0x70000000; no line
+ *      format of its own fields (padded to width 48, then a space, so a
+ *      name starts in column 50); lines are sorted and don't overlap; each lies in 0x10000..0x70000000; no line
  *      names a linuxemu-core path
  *   11 an anonymous read-write page (between PROT_NONE guards) is the line
  *      "<start>-<end> rw-p 00000000 00:00 0 "
@@ -134,7 +134,8 @@ static int read_maps(struct maps *maps)
 }
 
 /* The kernel's line for these fields: header, then the name padded to
-   column 74 (a single space follows the header when it is that long). */
+   width 48 (a 32-bit kernel's seq_setwidth), then one space, so the name
+   starts in column 50 (only that space when the header is already wider). */
 static void format_line(char *out, size_t size, unsigned long start,
     unsigned long end, const char *perms, unsigned long long offset,
     unsigned major, unsigned minor, unsigned long long inode,
@@ -143,7 +144,7 @@ static void format_line(char *out, size_t size, unsigned long start,
     int length = snprintf(out, size, "%08lx-%08lx %s %08llx %02x:%02x %llu ",
         start, end, perms, offset, major, minor, inode);
     if (name[0] != '\0') {
-        while (length < 72) out[length++] = ' ';
+        while (length < 48) out[length++] = ' ';
         snprintf(out + length, size - (size_t)length, " %s", name);
     }
 }

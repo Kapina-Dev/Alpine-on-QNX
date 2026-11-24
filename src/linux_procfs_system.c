@@ -1250,12 +1250,14 @@ static int generate_statm(struct procfs_buffer *b)
 
 /* /proc/<pid>/maps, as Linux 5.15's show_map_vma prints each line: the
    header "start-end perms offset major:minor inode " and, when there is a
-   name, spaces up to column 72 (a 64-bit kernel's seq_setwidth(25 + 8 * 6
-   - 1), so the name starts in column 74 as the pinned format says) and one
-   more before the name.  A name's newlines are escaped as \012
-   (seq_file_path).  major and minor split the dev as the guest's
-   major()/minor() split the st_dev that fstat gives it. */
-#define MAPS_NAME_COLUMN 72
+   name, spaces until the line is MAPS_PAD_WIDTH wide (seq_pad) and then
+   one more, so the name starts in column 50.  The width is the 32-bit
+   kernel's seq_setwidth(25 + sizeof(void *) * 6 - 1) = 48, as for the
+   armv7l kernel uname reports; a header already that wide still gets the
+   one space.  A name's newlines are escaped as \012 (seq_file_path).
+   major and minor split the dev as the guest's major()/minor() split the
+   st_dev that fstat gives it. */
+#define MAPS_PAD_WIDTH (25 + 4 * 6 - 1)
 struct maps_context { struct procfs_buffer *b; int result; };
 
 static void maps_line(const struct guest_mapping_view *view, void *data)
@@ -1282,7 +1284,7 @@ static void maps_line(const struct guest_mapping_view *view, void *data)
         (unsigned long long)view->inode);
     if (context->result == 0 && view->name[0] != '\0') {
         size_t width = b->length - line_start;
-        while (context->result == 0 && width < MAPS_NAME_COLUMN) {
+        while (context->result == 0 && width < MAPS_PAD_WIDTH) {
             context->result = procfs_append(b, " ", 1);
             width++;
         }
