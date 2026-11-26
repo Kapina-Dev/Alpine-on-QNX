@@ -290,13 +290,18 @@ static int follow_procfs_link(const char *resolved, char *next, size_t size)
 }
 
 /* resolve_guest_symlinks, then the procfs links of a path that reaches
-   /proc or /sys, again until no link is left (40 at most, as Linux). */
+   /proc or /sys, again until no link is left (40 at most, as Linux).
+   resolved is a guest path, except when a procfs link leads to a device
+   resolve_guest_device maps (fd/N of a terminal or of /dev/null): then
+   *device is set and resolved is that host device path, so the rootfs's
+   /dev is never consulted. */
 static int resolve_all_symlinks(const char *normalized, int allow_missing_leaf,
-    char *resolved, size_t resolved_size)
+    char *resolved, size_t resolved_size, int *device)
 {
     char current[PATH_MAX];
     unsigned link_count = 0;
 
+    *device = 0;
     if (strlen(normalized) + 1 > sizeof(current)) {
         errno = ENAMETOOLONG;
         return -1;
@@ -312,6 +317,12 @@ static int resolve_all_symlinks(const char *normalized, int allow_missing_leaf,
         if (++link_count > 40) {
             errno = ELOOP;
             return -1;
+        }
+        result = resolve_guest_device(current, resolved, resolved_size);
+        if (result != 0) {
+            if (result < 0) return -1;
+            *device = 1;
+            return 0;
         }
     }
 }
@@ -369,11 +380,12 @@ int guest_path_lookup(const char *host_directory, const char *path,
     length = resolve_guest_device(guest_path, host_path, host_path_size);
     if (length != 0) return length > 0 ? 0 : -1;
     if (!nofollow) {
+        int device;
         if (resolve_all_symlinks(guest_path, allow_missing_leaf,
-                resolved, sizeof(resolved)) != 0) return -1;
-        *synthetic = synthetic_guest_path(resolved);
-        length = snprintf(host_path, host_path_size, "%s%s", root_path,
-            resolved);
+                resolved, sizeof(resolved), &device) != 0) return -1;
+        *synthetic = !device && synthetic_guest_path(resolved);
+        length = snprintf(host_path, host_path_size, "%s%s",
+            device ? "" : root_path, resolved);
     } else if (strcmp(guest_path, "/") == 0) {
         length = snprintf(host_path, host_path_size, "%s", root_path);
     } else {
@@ -382,8 +394,13 @@ int guest_path_lookup(const char *host_directory, const char *path,
         strcpy(leaf, slash + 1);
         if (slash == guest_path) strcpy(guest_path, "/");
         else *slash = '\0';
+        int device;
         if (resolve_all_symlinks(guest_path, 0, resolved,
-                sizeof(resolved)) != 0) return -1;
+                sizeof(resolved), &device) != 0) return -1;
+        if (device) {   /* a directory component that is a device */
+            errno = ENOTDIR;
+            return -1;
+        }
         *synthetic = synthetic_guest_path(resolved) ||
             (strcmp(resolved, "/") == 0 && (strcmp(leaf, "proc") == 0 ||
                 strcmp(leaf, "sys") == 0));
@@ -505,8 +522,9 @@ int guest_path_resolve_at(const char *host_directory, const char *path,
 }
 
 /* The inverse of resolve_guest_device: the guest name of a host device
-   path it maps (/dev/null, /dev/ttypN as /dev/pts/N).  1 with output
-   written, 0 for any other path, -1 with errno. */
+   path it maps (/dev/null, /dev/ttypN as /dev/pts/N), and /dev/ptmx for a
+   pty master /dev/ptypN (what linux_open_path opens for /dev/ptmx).  1
+   with output written, 0 for any other path, -1 with errno. */
 static int guest_device_from_host(const char *host_path, char *output,
     size_t size)
 {
@@ -515,14 +533,15 @@ static int guest_device_from_host(const char *host_path, char *output,
     int length;
 
     if (strcmp(host_path, "/dev/null") == 0) guest = "/dev/null";
-    else if (strncmp(host_path, "/dev/ttyp", 9) == 0 &&
+    else if ((strncmp(host_path, "/dev/ttyp", 9) == 0 ||
+                strncmp(host_path, "/dev/ptyp", 9) == 0) &&
             snprintf(probe, sizeof(probe), "/dev/pts/%s", host_path + 9) <
                 (int)sizeof(probe)) {
         char check[PATH_MAX];
-        /* Only a name resolve_guest_device maps back to this path. */
+        /* Only a number resolve_guest_device maps back to this pty. */
         if (resolve_guest_device(probe, check, sizeof(check)) == 1 &&
-                strcmp(check, host_path) == 0)
-            guest = probe;
+                strcmp(check + 9, host_path + 9) == 0)
+            guest = host_path[5] == 't' ? probe : "/dev/ptmx";
     }
     if (guest == 0) return 0;
     length = snprintf(output, size, "%s", guest);
@@ -606,10 +625,16 @@ int guest_path_chdir(const char *path)
     char host_path[PATH_MAX];
     struct stat64 status;
     int length;
+    int device;
 
     if (normalize_guest_path(path, normalized, sizeof(normalized)) != 0 ||
-        resolve_all_symlinks(normalized, 0, resolved, sizeof(resolved)) != 0)
+        resolve_all_symlinks(normalized, 0, resolved, sizeof(resolved),
+            &device) != 0)
         return -1;
+    if (device) {
+        errno = ENOTDIR;
+        return -1;
+    }
     if (synthetic_guest_path(resolved)) {
         int32_t result = linux_procfs_stat(resolved, &status);
         if (result != 0) {

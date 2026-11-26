@@ -4,7 +4,10 @@
 # self-inspection test (the part 2 gate) runs with the rootfs's python3; a
 # rootfs without one gets the pinned Python APKs that run-python-smoke.sh
 # uses (checked against docs/python-runtime-apks.sha256), installed as a
-# virtual package and removed again afterwards.  Without python3 or the
+# virtual package and removed again afterwards.  The install is refused
+# when the rootfs has one of the archive's packages at another version, and
+# the installed name-versions must be the same afterwards as before (the
+# test rootfs is shared by the other suites).  Without python3 or the
 # archive the Python test is SKIPPED, which counts as a failure when
 # PROCFS_REQUIRE_PYTHON=1 (as run-full-regression.sh sets it).
 set -u
@@ -40,7 +43,16 @@ run_rootfs_fixture procfs-system
 run_rootfs_fixture procfs-sysfs
 run_rootfs_fixture procfs-self
 run_rootfs_fixture procfs-maps
+# procfs-fd opens fd/N of /dev/null and of a pty with O_CREAT: that must
+# reach the devices, never create a file under the rootfs's /dev.
+dev_before=$(ls -laR "$alpine_root/dev" 2>&1)
 run_rootfs_fixture procfs-fd
+if [ "$(ls -laR "$alpine_root/dev" 2>&1)" != "$dev_before" ]; then
+    echo "procfs-fd: the rootfs's /dev changed (a device open landed in" \
+        "the rootfs)" >&2
+    ls -laR "$alpine_root/dev" >&2
+    failures=$((failures + 1))
+fi
 
 python_archive=${PYTHON_APK_ARCHIVE:-"$project_dir/artifacts/python-3.14.7-alpine-3.24-armhf"}
 python_manifest="$project_dir/docs/python-runtime-apks.sha256"
@@ -48,6 +60,8 @@ python_manifest_prefix=artifacts/python-3.14.7-alpine-3.24-armhf/
 python_virtual=.linuxemu-procfs-python
 python_staging="$alpine_root/tmp/linuxemu-procfs-python-apks"
 python_world_before="$alpine_root/tmp/linuxemu-procfs-python-world.before"
+python_packages_before="$alpine_root/tmp/linuxemu-procfs-python-packages.before"
+python_packages_after="$alpine_root/tmp/linuxemu-procfs-python-packages.after"
 python_test=/tmp/procfs-python.py
 python_installed=0
 python_restore_failed=0
@@ -73,8 +87,59 @@ remove_python()
             echo "procfs-python: the Alpine world file was not restored" >&2
             python_restore_failed=1
         fi
-        rm -f "$python_world_before"
+        # The world file can be restored while a package the archive
+        # shares with the rootfs (musl, zlib, ...) stays at another
+        # version: compare every installed name-version.
+        if ! installed_packages "$python_packages_after"; then
+            echo "procfs-python: apk info -v failed after removal" >&2
+            python_restore_failed=1
+        elif ! cmp -s "$python_packages_before" "$python_packages_after"
+        then
+            echo "procfs-python: FAILED: the installed packages changed" \
+                "(< before, > after):" >&2
+            diff "$python_packages_before" "$python_packages_after" >&2
+            python_restore_failed=1
+        fi
+        rm -f "$python_world_before" "$python_packages_before" \
+            "$python_packages_after"
     fi
+}
+
+# Every installed package as name-version, sorted, into $1.
+installed_packages()
+{
+    run_apk info -v > "$1.raw" 2>/dev/null || { rm -f "$1.raw"; return 1; }
+    sort "$1.raw" > "$1"
+    sort_status=$?
+    rm -f "$1.raw"
+    return "$sort_status"
+}
+
+# Refuses (1) when a package of the staged archive is installed at another
+# version: apk add would replace it, and apk del of the virtual package
+# would leave the archive's version behind.
+check_python_conflicts()
+{
+    split='s/^\(.*\)-\([0-9][^-]*-r[0-9][0-9]*\)$/\1 &/'
+    conflicts=0
+    sed "$split" "$python_packages_before" > "$python_packages_before.names" ||
+        return 1
+    for apk_file in "$python_staging"/*.apk; do
+        base=${apk_file##*/}
+        base=${base%.apk}
+        name=$(echo "$base" | sed "$split")
+        name=${name%% *}
+        while read -r installed_name installed; do
+            if [ "$installed_name" = "$name" ] &&
+                    [ "$installed" != "$base" ]; then
+                echo "procfs-python: $installed is installed and the" \
+                    "archive has $base; installing would replace it" >&2
+                conflicts=1
+            fi
+        done < "$python_packages_before.names"
+    done
+    rm -f "$python_packages_before.names"
+    return "$conflicts"
 }
 
 on_exit()
@@ -94,6 +159,8 @@ trap 'exit 1' HUP INT TERM
 # run-python-smoke.sh makes), copied into the staging directory.
 stage_python_apks()
 {
+    # A directory left by an interrupted run could hold other APKs.
+    rm -rf "$python_staging"
     mkdir -p "$python_staging" || return 1
     sed "s#  $python_manifest_prefix#  #" "$python_manifest" \
         > "$python_staging/manifest" || return 1
@@ -118,7 +185,8 @@ if [ "$python_stale" -eq 1 ]; then
     echo "procfs-python: FAILED: stale procfs Python install from an" \
         "interrupted run; remove it with:" >&2
     echo "  LINUXEMU_ROOT=$alpine_root $linuxemu $alpine_root/sbin/apk" \
-        "del $python_virtual; rm -f $python_world_before" >&2
+        "del $python_virtual; rm -f $python_world_before" \
+        "$python_packages_before" >&2
     python_status=3
 elif [ -x "$alpine_root/usr/bin/python3" ]; then
     # A python3 that was already there is used and left in place.
@@ -134,6 +202,15 @@ elif [ ! -d "$python_archive" ] || [ ! -f "$python_manifest" ] ||
     fi
 elif ! stage_python_apks; then
     echo "procfs-python: the Python APKs failed the manifest check" >&2
+    python_status=2
+elif ! installed_packages "$python_packages_before"; then
+    echo "procfs-python: FAILED: apk info -v failed before the install" >&2
+    rm -f "$python_packages_before"
+    python_status=2
+elif ! check_python_conflicts; then
+    echo "procfs-python: FAILED: refusing to install the Python APKs over" \
+        "other versions of the same packages in $alpine_root" >&2
+    rm -f "$python_packages_before"
     python_status=2
 else
     cp "$alpine_root/etc/apk/world" "$python_world_before"

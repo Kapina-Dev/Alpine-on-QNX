@@ -813,6 +813,14 @@ static int generate_link_fd(struct procfs_buffer *b)
     return procfs_printf(b, "anon_inode:[unknown]");
 }
 
+/* fd was opened as /dev/ptmx (its path record is a /dev/ptypN). */
+static int pty_master(int fd)
+{
+    char host[PATH_MAX];
+    return guest_fd_path(fd, host, sizeof(host)) == 0 &&
+        strncmp(host, "/dev/ptyp", 9) == 0;
+}
+
 /* Whether generate_link_fd's text leads back to the object (linux_procfs.h).
    A closed fd follows, so the walk reports ENOENT as before. */
 enum procfs_fd_link linux_procfs_fd_link_class(int fd)
@@ -824,7 +832,17 @@ enum procfs_fd_link linux_procfs_fd_link_class(int fd)
     if (type != 0 && type != GUEST_FD_PATH) return PROCFS_FD_NXIO;
     if (fstat64(fd, &status) != 0) return PROCFS_FD_FOLLOW;
     if (S_ISSOCK(status.st_mode)) return PROCFS_FD_NXIO;
-    if (isatty(fd)) return PROCFS_FD_FOLLOW;
+    if (isatty(fd)) {
+        /* A pty slave's /dev/pts/N leads to the device (guest_path.c
+           maps it after the link).  Any other terminal name has no guest
+           device to lead to, so open and stat act on the fd. */
+        const char *terminal = ttyname(fd);
+        return terminal != 0 && strncmp(terminal, "/dev/ttyp", 9) == 0 ?
+            PROCFS_FD_FOLLOW : PROCFS_FD_REOPEN;
+    }
+    /* A pty master (not a tty on QNX) reads /dev/ptmx, which would open a
+       new pair: open and stat act on the fd instead. */
+    if (type == GUEST_FD_PATH && pty_master(fd)) return PROCFS_FD_REOPEN;
     if (type == GUEST_FD_PATH && !fd_deleted(&status)) return PROCFS_FD_FOLLOW;
     return PROCFS_FD_REOPEN;
 }

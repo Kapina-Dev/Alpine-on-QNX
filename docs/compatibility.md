@@ -241,7 +241,9 @@ processes' directories come in part 3.
 - Modes: files 0444, `environ` 0400, `comm` and `oom_score_adj` 0644,
   directories 0555, `fd/` 0500, links 0777, owned by the caller.
 - `execve("/proc/self/exe")` runs the guest image. From a script, the
-  link names the interpreter, not the script.
+  link names the interpreter, not the script. A binary started on a
+  host path outside the guest root (the `run_guest` mode) has no guest
+  path, so its `exe` is `ENOENT`.
 - Python's self-inspection works: pid, `exe`, `cmdline`, `environ`,
   `status`, `stat`, `statm`, `task/`, `comm`, `maps` and `fd/` agree with
   `os` and `sys` (`guest-tests/procfs-python.py`). Python 3.14's thread
@@ -345,7 +347,10 @@ format. The core, its libraries and its shared memory never appear.
 - A file mapping is named by the guest path it was opened with.
   `(deleted)` is added when that path no longer names the same file. So
   a mapped file that was renamed shows its old path plus `(deleted)`,
-  where Linux shows the new path.
+  where Linux shows the new path. This differs from `fd/`, which shows a
+  renamed file that is still linked by its old path with no suffix. A
+  mapping has no descriptor to `fstat` for the link count, so `maps` can't
+  tell a renamed file from a deleted one.
 - A file mapping with no recorded path (shared memory, memfd, a received
   descriptor) has no name, but its device and inode are real.
 - `[heap]` follows Linux's rule on a non-randomised brk. musl's guard
@@ -370,7 +375,12 @@ descriptors never appear.
   the qnx6 file system). A renamed file or directory shows the path it was
   opened with, and opening its link follows that old path. That is
   `ENOENT` if the old path is gone, or another file if one was created
-  there since.
+  there since. `maps` names the same file differently (see above).
+- `fd/N` of `/dev/null` or of a pty slave (`/dev/pts/N`) leads to the
+  device: open, write, `stat` and `access` through it reach the device,
+  and `O_CREAT` creates nothing. `fd/N` of a pty master reads
+  `/dev/ptmx`, but opening it reopens (or duplicates) that master, where
+  Linux would allocate a new pty pair.
 - A standard descriptor inherited from QNX with no recorded path, such as
   stdin redirected by the QNX shell, shows `anon_inode:[unknown]`.
 - QNX sockets of one family share an inode number, so `socket:[N]` can
@@ -385,7 +395,8 @@ descriptors never appear.
 - A magic `fd/N` in the middle of a path, as in
   `/proc/self/fd/<pipe>/x`, is `ENOENT` (Linux `ENOTDIR`).
 - A real `/dev/fd/N` path is untested: the test rootfs has no `/dev/fd`.
-- The terminal names are untested on a real terminal.
+- The terminal names are tested on a pty the test opens itself, not on a
+  real login terminal.
 
 Not yet present:
 
@@ -728,12 +739,8 @@ Limits of the Phase 3 part 4 calls (socket async I/O) and the libuv fixes:
 - **`F_SETFL` with only `O_ASYNC`** drops `O_NONBLOCK`, as the other
   `F_SETFL` flags that are not set do (Linux semantics: `F_SETFL` replaces the
   flags).
-- **`/proc` is limited to one link.** `readlink("/proc/self/exe")` and
-  `/proc/<own pid>/exe` return the absolute guest path of the running image
-  (after `execve`, the new image; for a `#!` script, the interpreter). Other
-  `/proc` entries stay unemulated, except `/proc/self/fd/N`. A binary started
-  directly on a host path outside the guest root (the `run_guest` mode) gets
-  `ENOENT`.
+- **`/proc` and `/sys`** are Linuxemu's own synthetic trees, described in
+  "Synthetic /proc and /sys" above.
 - **`fchmod` of a socket** returns `EOPNOTSUPP` with a diagnostic
   (`fchmod-socket`). Linux succeeds (it changes the socket inode's mode,
   which no path shows); QNX fails `EPERM` and can't do it, so Linuxemu refuses

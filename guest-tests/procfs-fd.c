@@ -18,6 +18,10 @@
  *       has it), stat gives the pipe,
  *       a deleted file reopens with its own offset, and a socket or an
  *       eventfd is ENXIO
+ *   20  fd/N of /dev/null and of a pty slave reaches the device: stat is
+ *       the character device, access, open + write (read back on the
+ *       master) and an O_CREAT open work and create nothing; fd/N of
+ *       the pty master reads /dev/ptmx and stats and opens as the master
  */
 #include <dirent.h>
 #include <errno.h>
@@ -121,6 +125,50 @@ struct worker {
     volatile unsigned long cycles;
 };
 
+/* Check 20 for one device fd: its link names device, and stat, access,
+   open + write and an O_CREAT open through the link all reach the device
+   (a character device with fd's inode), never a file in the rootfs.  With
+   a pty master (else -1), what the link's write sent reads back there. */
+static int same_device(int fd, const char *device, int master)
+{
+    struct stat want, got;
+    char path[64], byte;
+    const char *step = "fstat/readlink";
+    int copy, ok = 0;
+
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    if (fstat(fd, &want) != 0 || !S_ISCHR(want.st_mode) ||
+            !link_is(fd, device)) goto done;
+    step = "stat";
+    if (stat(path, &got) != 0 || !S_ISCHR(got.st_mode) ||
+            got.st_ino != want.st_ino || got.st_rdev != want.st_rdev)
+        goto done;
+    step = "access";
+    if (access(path, W_OK) != 0) goto done;
+    step = "open/write";
+    copy = open(path, O_WRONLY | O_NOCTTY);
+    if (copy < 0) goto done;
+    ok = write(copy, "z\n", 2) == 2 && fstat(copy, &got) == 0 &&
+        S_ISCHR(got.st_mode) && got.st_ino == want.st_ino;
+    close(copy);
+    if (!ok) goto done;
+    ok = 0;
+    step = "read back on the master";
+    if (master >= 0 && (read(master, &byte, 1) != 1 || byte != 'z'))
+        goto done;
+    step = "O_CREAT open";
+    copy = open(path, O_WRONLY | O_CREAT | O_NOCTTY, 0644);
+    if (copy < 0) goto done;
+    ok = fstat(copy, &got) == 0 && S_ISCHR(got.st_mode) &&
+        got.st_ino == want.st_ino;
+    close(copy);
+done:
+    if (!ok)
+        fprintf(stderr, "procfs-fd: %s (%s) via %s failed (errno %d)\n",
+            device, step, path, errno);
+    return ok;
+}
+
 static void *worker_main(void *argument)
 {
     struct worker *worker = argument;
@@ -150,7 +198,9 @@ int main(void)
     char file_path[] = "/tmp/procfs-fd-file", moved[] = "/tmp/procfs-fd-moved";
     const char *devfd_link = "/tmp/procfs-fd-devfd";
     int file, directory, pipe_fds[2], pair[2], event, epoll, timer, signals;
-    int notify, proc, null, copy, count, i, overlapped;
+    int notify, proc, null, copy, count, i, overlapped, master, slave;
+    char pty_name[64];
+    const char *name;
     struct stat status, again;
     struct rlimit limit;
     sigset_t mask;
@@ -375,5 +425,36 @@ int main(void)
     if (!expect_errno(open(path, O_RDWR), ENXIO)) fail(19);
     snprintf(path, sizeof(path), "/proc/self/fd/%d", event);
     if (!expect_errno(open(path, O_RDWR), ENXIO)) fail(19);
+
+    /* 20 */
+    if (!same_device(null, "/dev/null", -1)) fail(20);
+    master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0 ||
+            (name = ptsname(master)) == 0 ||
+            strncmp(name, "/dev/pts/", 9) != 0) {
+        fprintf(stderr, "procfs-fd: no pty pair (master %d)\n", master);
+        fail(20);
+    }
+    snprintf(pty_name, sizeof(pty_name), "%s", name);
+    slave = open(pty_name, O_RDWR | O_NOCTTY);
+    if (slave < 0)
+        fprintf(stderr, "procfs-fd: open %s failed\n", pty_name);
+    if (slave < 0 || !same_device(slave, pty_name, master)) fail(20);
+    /* The master's link is /dev/ptmx: stat and open act on the fd. */
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", master);
+    i = (int)readlink(path, text, sizeof(text) - 1);
+    text[i < 0 ? 0 : i] = '\0';
+    copy = -1;
+    if (strcmp(text, "/dev/ptmx") != 0 ||
+            stat(path, &status) != 0 || !S_ISCHR(status.st_mode) ||
+            (copy = open(path, O_RDWR | O_NOCTTY)) < 0 ||
+            fstat(copy, &status) != 0 || !S_ISCHR(status.st_mode)) {
+        fprintf(stderr, "procfs-fd: the pty master %s (-> %s) failed\n",
+            path, text);
+        fail(20);
+    }
+    close(copy);
+    close(slave);
+    close(master);
     return 0;
 }

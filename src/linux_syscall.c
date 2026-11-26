@@ -1418,6 +1418,11 @@ static int32_t linux_mmap2(ucontext_t *context)
     if (requested_length == 0 ||
         requested_length > SIZE_MAX - (host_page_size - 1u)) return -EINVAL;
     mapped_length = align_up(requested_length, host_page_size);
+    /* procfs has no mmap (Linux: ENODEV).  Refused before anything looks
+       at the descriptor's file (its host path is root + /proc/..., which
+       must never be consulted). */
+    if ((linux_flags & LINUX_MAP_ANONYMOUS) == 0 &&
+            procfs_fd((int)context->uc_mcontext.cpu.gpr[4])) return -ENODEV;
     if ((linux_flags & LINUX_MAP_FIXED) != 0) {
         if ((requested_address & (host_page_size - 1u)) != 0 ||
             !guest_memory_runtime_owned(requested_address, mapped_length))
@@ -1440,7 +1445,7 @@ static int32_t linux_mmap2(ucontext_t *context)
     if ((linux_flags & LINUX_MAP_ANONYMOUS) != 0) {
         host_descriptor = -1;
         offset = 0;
-    } else if (procfs_fd(host_descriptor)) return -ENODEV;
+    }
     /* Private file mappings that are executable or writable are read in
        with pread instead of mapped from the file: executable ones because
        of the code patching, writable ones because QNX's MAP_PRIVATE file
