@@ -10,10 +10,15 @@ and a nonzero exit status.
 import ctypes
 import mmap
 import os
+import signal
 import socket
 import sys
 import tempfile
 import threading
+
+# Watchdog, as the C fixtures' alarm (BerryCore timeout never fires): the
+# default SIGALRM action ends a hung run.
+signal.alarm(120)
 
 PAGE = mmap.PAGESIZE
 PID = os.getpid()

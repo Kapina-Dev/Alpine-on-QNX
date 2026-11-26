@@ -2050,5 +2050,5 @@ Local IP for part 4.
 **Gate:** the core was built from f472e84; this task adds only the test
 and the docs. On that core the full device regression gave
 `linuxemu_full_regression_failures=0`: all 18 suites ok, with the rootfs
-world and resolver restored. The corpus scored 10 of 11, the same apps as in part 1; Node still
-fails at start-up.
+world and resolver restored. The corpus scored 10 of 11, the same apps
+as in part 1; Node still fails at start-up.
