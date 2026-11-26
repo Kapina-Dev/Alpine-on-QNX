@@ -214,8 +214,8 @@ Other fields:
   `Not charging` otherwise; without external power it is `Discharging`.
   There is no `charge_now`, `charge_full`, `energy_*`, `capacity_level`,
   `time_to_empty_now`, `manufacturer`, `model_name` or `serial_number`.
-  Only the Discharging path has been seen on the device; the Charging
-  path is untested.
+  The Discharging and Charging paths have both been seen on the device
+  (fastfetch `Battery: 58% [Charging]`, 2026-11-26).
 - **USB charger:** `usb/type` is `USB_DCP` when QNX names the charger
   `USB DCP` (a dedicated wall charger), else `USB`. These are the Linux
   type values for a USB port: Linux uses `Mains` only for a separate AC or
@@ -227,11 +227,170 @@ Other fields:
 - **The device model** is the PPS `modelfullname`, ending in one NUL byte as
   in a device tree. A device without that key has no model file.
 
+### The process's own /proc (part 2)
+
+Phase 5 part 2 serves the calling process's own directory. Other
+processes' directories come in part 3.
+
+- `/proc/self` links to `<pid>`, and `/proc/thread-self` to
+  `<pid>/task/<tid>`. The `/proc` listing adds `self`, `thread-self` and
+  the caller's pid; nothing else.
+- `/proc/<pid>/` and each `task/<tid>/` hold `cmdline`, `comm`, `cwd`,
+  `environ`, `exe`, `fd/`, `maps`, `oom_score_adj`, `stat`, `statm` and
+  `status`. `/proc/<own tid>` resolves but isn't listed.
+- Modes: files 0444, `environ` 0400, `comm` and `oom_score_adj` 0644,
+  directories 0555, `fd/` 0500, links 0777, owned by the caller.
+- `execve("/proc/self/exe")` runs the guest image. From a script, the
+  link names the interpreter, not the script.
+- Python's self-inspection works: pid, `exe`, `cmdline`, `environ`,
+  `status`, `stat`, `statm`, `task/`, `comm`, `maps` and `fd/` agree with
+  `os` and `sys` (`guest-tests/procfs-python.py`). Python 3.14's thread
+  names, written through `/proc/self/task/<tid>/comm`, now take effect.
+- Verified on the Passport only. The QNX sources are standard and expected
+  to work on the Q20 Classic and Q5, but no run there has been made.
+
+**Thread ids.** `task/` lists the guest's thread ids: the main thread is
+`pid & 0x3fffffff`, and later threads count up from it. These are the
+same ids `gettid` returns. Linuxemu's own helper threads are not listed
+and not counted in `Threads` or `num_threads`. A number that is both one
+of the caller's tids and a real QNX pid resolves to the thread.
+
+**Memory figures.** `status`, `stat` and `statm` measure the whole host
+process, so they include Linuxemu's own core, libraries and helper
+threads:
+
+- `VmSize` (`stat` vsize, `statm` size) is the sum of QNX's mapping sizes
+  for the process, Linuxemu included. `maps`, by contrast, lists only the
+  guest's mappings.
+- `VmRSS` (`stat` rss, `statm` resident) is QNX's count of resident
+  pages. QNX makes anonymous memory resident when it is mapped, so an
+  untouched page already counts.
+- `RssAnon` is QNX's private memory figure.
+- `RssFile` is derived: `VmRSS` minus `RssAnon`, never below 0 (resident
+  and not private). `statm` shared is the same figure in pages.
+- `RssShmem` is 0. QNX gives no shared-memory figure.
+- `VmExe` and `statm` text come from the main program's executable
+  segments.
+
+**Fields shown as 0** (no QNX source, or never set by Linuxemu):
+
+- `status`: `Ngid`, `TracerPid`, `FDSize`, `VmPeak`, `VmLck`, `VmPin`,
+  `VmHWM`, `RssShmem`, `VmData`, `VmStk`, `VmLib`, `VmPTE`, `VmSwap`,
+  `CapInh`, `CapPrm`, `CapEff`, `CapBnd` (all-ones on real Linux),
+  `CapAmb`, `Seccomp`, `voluntary_ctxt_switches` and
+  `nonvoluntary_ctxt_switches`. `SigQ` is `N/0`: the count of pending
+  signals over a limit of 0, since QNX has no `RLIMIT_SIGPENDING`.
+- `stat`: `tty_nr`, `tpgid` (Linux shows -1 without a terminal), `flags`,
+  `minflt`, `cminflt`, `majflt`, `cmajflt`, `cutime`, `cstime`,
+  `itrealvalue`, `rsslim`, `kstkesp`, `kstkeip`, `signal`, `blocked`,
+  `sigignore`, `sigcatch`, `wchan`, `nswap`, `cnswap`, `exit_signal`,
+  `processor`, `rt_priority`, `policy`, `delayacct_blkio_ticks`,
+  `guest_time`, `cguest_time`, `start_data`, `end_data`, `start_brk` and
+  `exit_code`. The signal masks are real in `status`.
+- `statm`: `data`. `lib` and `dt` are 0 on Linux too.
+
+**Other per-process values:**
+
+- **State:** the calling thread is `R`. Other threads come from QNX:
+  running or ready is `R`, stopped `T`, dead `Z`, any blocked state `S`.
+  `D` never appears.
+- **CPU time:** `stat` utime is all of the process's CPU time (Linuxemu's
+  included), and stime is QNX's system time. For `task/<tid>/stat`, QNX
+  gives one figure per thread, reported as utime.
+- **Session:** guest `getsid` is `ENOSYS` in Linuxemu, but `stat`'s
+  session field is real: it comes from QNX's `getsid` for the host
+  process. `pgrp` comes from QNX's `getpgid`.
+- **`Cpus_allowed`** is the calling thread's affinity, even in another
+  thread's `status`.
+- **`status` `Name`** escapes `\n` and `\\` only. Linux 5.15 also
+  escapes `\t`, `\v`, `\f` and `\r`.
+- **`cmdline` and `environ`** are read from the guest's stack, so a
+  program that rewrites its `argv` (setproctitle) shows the new text, as
+  on Linux. The copy stops at the first unreadable page instead of
+  faulting. QNX may let it read a `PROT_NONE` page that Linux would stop
+  at. Linuxemu's own `LINUXEMU_*` variables never appear.
+- **`comm`** is the thread's name plus `\n`. A write stores the first 15
+  bytes exactly as written, so `echo x > comm` gives the name `x\n`, as on
+  Linux. `/proc/<pid>/comm` is the main thread's name.
+- **`oom_score_adj`** takes -1000..1000 (else `EINVAL`), is kept across
+  `fork` and `exec`, and has no effect on QNX. A negative value written by
+  a non-root process is `EACCES`, as on Linux without
+  `CAP_SYS_RESOURCE`.
+- **Inherited `/proc/<pid>` descriptors.** A descriptor opened on a
+  per-process file and then inherited by a `fork` child, or kept across
+  `exec`, shows a snapshot of the process that opened it. The snapshot is
+  taken when that process last generated the text. Linux shows live
+  data. Writes through such a descriptor fail with `ESRCH`. A directory
+  descriptor carried across `exec` lists only `.` and `..`.
+  `readlink /proc/$$/exe` from a child of the shell is `ENOENT`, because
+  only the caller's own pid is served until part 3.
+- **Other limits:**
+  - `d_type` is `DT_UNKNOWN` for every procfs entry, links included.
+  - `..` after a procfs link is resolved by name, not through the link.
+  - A rename with both names in `/proc` is `EXDEV`; Linux gives `EACCES`
+    or `EPERM`.
+
+**`maps`** lists the guest's own mappings in Linux's `show_map_vma`
+format. The core, its libraries and its shared memory never appear.
+
+- The name column is padded as a 32-bit kernel pads it, so names start in
+  column 50. Linuxemu reports `armv7l`, and a 64-bit kernel would put them
+  in column 74. Parsers that split on whitespace see no difference.
+- There are no `[vectors]`, `[sigpage]`, `[vdso]` or `[vvar]` lines,
+  because Linuxemu maps none of them into the guest. Unwinders that look
+  for `[vectors]` won't find it.
+- A shared anonymous mapping is named `/dev/zero (deleted)`, as on Linux,
+  but its device and inode are `00:00 0`. Linux shows its shmem device
+  and inode.
+- A file mapping is named by the guest path it was opened with.
+  `(deleted)` is added when that path no longer names the same file. So
+  a mapped file that was renamed shows its old path plus `(deleted)`,
+  where Linux shows the new path.
+- A file mapping with no recorded path (shared memory, memfd, a received
+  descriptor) has no name, but its device and inode are real.
+- `[heap]` follows Linux's rule on a non-randomised brk. musl's guard
+  page at the start of the heap is a second `---p` line labelled `[heap]`,
+  and the main program's bss can merge into the `[heap]` line.
+- Adjacent anonymous mappings with the same permissions always merge.
+  Linux keeps apart two that came from different `mmap` calls and were
+  both touched.
+- Stack pieces split by `mprotect` never merge again.
+- Many mappings make `maps` slower, never shorter: 1500 separate mappings
+  are listed in full. Each file in it costs one `stat` while the mapping
+  lock is held, so a slow file system stalls other threads' `mmap` for
+  that long.
+
+**`fd/`** lists the guest's open descriptors. Linuxemu's hidden
+descriptors never appear.
+
+- Targets follow Linux: a file's guest path, `/dev/pts/N` for a terminal,
+  `pipe:[inode]`, `socket:[inode]`, `anon_inode:[eventfd]`,
+  `[eventpoll]`, `[timerfd]`, `[signalfd]` and `anon_inode:inotify`.
+- `(deleted)` appears only when the file's link count is 0 (measured on
+  the qnx6 file system). A renamed file or directory shows the path it was
+  opened with, and opening its link follows that old path. That is
+  `ENOENT` if the old path is gone, or another file if one was created
+  there since.
+- A standard descriptor inherited from QNX with no recorded path, such as
+  stdin redirected by the QNX shell, shows `anon_inode:[unknown]`.
+- QNX sockets of one family share an inode number, so `socket:[N]` can
+  repeat.
+- Opening `fd/N` of a pipe or a deleted file reopens it. If QNX can't
+  reopen it, the result is a duplicate instead. For a pipe it always is
+  a duplicate, which shares flags such as `O_NONBLOCK` and the offset. A
+  pipe opened in the opposite direction, which Linux allows, is
+  `EACCES`.
+- Opening `fd/N` of a socket or an anon inode is `ENXIO`, as Linux does
+  for sockets.
+- A magic `fd/N` in the middle of a path, as in
+  `/proc/self/fd/<pipe>/x`, is `ENOENT` (Linux `ENOTDIR`).
+- A real `/dev/fd/N` path is untested: the test rootfs has no `/dev/fd`.
+- The terminal names are untested on a real terminal.
+
 Not yet present:
 
-- `/proc/self`, `/proc/<pid>` and every per-process file (parts 2 and
-  3). The earlier `/proc/self/exe` and `/proc/self/fd/N` links still work.
-  `ps`, `top` and `htop` don't work yet.
+- Other processes' `/proc/<pid>` directories (part 3). `ps`, `top` and
+  `htop` don't work yet.
 - `/proc/net` (part 4). fastfetch's Local IP line still fails, in
   `getifaddrs`.
 

@@ -1991,3 +1991,64 @@ sshd.vmstat.anon_rsv=0x51 (324.000kB)
 sshd.mappings.lines=936 paddr_nonzero=936 resident_kb=3744
 pidin (plain): sshd MEMORY 324k; start time Nov 24 12:46
 ```
+
+## 2026-11-26 — Phase 5 part 2 gate: Python self-inspection, fastfetch (Passport, devuser)
+
+**Python gate.** `guest-tests/procfs-python.py` is run by
+`scripts/run-procfs-smoke.sh` with the pinned python3 3.14.7, which is
+installed into the test rootfs for the run and removed afterwards. It
+checks the process's own `/proc` against what Python knows:
+
+- `/proc/self` and the `/proc` listing against `os.getpid()`;
+- `exe` against the real path of `sys.executable`;
+- `cmdline` against `sys.argv`, and `environ` against `os.environb`;
+- `status` (key order and ids), `stat` (52 fields) and `statm`;
+- `task/` while a second thread runs, and a write to `comm`;
+- the `maps` line for an `mmap` it made: start, end, perms, offset, dev,
+  inode and name; then `(deleted)` after unlink, and no line after
+  close;
+- `fd/` against the fds it opened (a file, a pipe and a socket), and a
+  pipe reopened through `fd/N`.
+
+All ten checks pass on the part 2 core. The pre-phase core fails the first
+check (`FileNotFoundError: '/proc/self'`).
+
+Found while writing it:
+- **Python's anonymous `mmap` is `MAP_SHARED`.** So its line is
+  `rw-s 00000000 00:00 0 /dev/zero (deleted)`, which is the Linux name.
+  On Linux the dev and inode would be the shmem ones. The test checks
+  this line, and a `MAP_PRIVATE` mapping separately.
+- **Python 3.14 thread names now take effect.** Python names each OS
+  thread after its `threading.Thread` name through musl's
+  `pthread_setname_np`, which writes `/proc/self/task/<tid>/comm`. A
+  thread started as `procfs-worker` shows as `procfs-worker` in `task/`.
+- `/proc/self/exe` for `/usr/bin/python3` is `/usr/bin/python3.14`, the
+  resolved link, as on Linux.
+
+**fastfetch** (installed rootfs, `fastfetch --pipe --show-errors`): the
+output is identical on the pre-phase core and the part 2 core. No module
+changed, and nothing new appears. Battery showed `58% [Charging]`, the
+first time the Charging path has been seen; the part 1 gate saw only
+Discharging.
+
+```
+Host: BlackBerry Passport
+Kernel: Linux 5.15.0-linuxemu
+Terminal: Couldn't detect terminal
+CPU: QCT Krait (MP) (4) @ 2.27 GHz
+Memory: 1.70 GiB / 3.00 GiB (57%)
+Swap: Unused
+Disk (/): 5.81 GiB / 27.87 GiB (21%) - qnx6
+Local IP: getifaddrs(&ifAddrStruct) failed
+Battery: 58% [Charging]
+Power Adapter: No power adapters found
+```
+
+Terminal still waits for part 3 (other processes' `/proc/<pid>`), and
+Local IP for part 4.
+
+**Gate:** the core was built from f472e84; this task adds only the test
+and the docs. On that core the full device regression gave
+`linuxemu_full_regression_failures=0`: all 18 suites ok, with the rootfs
+world and resolver restored. The corpus scored 10 of 11, the same apps as in part 1; Node still
+fails at start-up.
