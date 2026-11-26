@@ -228,8 +228,8 @@ static int procfs_host_errno(int linux_error)
 /* Follows the first procfs symlink among the components of resolved (a
    normalised path into /proc or /sys).  1: a link was taken and next holds
    the normalised path to walk again (target, then the rest); 0: resolved
-   has no link in it, or stops at a missing node (whose procfs call then
-   reports it); -1 with errno for a link that can't be followed (exe of an
+   has no link in it, stops at a missing node (whose procfs call then
+   reports it), or ends at an fd/N link open reopens from the fd; -1 with errno for a link that can't be followed (exe of an
    image with no path). */
 static int follow_procfs_link(const char *resolved, char *next, size_t size)
 {
@@ -254,6 +254,10 @@ static int follow_procfs_link(const char *resolved, char *next, size_t size)
         length = linux_procfs_symlink_target(prefix, target, sizeof(target));
         if (length >= 0) {
             const char *slash = strrchr(prefix, '/');
+            /* A last fd/N whose target text doesn't lead back to its
+               object (a pipe, a deleted file, a socket) stays the leaf:
+               open and stat act on the fd (linux_procfs_magic_fd). */
+            if (end == 0 && linux_procfs_magic_fd(prefix) >= 0) break;
             /* A relative target is relative to the link's directory. */
             if (target[0] == '/')
                 length = snprintf(combined, sizeof(combined), "%s%s",
@@ -500,12 +504,43 @@ int guest_path_resolve_at(const char *host_directory, const char *path,
     return refuse_synthetic(result, synthetic, host_path, allow_missing_leaf);
 }
 
+/* The inverse of resolve_guest_device: the guest name of a host device
+   path it maps (/dev/null, /dev/ttypN as /dev/pts/N).  1 with output
+   written, 0 for any other path, -1 with errno. */
+static int guest_device_from_host(const char *host_path, char *output,
+    size_t size)
+{
+    char probe[32];
+    const char *guest = 0;
+    int length;
+
+    if (strcmp(host_path, "/dev/null") == 0) guest = "/dev/null";
+    else if (strncmp(host_path, "/dev/ttyp", 9) == 0 &&
+            snprintf(probe, sizeof(probe), "/dev/pts/%s", host_path + 9) <
+                (int)sizeof(probe)) {
+        char check[PATH_MAX];
+        /* Only a name resolve_guest_device maps back to this path. */
+        if (resolve_guest_device(probe, check, sizeof(check)) == 1 &&
+                strcmp(check, host_path) == 0)
+            guest = probe;
+    }
+    if (guest == 0) return 0;
+    length = snprintf(output, size, "%s", guest);
+    if (length < 0 || (size_t)length >= size) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 1;
+}
+
 int guest_path_from_host(const char *host_path, char *output, size_t size)
 {
     char resolved[PATH_MAX];
     const char *guest;
     size_t root_length = strlen(root_path);
+    int device = guest_device_from_host(host_path, output, size);
 
+    if (device != 0) return device > 0 ? 0 : -1;
     if (root_path[0] == '\0') {
         errno = ENOENT;
         return -1;

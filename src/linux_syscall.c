@@ -209,6 +209,7 @@
 #define LINUX_AT_SYMLINK_FOLLOW 0x400u
 #define LINUX_O_CREAT 0x00000040u
 #define LINUX_O_EXCL 0x00000080u
+#define LINUX_O_DIRECTORY 0x00004000u
 #define LINUX_O_NOFOLLOW 0x00008000u
 #define LINUX_O_NONBLOCK 0x00000800u
 #define LINUX_O_CLOEXEC 0x00080000u
@@ -487,6 +488,57 @@ static int procfs_directory_fd(int fd)
         S_ISDIR(status.st_mode);
 }
 
+/* open() of an fd/N link whose text doesn't lead back to its object
+   (linux_procfs_magic_fd).  Linux opens the object again: a new open file
+   description, with its own offset and flags.  QNX openfd does that for a
+   file; for a pipe it answers with a new, empty pipe (measured), so a
+   result that isn't the same object falls back to a dup of fd, which
+   shares the description and so must not widen its access mode. */
+static int32_t linux_reopen_fd(int fd, uint32_t flags, int host_flags)
+{
+    struct stat64 before, after;
+    char host_path[PATH_MAX];
+    int copy, status;
+    int keep = O_ACCMODE | O_APPEND | O_NONBLOCK | O_LARGEFILE | O_TRUNC;
+    enum procfs_fd_link kind = linux_procfs_fd_link_class(fd);
+
+    if (kind == PROCFS_FD_NXIO) return -ENXIO;
+    if (fstat64(fd, &before) != 0) return linux_host_result(-1);
+    if ((flags & LINUX_O_DIRECTORY) != 0 && !S_ISDIR(before.st_mode))
+        return -ENOTDIR;
+    copy = openfd(fd, host_flags & keep);
+    if (copy >= 0 && (fstat64(copy, &after) != 0 ||
+            after.st_dev != before.st_dev || after.st_ino != before.st_ino)) {
+        close(copy);
+        copy = -1;
+    }
+    if (copy < 0) {
+        status = fcntl(fd, F_GETFL);
+        if (status < 0) return linux_host_result(-1);
+        if ((status & O_ACCMODE) != O_RDWR &&
+                (status & O_ACCMODE) != (host_flags & O_ACCMODE))
+            return -EACCES;
+        copy = fcntl(fd, F_DUPFD, 0);
+    }
+    copy = guest_fd_admit(copy);
+    if (copy < 0) return linux_host_result(-1);
+    if (fcntl(copy, F_SETFD,
+            (flags & LINUX_O_CLOEXEC) != 0 ? FD_CLOEXEC : 0) < 0) {
+        int saved_errno = errno;
+        close(copy);
+        errno = saved_errno;
+        return linux_host_result(-1);
+    }
+    /* The record a dup would carry; a path record gets its own object, as
+       the new description has its own directory position. */
+    if (guest_fd_type_of(fd) == GUEST_FD_PATH) {
+        if (guest_fd_path(fd, host_path, sizeof(host_path)) != 0 ||
+                guest_fd_record_path(copy, host_path) != 0)
+            guest_fd_clear(copy);
+    } else (void)guest_fd_duplicate(fd, copy);
+    return copy;
+}
+
 static int32_t linux_open_path(int directory_fd, const char *guest_path,
     uint32_t flags, uint32_t mode)
 {
@@ -494,16 +546,20 @@ static int32_t linux_open_path(int directory_fd, const char *guest_path,
     int host_flags;
     int fd;
     int synthetic;
+    int nofollow;
 
     /* O_PATH: QNX has no such descriptor, so only the synthetic tree (whose
        descriptors never touch a host file) accepts it; anything else stays
-       EINVAL, as before. */
+       EINVAL, as before.  So does an fd/N reached through its object (a
+       pipe, a deleted file). */
     if ((flags & LINUX_O_PATH) != 0) {
         char guest[PATH_MAX];
         if (lookup_at(directory_fd, guest_path, 0,
                 (flags & LINUX_O_NOFOLLOW) != 0, host_path,
                 sizeof(host_path), &synthetic) != 0 || !synthetic ||
-                synthetic_guest(host_path, guest, sizeof(guest)) != 0)
+                synthetic_guest(host_path, guest, sizeof(guest)) != 0 ||
+                ((flags & LINUX_O_NOFOLLOW) == 0 &&
+                    linux_procfs_magic_fd(guest) >= 0))
             return -EINVAL;
         return linux_procfs_open(guest, flags, 0);
     }
@@ -531,17 +587,22 @@ static int32_t linux_open_path(int directory_fd, const char *guest_path,
         }
         return -(int32_t)linux_errno_number(saved_errno);
     }
+    nofollow = (flags & LINUX_O_NOFOLLOW) != 0 ||
+        (flags & (LINUX_O_CREAT | LINUX_O_EXCL)) ==
+            (LINUX_O_CREAT | LINUX_O_EXCL);
     if (lookup_at(directory_fd, guest_path, (host_flags & O_CREAT) != 0,
-            (flags & LINUX_O_NOFOLLOW) != 0 ||
-            (flags & (LINUX_O_CREAT | LINUX_O_EXCL)) ==
-                (LINUX_O_CREAT | LINUX_O_EXCL), host_path,
-            sizeof(host_path), &synthetic) != 0)
+            nofollow, host_path, sizeof(host_path), &synthetic) != 0)
         return -(int32_t)linux_errno_number(errno);
     if (synthetic) {
         char guest[PATH_MAX];
         int32_t status = synthetic_guest(host_path, guest, sizeof(guest));
-        return status != 0 ? status :
-            linux_procfs_open(guest, flags, host_flags);
+        int magic;
+        if (status != 0) return status;
+        /* The walk stopped at an fd/N it didn't follow (it followed the
+           leaf unless O_NOFOLLOW or O_CREAT|O_EXCL). */
+        if (!nofollow && (magic = linux_procfs_magic_fd(guest)) >= 0)
+            return linux_reopen_fd(magic, flags, host_flags);
+        return linux_procfs_open(guest, flags, host_flags);
     }
     fd = guest_fd_admit(open(host_path, host_flags, (mode_t)(mode & 07777u)));
     if (fd >= 0 && guest_fd_record_path(fd, host_path) != 0)
@@ -584,7 +645,13 @@ int32_t linux_host_stat_at(int directory_fd, const char *guest_path,
         return -(int32_t)linux_errno_number(errno);
     if (synthetic) {
         int32_t status = synthetic_guest(host_path, guest, sizeof(guest));
-        return status != 0 ? status : linux_procfs_stat(guest, out);
+        int magic;
+        if (status != 0) return status;
+        /* A followed fd/N the walk left as the leaf: its object's stat. */
+        if (follow && (magic = linux_procfs_magic_fd(guest)) >= 0)
+            return fstat64(magic, out) != 0 ?
+                -(int32_t)linux_errno_number(errno) : 0;
+        return linux_procfs_stat(guest, out);
     }
     result = follow ? stat64(host_path, out) : lstat64(host_path, out);
     if (result != 0) return -(int32_t)linux_errno_number(errno);

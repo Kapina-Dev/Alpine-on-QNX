@@ -725,29 +725,38 @@ static int generate_link_exe(struct procfs_buffer *b)
     return procfs_printf(b, "%s", image);
 }
 
+/* An open file or directory with no name left (QNX reports st_nlink 0
+   once the last one is unlinked or removed). */
+static int fd_deleted(const struct stat64 *status)
+{
+    return (S_ISREG(status->st_mode) || S_ISDIR(status->st_mode)) &&
+        status->st_nlink == 0;
+}
+
 /* fd/N: where descriptor procfs_fd_number() points (Linux proc_fd_link).
-   A file or directory shows its guest path, with " (deleted)" once that
-   path no longer names the same inode; a terminal /dev/pts/N; the rest the
+   A file or directory shows its guest path, with " (deleted)" once it has
+   no name left.  A renamed one keeps the path it was opened by: Linuxemu
+   can't learn the new name.  A terminal shows /dev/pts/N; the rest the
    names Linux gives anon inodes, pipes and sockets. */
 static int append_fd_path(struct procfs_buffer *b, int fd, int type)
 {
     char host[PATH_MAX], guest[PATH_MAX];
-    struct stat64 open_status, path_status;
+    struct stat64 status;
     const char *root = guest_path_root();
     size_t root_length = strlen(root);
     int deleted = 0;
 
     if (guest_fd_path(fd, host, sizeof(host)) != 0) return -ENOENT;
     if (type == GUEST_FD_PATH) {
-        if (fstat64(fd, &open_status) != 0) return -ENOENT;
-        deleted = stat64(host, &path_status) != 0 ||
-            path_status.st_dev != open_status.st_dev ||
-            path_status.st_ino != open_status.st_ino;
+        if (fstat64(fd, &status) != 0) return -ENOENT;
+        deleted = fd_deleted(&status);
     }
+    /* A host device first, then the path under the root. */
     if (!deleted && type == GUEST_FD_PATH &&
             guest_path_from_host(host, guest, sizeof(guest)) == 0)
         return procfs_printf(b, "%s", guest);
-    /* Unlinked, or a procfs path: the recorded path minus the root. */
+    /* Unlinked, renamed away, or a procfs path: the recorded path minus
+       the root. */
     if (strncmp(host, root, root_length) != 0 ||
             (host[root_length] != '\0' && host[root_length] != '/'))
         return -ENOENT;
@@ -802,6 +811,22 @@ static int generate_link_fd(struct procfs_buffer *b)
     }
     if (type == GUEST_FD_PATH) return append_fd_path(b, fd, type);
     return procfs_printf(b, "anon_inode:[unknown]");
+}
+
+/* Whether generate_link_fd's text leads back to the object (linux_procfs.h).
+   A closed fd follows, so the walk reports ENOENT as before. */
+enum procfs_fd_link linux_procfs_fd_link_class(int fd)
+{
+    struct stat64 status;
+    int type = guest_fd_type_of(fd);
+
+    if (type == GUEST_FD_PROCFS) return PROCFS_FD_FOLLOW;
+    if (type != 0 && type != GUEST_FD_PATH) return PROCFS_FD_NXIO;
+    if (fstat64(fd, &status) != 0) return PROCFS_FD_FOLLOW;
+    if (S_ISSOCK(status.st_mode)) return PROCFS_FD_NXIO;
+    if (isatty(fd)) return PROCFS_FD_FOLLOW;
+    if (type == GUEST_FD_PATH && !fd_deleted(&status)) return PROCFS_FD_FOLLOW;
+    return PROCFS_FD_REOPEN;
 }
 
 static int generate_link_cwd(struct procfs_buffer *b)

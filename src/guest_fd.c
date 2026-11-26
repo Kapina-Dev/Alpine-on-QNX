@@ -312,15 +312,17 @@ int guest_fd_type_of(int fd)
     return type;
 }
 
-void guest_fd_for_each_open(void (*visit)(int fd, enum guest_fd_type type,
-    void *context), void *context)
+int guest_fd_for_each_open(int (*visit)(int fd, void *context),
+    void *context)
 {
-    int fd, limit = guest_fd_hidden_base();
+    int fd, result, limit = guest_fd_hidden_base();
     if (limit > GUEST_FD_SLOTS) limit = GUEST_FD_SLOTS;
     for (fd = 0; fd < limit; ++fd) {
         if (fcntl(fd, F_GETFD) == -1) continue;
-        visit(fd, (enum guest_fd_type)guest_fd_type_of(fd), context);
+        result = visit(fd, context);
+        if (result != 0) return result;
     }
+    return 0;
 }
 
 int guest_fd_path(int fd, char *host_path, size_t size)

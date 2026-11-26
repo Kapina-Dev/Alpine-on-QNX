@@ -203,8 +203,9 @@ int guest_path_getcwd(char *buffer, size_t size);
 int guest_path_readlink(const char *path, char *buffer, size_t size);
 int guest_path_chdir(const char *path);
 int guest_path_fchdir(const char *host_path);
-/* The guest path of a host file under the root (symlinks resolved), or -1
-   with ENOENT when it lies outside the root. */
+/* The guest path of a host file under the root (symlinks resolved), or of
+   a host device the guest names (/dev/null; /dev/ttypN as /dev/pts/N), or
+   -1 with ENOENT when it lies outside the root. */
 int guest_path_from_host(const char *host_path, char *output, size_t size);
 const char *guest_path_root(void);
 const char *guest_path_cwd(void);

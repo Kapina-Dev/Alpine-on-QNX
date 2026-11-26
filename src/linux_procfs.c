@@ -159,8 +159,8 @@ static int parse_number(const char **path, uint32_t *value)
     return 1;
 }
 
-/* Binds a looked-up number to placeholder kind ('u', 'p' or 't'): 0 when
-   no node has it.  %p takes the pid or any of the caller's guest tids; a
+/* Binds a looked-up number to placeholder kind ('u', 'p', 't' or 'd'): 0
+   when no node has it.  %d takes an open fd below the hidden base.  %p takes the pid or any of the caller's guest tids; a
    number that is both one of self's tids and some QNX pid is self's tid
    (Phase 6 removes the overlap). */
 static int bind_lookup(char kind, uint32_t value, struct row_context *context)
@@ -265,8 +265,11 @@ static const struct procfs_file *file_row(const char *guest_path)
 
 /* Expanding the rows below a directory, for a listing: each placeholder
    past the directory takes its listed values (%u each CPU, %p the pid
-   only, %t each guest tid), and visit sees each complete path whose row is
-   present.  A nonzero visit result stops the expansion and is kept. */
+   only, %t each guest tid, %d each open fd), and visit sees each complete
+   path whose row is present.  A nonzero visit result stops the expansion
+   and is kept.  A %d deeper than the listed directory's children isn't
+   enumerated: its fd/ directory always exists, so visit sees that
+   directory's path instead. */
 typedef int (*expansion_visitor)(const char *path, void *context);
 
 struct expansion {
@@ -275,6 +278,7 @@ struct expansion {
     expansion_visitor visit;
     void *context;
     int result;
+    size_t directory_length;
     char text[PATH_MAX];
 };
 
@@ -312,13 +316,12 @@ struct fd_step {
     const char *rest;
 };
 
-static void expand_fd(int fd, enum guest_fd_type type, void *argument)
+static int expand_fd(int fd, void *argument)
 {
     struct fd_step *step = argument;
-    (void)type;
-    if (step->e->result != 0) return;
     step->e->bound.fd = fd;
     expand_number(step->e, step->used, step->rest, (uint32_t)fd);
+    return step->e->result;
 }
 
 /* e->text[0..used) is expanded; rest is the pattern still to expand. */
@@ -346,6 +349,13 @@ static void expand(struct expansion *e, size_t used, const char *rest)
         }
     } else if (mark[1] == 'd') {
         struct fd_step step;
+        /* e->text ends in "fd/".  Deeper than the listed directory's
+           children, that always-present fd/ stands for the row. */
+        if (used - 1 > e->directory_length) {
+            e->text[used - 1] = '\0';
+            e->result = e->visit(e->text, e->context);
+            return;
+        }
         step.e = e;
         step.used = used;
         step.rest = mark + 2;
@@ -375,6 +385,7 @@ static int for_each_below(const char *directory, expansion_visitor visit,
     e.visit = visit;
     e.context = context;
     e.result = 0;
+    e.directory_length = length;
     for (i = 0; i != procfs_file_count && e.result == 0; ++i) {
         const char *rest;
         e.file = &procfs_files[i];
@@ -408,11 +419,29 @@ static int found_visit(const char *path, void *context)
     return 1;
 }
 
+/* Per-process directories that exist with nothing below them: fd/ with
+   no open fd, as on Linux.  The listing shows them through their %d rows
+   (expand). */
+static const char *const always_patterns[] = {
+    "/proc/%p/fd", "/proc/%p/task/%t/fd",
+};
+
+static int always_pattern(const char *guest_path)
+{
+    struct row_context context;
+    size_t i;
+    for (i = 0; i != sizeof(always_patterns) / sizeof(always_patterns[0]);
+            ++i)
+        if (pattern_match(always_patterns[i], guest_path, 1, &context) != 0)
+            return 1;
+    return 0;
+}
+
 /* A proper prefix, ending at a '/', of the path of a node that exists now,
    or an always-present directory. */
 static int directory_of_files(const char *guest_path)
 {
-    if (always_directory(guest_path)) return 1;
+    if (always_directory(guest_path) || always_pattern(guest_path)) return 1;
     return for_each_below(guest_path, found_visit, 0);
 }
 
@@ -509,6 +538,21 @@ int linux_procfs_symlink_target(const char *guest_path, char *out,
     }
     free(buffer.data);
     return (int)result;
+}
+
+int linux_procfs_magic_fd(const char *guest_path)
+{
+    struct row_context context;
+    const struct procfs_file *file;
+    int fd = -1;
+
+    procfs_scope_enter();
+    file = find_file_context(guest_path, &context);
+    if (file != 0 && file->kind == PROCFS_SYMLINK && context.fd >= 0 &&
+            linux_procfs_fd_link_class(context.fd) != PROCFS_FD_FOLLOW)
+        fd = context.fd;
+    procfs_scope_leave();
+    return fd;
 }
 
 /* /proc/<n> and below: the caller's own nodes. */

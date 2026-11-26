@@ -157,11 +157,12 @@ int guest_fd_path(int fd, char *host_path, size_t size);
    number is native or closed. */
 int guest_fd_type_of(int fd);
 /* Calls visit for each open guest number below the hidden base, in
-   ascending order, with its object type (0 = native).  Probes with
-   fcntl(F_GETFD); no lock is held across visit, so a number may close
-   meanwhile. */
-void guest_fd_for_each_open(void (*visit)(int fd, enum guest_fd_type type,
-    void *context), void *context);
+   ascending order, until a visit returns nonzero; that result, or 0.
+   Probes with fcntl(F_GETFD); no lock is held across visit, so a number
+   may close meanwhile.  guest_fd_type_of gives a number's type where it is
+   needed. */
+int guest_fd_for_each_open(int (*visit)(int fd, void *context),
+    void *context);
 /* In linux_procfs.c: root + the guest path of a GUEST_FD_PROCFS object.
    0, or -1 with errno ENAMETOOLONG. */
 int linux_procfs_object_host_path(struct guest_fd_object *object,

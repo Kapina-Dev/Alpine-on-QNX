@@ -93,6 +93,18 @@ int linux_procfs_symlink_target(const char *guest_path, char *out,
     size_t size);
 int32_t linux_procfs_statfs(const char *guest_path, size_t guest_size,
     void *out);
+/* fd/N is a magic link on Linux: following it reaches the open object,
+   whatever its target text says.  Linuxemu follows the text where it names
+   the object (a live file or directory, a terminal, a procfs node); the
+   rest is reopened from the fd itself (a pipe, a deleted file, a file with
+   no recorded path), and sockets and anon inodes can't be opened (ENXIO,
+   as on Linux).  In linux_procfs_system.c. */
+enum procfs_fd_link { PROCFS_FD_FOLLOW, PROCFS_FD_REOPEN, PROCFS_FD_NXIO };
+enum procfs_fd_link linux_procfs_fd_link_class(int fd);
+/* The fd number guest_path's fd/N row names when that link isn't followed
+   by its text (class other than PROCFS_FD_FOLLOW), else -1.  The path
+   walk stops at such a leaf; open and stat then act on the fd. */
+int linux_procfs_magic_fd(const char *guest_path);
 int linux_procfs_is_directory(const char *guest_path); /* 1/0 */
 /* Entries of a directory: ".", "..", then each distinct child name in
    table order.  *names is one malloc'd block of NUL-separated names.
