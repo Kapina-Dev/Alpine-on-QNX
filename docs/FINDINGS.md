@@ -2052,3 +2052,48 @@ and the docs. On that core the full device regression gave
 `linuxemu_full_regression_failures=0`: all 18 suites ok, with the rootfs
 world and resolver restored. The corpus scored 10 of 11, the same apps
 as in part 1; Node still fails at start-up.
+
+## 2026-11-27 — Phase 5 part 3 probe: thread names, QNX argv, the scan (Passport, devuser)
+
+`native-probes/phase5-others-probe.c` (build: `scripts/build-native-probes.sh`),
+run as devuser on the Passport (battery 76%). `--threads PID` prints one
+`tid=N name=<name>` line per QNX thread.
+
+**Thread names (works across processes):**
+- `debug_thread_t` (`DCMD_PROC_TIDSTATUS`) has no name field in the SDK
+  header. The working method is `devctl(fd, DCMD_PROC_THREADCTL, ...)` on
+  `/proc/<pid>/as` with `procfs_threadctl.cmd = _NTO_TCTL_NAME` and
+  `data` holding a `struct _thread_name` with `new_name_len = -1` and
+  `name_buf_len = _NTO_THREAD_NAME_MAX + 1`; the name comes back in
+  `name_buf`.
+- **`_NTO_THREAD_NAME_MAX` = 100.** A second instance, run as
+  `--threads <pid of the first>`, read the main thread's 35-byte name, the 15-byte
+  `abcdefghijklmno` and the 26-byte `linuxemu-internal-signalfd`, so the
+  26-byte name survives whole.
+- A 35-byte name set with `pthread_setname_np` was accepted and read back
+  whole. An unnamed thread reads as an empty string.
+- `pthread_setname_np` on another thread's `pthread_t` in the same process
+  works (`set-by-pthread` read back). Naming through THREADCTL on the
+  read-only `as` fd fails with EBADF (it would need an `O_RDWR` open,
+  which we do not need).
+
+**QNX `/proc/<child>/cmdline`:** for argv `x`, `a b`, ``, `tab\there` and
+one 4096-byte argument it returns the whole argv, NUL-separated, with a
+trailing NUL: 4193 bytes (arg lengths 79 (the path), 1, 3, 0, 8, 4096), the
+same as the expected untruncated length. The empty argument is kept (two
+adjacent NULs) and the tab is literal. No truncation was seen up to 4 KiB.
+`exefile` is the path with one trailing NUL, no newline (80 bytes for a
+79-byte path).
+
+**The scan:** walking `/proc` and opening `/proc/<pid>/as` once per pid gave
+251 directory entries, 241 numeric pids, 8 readable (devuser's own), in
+96 ms and 97 ms on two runs.
+
+**Tools:** `pidin -p <own pid> fds` works as devuser and prints a header
+(`pid name`), the process line, then one line per fd (fd,
+mode, path or `(pipe)`; a final `0s` line with no path): 7 lines for
+a probe with fds 0 to 3.
+
+**Installed rootfs packages** (`apk info -e procps-ng tmux htop`, through the
+dev core): `tmux` (3.7c-r0) and `htop` (3.5.3-r0) are installed;
+`procps-ng` is not (exit 1).
