@@ -26,6 +26,9 @@
  *       /proc/self/status and stat, 500 fd listings equal the fixture's
  *       set, and each of 50 forked children holds only fds the parent
  *       held (a stray one is a race; run it several times)
+ *   23  fork while another thread loops lseek + getdents64 on one /proc
+ *       directory fd: the child's getdents64 on that fd must not hang
+ *       (a regression guard for position_lock; not RED before it existed)
  *   22  maps under mmap/munmap churn in another thread: every line parses
  *       and nothing hangs
  */
@@ -220,6 +223,7 @@ static void *reader_main(void *argument)
 
 /* Check 22: map and unmap a file, over and over. */
 static volatile int churn_done;
+static volatile int churn_maps;
 static int churn_file;
 
 static void *churn_main(void *argument)
@@ -228,7 +232,10 @@ static void *churn_main(void *argument)
     (void)argument;
     for (i = 0; i != 2000; ++i) {
         void *at = mmap(0, 8192, PROT_READ, MAP_SHARED, churn_file, 0);
-        if (at != MAP_FAILED) munmap(at, 8192);
+        if (at != MAP_FAILED) {
+            ++churn_maps;
+            munmap(at, 8192);
+        }
     }
     churn_done = 1;
     return 0;
@@ -276,6 +283,16 @@ static void stray_fd_check(void)
                         fprintf(stderr, "procfs-fd: child holds fd %d\n", j);
                         _exit(1);
                     }
+                /* The child's procfs works: it opens its own host fds (the
+                   transient lock was write-held across the fork). */
+                {
+                    char text[256];
+                    int fd = open("/proc/self/status", O_RDONLY);
+                    if (fd < 0 || read(fd, text, sizeof(text)) <= 0)
+                        _exit(2);
+                    close(fd);
+                    if (list_fds("/proc/self/fd", now) < 0) _exit(3);
+                }
                 _exit(0);
             }
             ++forked;
@@ -294,6 +311,53 @@ static void stray_fd_check(void)
     if (forked != 50) fail(21);
 }
 
+static volatile int walker_stop;
+static int walker_fd;
+
+static void *walker_main(void *argument)
+{
+    char buffer[2048];
+    (void)argument;
+    while (!walker_stop) {
+        lseek(walker_fd, 0, SEEK_SET);
+        syscall(SYS_getdents64, walker_fd, buffer, sizeof(buffer));
+    }
+    return 0;
+}
+
+static void position_lock_check(void)
+{
+    pthread_t thread;
+    int i, status;
+
+    walker_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+    if (walker_fd < 0) fail(23);
+    walker_stop = 0;
+    if (pthread_create(&thread, 0, walker_main, 0) != 0) fail(23);
+    for (i = 0; i != 30; ++i) {
+        pid_t child = fork();
+        if (child < 0) fail(23);
+        if (child == 0) {
+            char buffer[2048];
+            alarm(10);
+            if (lseek(walker_fd, 0, SEEK_SET) != 0 ||
+                    syscall(SYS_getdents64, walker_fd, buffer,
+                        sizeof(buffer)) < 0)
+                _exit(1);
+            _exit(0);
+        }
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+                WEXITSTATUS(status) != 0) {
+            walker_stop = 1;
+            pthread_join(thread, 0);
+            fail(23);
+        }
+    }
+    walker_stop = 1;
+    pthread_join(thread, 0);
+    close(walker_fd);
+}
+
 static void maps_churn_check(void)
 {
     char name[] = "/tmp/procfs-churn-XXXXXX";
@@ -305,6 +369,7 @@ static void maps_churn_check(void)
     if (churn_file < 0 || ftruncate(churn_file, 8192) != 0) fail(22);
     unlink(name);
     churn_done = 0;
+    churn_maps = 0;
     if (pthread_create(&thread, 0, churn_main, 0) != 0) fail(22);
     for (i = 0; i != 200; ++i) {
         FILE *maps = fopen("/proc/self/maps", "r");
@@ -323,6 +388,7 @@ static void maps_churn_check(void)
     }
     pthread_join(thread, 0);
     close(churn_file);
+    if (churn_maps == 0) fail(22);
     fprintf(stderr, "procfs-fd: %d maps lines, churn %s\n", lines,
         churn_done ? "finished" : "cut short");
 }
@@ -599,5 +665,7 @@ int main(void)
     stray_fd_check();
     alarm(20);
     maps_churn_check();
+    alarm(20);
+    position_lock_check();
     return 0;
 }

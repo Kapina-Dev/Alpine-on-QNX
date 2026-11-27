@@ -901,13 +901,19 @@ int guest_fd_initialize(void)
 
 void guest_fd_after_fork(void)
 {
+    /* Fresh copies, not pthread_*_init: in the child transient_lock is
+       write-held (fork held it) and table_lock or a position_lock may be
+       held by a thread that is gone, and an init of an in-use object is
+       allowed to fail with EBUSY (guest_memory_after_fork does the same). */
+    pthread_mutex_t fresh_mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_rwlock_t fresh_rwlock = PTHREAD_RWLOCK_INITIALIZER;
     int fd;
-    pthread_mutex_init(&table_lock, 0);
-    pthread_rwlock_init(&transient_lock, 0);
+    table_lock = fresh_mutex;
+    transient_lock = fresh_rwlock;
     /* The child is single-threaded: a position_lock another thread held at
        fork has no owner here, and the next getdents or seek would hang. */
     for (fd = 0; fd < GUEST_FD_SLOTS; ++fd)
-        if (slots[fd] != 0) pthread_mutex_init(&slots[fd]->position_lock, 0);
+        if (slots[fd] != 0) slots[fd]->position_lock = fresh_mutex;
 }
 
 int guest_fd_hidden_base(void)
