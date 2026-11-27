@@ -72,20 +72,14 @@ static struct mapping_table load_table = {
 };
 static pthread_mutex_t runtime_mapping_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* One interned name: "guest\0host\0" in one block.  The deleted check of
-   a generation is cached per name (keyed by the inode it was made for). */
+/* One interned name: "guest\0host\0" in one block. */
 struct mapping_name {
     char *text;
     unsigned char marked;
-    unsigned checked;        /* generation of the cached answer, 0 none */
-    uint32_t checked_dev;
-    uint64_t checked_inode;
-    int deleted;
 };
 static struct mapping_name *name_table;
 static size_t name_capacity;
 static uint64_t shared_anon_serial;
-static unsigned view_generation;
 
 static int ranges_overlap(uintptr_t first_start, uintptr_t first_end,
     uintptr_t second_start, uintptr_t second_end)
@@ -784,31 +778,64 @@ void guest_memory_after_fork(void)
     runtime_mapping_lock = fresh_lock;
 }
 
-/* " (deleted)" is due when the name's host path no longer reaches the
-   mapped file (dev and inode); cached per name for one generation. */
-static int name_deleted_locked(struct mapping_name *name,
-    const struct runtime_mapping *mapping)
-{
-    const char *host = name->text + strlen(name->text) + 1;
-    struct stat64 status;
+/* A merged view copied out under runtime_mapping_lock: the mapping and its
+   name's "guest\0host\0" block, so the stat64 checks and visit run with no
+   lock held (a stat on a slow or stuck path must not stall mmap). */
+struct view_snapshot {
+    struct runtime_mapping mapping;
+    char *text;                  /* malloc'd name block, 0 for none */
+};
 
-    if (name->checked == view_generation &&
-        name->checked_dev == mapping->dev &&
-        name->checked_inode == mapping->inode) return name->deleted;
-    name->deleted = host[0] != '\0' &&
+/* One stat64 answer per distinct (name, dev, inode) in a call. */
+struct deleted_answer {
+    int32_t name;
+    uint32_t dev;
+    uint64_t inode;
+    int deleted;
+};
+
+/* " (deleted)" is due when the name's host path no longer reaches the
+   mapped file (dev and inode). */
+static int snapshot_deleted(const struct view_snapshot *view,
+    struct deleted_answer **answers, size_t *count, size_t *capacity)
+{
+    const struct runtime_mapping *mapping = &view->mapping;
+    const char *host = view->text + strlen(view->text) + 1;
+    struct stat64 status;
+    size_t i;
+    int deleted;
+
+    for (i = 0; i != *count; ++i)
+        if ((*answers)[i].name == mapping->name &&
+            (*answers)[i].dev == mapping->dev &&
+            (*answers)[i].inode == mapping->inode)
+            return (*answers)[i].deleted;
+    deleted = host[0] != '\0' &&
         (stat64(host, &status) != 0 ||
          (uint32_t)status.st_dev != mapping->dev ||
          (uint64_t)status.st_ino != mapping->inode);
-    name->checked = view_generation;
-    name->checked_dev = mapping->dev;
-    name->checked_inode = mapping->inode;
-    return name->deleted;
+    if (*count == *capacity) {
+        size_t grown = *capacity == 0 ? 16 : 2 * *capacity;
+        struct deleted_answer *bigger = realloc(*answers,
+            grown * sizeof(**answers));
+        if (bigger == 0) return deleted;
+        *answers = bigger;
+        *capacity = grown;
+    }
+    (*answers)[*count].name = mapping->name;
+    (*answers)[*count].dev = mapping->dev;
+    (*answers)[*count].inode = mapping->inode;
+    (*answers)[*count].deleted = deleted;
+    ++*count;
+    return deleted;
 }
 
-static void emit_view_locked(const struct runtime_mapping *mapping,
-    uintptr_t start_stack,
+static void emit_view(const struct view_snapshot *snapshot,
+    uintptr_t start_stack, struct deleted_answer **answers, size_t *count,
+    size_t *capacity,
     void (*visit)(const struct guest_mapping_view *, void *), void *context)
 {
+    const struct runtime_mapping *mapping = &snapshot->mapping;
     struct guest_mapping_view view;
 
     memset(&view, 0, sizeof(view));
@@ -820,11 +847,10 @@ static void emit_view_locked(const struct runtime_mapping *mapping,
         view.offset = mapping->offset;
         view.dev = mapping->dev;
         view.inode = mapping->inode;
-        if (mapping->name >= 0) {
-            struct mapping_name *name = &name_table[mapping->name];
-            snprintf(view.name, sizeof(view.name), "%s%s", name->text,
-                name_deleted_locked(name, mapping) ? " (deleted)" : "");
-        }
+        if (snapshot->text != 0)
+            snprintf(view.name, sizeof(view.name), "%s%s", snapshot->text,
+                snapshot_deleted(snapshot, answers, count, capacity) ?
+                " (deleted)" : "");
     } else if ((mapping->flags & MAPPING_SHARED_ANON) != 0) {
         /* Linux backs it with an unlinked shmem file named dev/zero; its
            dev and inode have no counterpart here and are 0. */
@@ -840,6 +866,33 @@ static void emit_view_locked(const struct runtime_mapping *mapping,
     visit(&view, context);
 }
 
+/* Appends the merged view of *mapping to the snapshot array, with a copy
+   of its name.  Caller holds runtime_mapping_lock.  0, or -1 (no memory). */
+static int snapshot_add_locked(struct view_snapshot **views, size_t *count,
+    size_t *capacity, const struct runtime_mapping *mapping)
+{
+    struct view_snapshot *entry;
+    if (*count == *capacity) {
+        size_t grown = *capacity == 0 ? 32 : 2 * *capacity;
+        struct view_snapshot *bigger = realloc(*views,
+            grown * sizeof(**views));
+        if (bigger == 0) return -1;
+        *views = bigger;
+        *capacity = grown;
+    }
+    entry = &(*views)[(*count)++];
+    entry->mapping = *mapping;
+    entry->text = 0;
+    if ((mapping->flags & MAPPING_FILE) != 0 && mapping->name >= 0) {
+        const char *text = name_table[mapping->name].text;
+        size_t guest_length = strlen(text);
+        size_t size = guest_length + strlen(text + guest_length + 1) + 2;
+        entry->text = malloc(size);
+        if (entry->text != 0) memcpy(entry->text, text, size);
+    }
+    return 0;
+}
+
 void guest_memory_for_each_mapping(
     void (*visit)(const struct guest_mapping_view *, void *), void *context)
 {
@@ -848,11 +901,14 @@ void guest_memory_for_each_mapping(
     size_t load_index = 0;
     struct runtime_mapping current;
     int have_current = 0;
+    struct view_snapshot *views = 0;
+    size_t view_count = 0, view_capacity = 0, i;
+    struct deleted_answer *answers = 0;
+    size_t answer_count = 0, answer_capacity = 0;
 
     guest_process_layout(&arg_start, &arg_end, &env_start, &env_end,
         &start_stack);
     pthread_mutex_lock(&runtime_mapping_lock);
-    if (++view_generation == 0) ++view_generation;
     while (runtime_index < runtime_table.count ||
         load_index < load_table.count) {
         const struct runtime_mapping *next;
@@ -868,13 +924,26 @@ void guest_memory_for_each_mapping(
             current.end = next->end;
             continue;
         }
-        if (have_current)
-            emit_view_locked(&current, start_stack, visit, context);
+        if (have_current &&
+            snapshot_add_locked(&views, &view_count, &view_capacity,
+                &current) != 0) {
+            have_current = 0;
+            break;
+        }
         current = *next;
         have_current = 1;
     }
-    if (have_current) emit_view_locked(&current, start_stack, visit, context);
+    if (have_current)
+        (void)snapshot_add_locked(&views, &view_count, &view_capacity,
+            &current);
     pthread_mutex_unlock(&runtime_mapping_lock);
+    for (i = 0; i != view_count; ++i) {
+        emit_view(&views[i], start_stack, &answers, &answer_count,
+            &answer_capacity, visit, context);
+        free(views[i].text);
+    }
+    free(views);
+    free(answers);
 }
 
 int guest_brk_initialize(uintptr_t initial_break)

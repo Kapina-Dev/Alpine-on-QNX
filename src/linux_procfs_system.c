@@ -224,7 +224,7 @@ static int generate_uuid(struct procfs_buffer *b)
 {
     unsigned char u[16];
     size_t have = 0;
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    int fd = guest_fd_open_hidden("/dev/urandom", O_RDONLY);
     if (fd < 0) return -(int)linux_errno_number(errno);
     while (have != sizeof(u)) {
         ssize_t count = read(fd, u + have, sizeof(u) - have);
@@ -270,7 +270,7 @@ static int generate_mounts(struct procfs_buffer *b)
     int read_only = 0;
     struct statvfs64 status;
     const char *root = guest_path_root();
-    int fd = open(root, O_RDONLY | O_CLOEXEC);
+    int fd = guest_fd_open_hidden(root, O_RDONLY);
     int result;
 
     if (fd >= 0) {
@@ -362,7 +362,7 @@ static int read_pps(const char *path, char **text, size_t *length)
         ssize_t count;
         int error, fd;
         if (buffer == 0) return -1;
-        fd = open(path, O_RDONLY | O_CLOEXEC);
+        fd = guest_fd_open_hidden(path, O_RDONLY);
         if (fd < 0) {
             free(buffer);
             return -1;
@@ -868,7 +868,7 @@ static int open_own(const char *leaf)
 {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/%s", (int)getpid(), leaf);
-    return open(path, O_RDONLY | O_CLOEXEC);
+    return guest_fd_open_hidden(path, O_RDONLY);
 }
 
 /* Appends guest memory [start, end) to b, read through the host's

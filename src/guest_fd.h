@@ -163,6 +163,18 @@ int guest_fd_type_of(int fd);
    needed. */
 int guest_fd_for_each_open(int (*visit)(int fd, void *context),
     void *context);
+
+/* Transient window: while it is open an emulator-owned fd may sit below the
+   hidden base.  fork and guest_fd_for_each_open wait for every window to
+   end.  Take no other lock, and iterate no guest fds, inside one. */
+void guest_fd_transient_begin(void);
+void guest_fd_transient_end(void);
+/* The write side, for fork: waits for the windows and keeps new ones out. */
+void guest_fd_transient_exclusive_begin(void);
+void guest_fd_transient_exclusive_end(void);
+/* open(host_path, flags | O_CLOEXEC) inside a window, moved to the hidden
+   range (guest_fd_hide): the hidden fd, or -1 with errno. */
+int guest_fd_open_hidden(const char *host_path, int flags);
 /* In linux_procfs.c: root + the guest path of a GUEST_FD_PROCFS object.
    0, or -1 with errno ENAMETOOLONG. */
 int linux_procfs_object_host_path(struct guest_fd_object *object,

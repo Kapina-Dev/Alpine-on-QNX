@@ -342,8 +342,13 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack)
 {
     pid_t process;
     int attempts = 0;
+    /* No transient fd (procfs's own, below the hidden base) is open across
+       the fork; the child's copy of the lock is reset in guest_fd_after_fork
+       (guest_thread_after_fork). */
+    guest_fd_transient_exclusive_begin();
     do process = fork();
     while (process < 0 && errno == EBADF && ++attempts < FORK_EBADF_RETRIES);
+    if (process != 0) guest_fd_transient_exclusive_end();
     if (process < 0) return -(int32_t)linux_errno_number(errno);
     if (process == 0) {
         guest_thread_after_fork();

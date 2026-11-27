@@ -36,6 +36,11 @@ struct guest_fd_object {
 };
 
 static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Transient windows (read side): an emulator-owned fd that is open for a
+   moment below the hidden base.  fork and guest_fd_for_each_open take it
+   for writing, so neither sees such a fd.  A leaf: nothing else is locked
+   inside a window, and no guest fd iteration runs in one. */
+static pthread_rwlock_t transient_lock = PTHREAD_RWLOCK_INITIALIZER;
 static struct guest_fd_object *slots[GUEST_FD_SLOTS];
 static volatile unsigned char typed[GUEST_FD_SLOTS];
 /* Bumped (atomically, and also under table_lock where the table changes)
@@ -328,13 +333,67 @@ int guest_fd_type_of(int fd)
     return type;
 }
 
+void guest_fd_transient_begin(void)
+{
+    pthread_rwlock_rdlock(&transient_lock);
+}
+
+void guest_fd_transient_end(void)
+{
+    pthread_rwlock_unlock(&transient_lock);
+}
+
+void guest_fd_transient_exclusive_begin(void)
+{
+    pthread_rwlock_wrlock(&transient_lock);
+}
+
+void guest_fd_transient_exclusive_end(void)
+{
+    pthread_rwlock_unlock(&transient_lock);
+}
+
+int guest_fd_open_hidden(const char *host_path, int flags)
+{
+    int fd, hidden;
+    guest_fd_transient_begin();
+    fd = open(host_path, flags | O_CLOEXEC);
+    if (fd < 0) {
+        int saved_errno = errno;
+        guest_fd_transient_end();
+        errno = saved_errno;
+        return -1;
+    }
+    if (guest_fd_is_hidden(fd)) hidden = fd;
+    else {
+        hidden = guest_fd_hide(fd);
+        if (hidden < 0) {
+            int saved_errno = errno;
+            close(fd);
+            guest_fd_transient_end();
+            errno = saved_errno;
+            return -1;
+        }
+    }
+    guest_fd_transient_end();
+    return hidden;
+}
+
 int guest_fd_for_each_open(int (*visit)(int fd, void *context),
     void *context)
 {
+    unsigned char open_fds[GUEST_FD_SLOTS / 8];
     int fd, result, limit = guest_fd_hidden_base();
     if (limit > GUEST_FD_SLOTS) limit = GUEST_FD_SLOTS;
+    memset(open_fds, 0, sizeof(open_fds));
+    /* The probe runs with no transient fd open; visit runs after the
+       window is closed, so it may open one itself. */
+    pthread_rwlock_wrlock(&transient_lock);
+    for (fd = 0; fd < limit; ++fd)
+        if (fcntl(fd, F_GETFD) != -1) open_fds[fd / 8] |= 1u << (fd % 8);
+    pthread_rwlock_unlock(&transient_lock);
     for (fd = 0; fd < limit; ++fd) {
-        if (fcntl(fd, F_GETFD) == -1) continue;
+        if ((open_fds[fd / 8] & (1u << (fd % 8))) == 0) continue;
         result = visit(fd, context);
         if (result != 0) return result;
     }
@@ -842,7 +901,13 @@ int guest_fd_initialize(void)
 
 void guest_fd_after_fork(void)
 {
+    int fd;
     pthread_mutex_init(&table_lock, 0);
+    pthread_rwlock_init(&transient_lock, 0);
+    /* The child is single-threaded: a position_lock another thread held at
+       fork has no owner here, and the next getdents or seek would hang. */
+    for (fd = 0; fd < GUEST_FD_SLOTS; ++fd)
+        if (slots[fd] != 0) pthread_mutex_init(&slots[fd]->position_lock, 0);
 }
 
 int guest_fd_hidden_base(void)

@@ -22,6 +22,12 @@
  *       the character device, access, open + write (read back on the
  *       master) and an O_CREAT open work and create nothing; fd/N of
  *       the pty master reads /dev/ptmx and stats and opens as the master
+ *   21  procfs's own host fds never show: while a thread reads
+ *       /proc/self/status and stat, 500 fd listings equal the fixture's
+ *       set, and each of 50 forked children holds only fds the parent
+ *       held (a stray one is a race; run it several times)
+ *   22  maps under mmap/munmap churn in another thread: every line parses
+ *       and nothing hangs
  */
 #include <dirent.h>
 #include <errno.h>
@@ -35,6 +41,8 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -188,6 +196,135 @@ static void *worker_main(void *argument)
     }
     worker->done = 1;
     return 0;
+}
+
+/* Check 21: a thread that keeps procfs opening its own host fds.  A read
+   at offset 0 regenerates the text, so the thread holds its two fds for
+   good (they are in the baseline) and only seeks back and reads. */
+static volatile int reader_stop;
+static int reader_fds[2];
+
+static void *reader_main(void *argument)
+{
+    char buffer[4096];
+    (void)argument;
+    while (!reader_stop) {
+        int k;
+        for (k = 0; k != 2; ++k)
+            if (lseek(reader_fds[k], 0, SEEK_SET) != 0 ||
+                    read(reader_fds[k], buffer, sizeof(buffer)) <= 0)
+                buffer[0] = 0;
+    }
+    return 0;
+}
+
+/* Check 22: map and unmap a file, over and over. */
+static volatile int churn_done;
+static int churn_file;
+
+static void *churn_main(void *argument)
+{
+    int i;
+    (void)argument;
+    for (i = 0; i != 2000; ++i) {
+        void *at = mmap(0, 8192, PROT_READ, MAP_SHARED, churn_file, 0);
+        if (at != MAP_FAILED) munmap(at, 8192);
+    }
+    churn_done = 1;
+    return 0;
+}
+
+static void stray_fd_check(void)
+{
+    static unsigned char baseline[MAX_FDS], now[MAX_FDS];
+    struct rlimit limit;
+    pthread_t thread;
+    int i, j, forked = 0;
+
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0) fail(21);
+    reader_fds[0] = open("/proc/self/status", O_RDONLY);
+    reader_fds[1] = open("/proc/self/stat", O_RDONLY);
+    if (reader_fds[0] < 0 || reader_fds[1] < 0) fail(21);
+    reader_stop = 0;
+    if (pthread_create(&thread, 0, reader_main, 0) != 0) fail(21);
+    /* Starting a thread leaves an fd or two of QNX's own; the baseline is
+       what every one of 20 listings shows once the thread is running. */
+    usleep(100000);
+    if (list_fds("/proc/self/fd", baseline) < 0) fail(21);
+    for (i = 0; i != 20; ++i) {
+        if (list_fds("/proc/self/fd", now) < 0) fail(21);
+        for (j = 0; j != MAX_FDS; ++j) baseline[j] &= now[j];
+    }
+    for (i = 0; i != 500; ++i) {
+        if (list_fds("/proc/self/fd", now) < 0 ||
+                memcmp(now, baseline, sizeof(now)) != 0) {
+            reader_stop = 1;
+            pthread_join(thread, 0);
+            for (j = 0; j != MAX_FDS; ++j)
+                if (now[j] != baseline[j])
+                    fprintf(stderr, "procfs-fd: fd %d %s (listing %d)\n", j,
+                        now[j] ? "appeared" : "vanished", i);
+            fail(21);
+        }
+        if (i % 10 == 0 && forked != 50) {
+            pid_t child = fork();
+            int status;
+            if (child < 0) fail(21);
+            if (child == 0) {
+                for (j = 0; j != MAX_FDS && (rlim_t)j < limit.rlim_cur; ++j)
+                    if (fcntl(j, F_GETFD) != -1 && !baseline[j]) {
+                        fprintf(stderr, "procfs-fd: child holds fd %d\n", j);
+                        _exit(1);
+                    }
+                _exit(0);
+            }
+            ++forked;
+            if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+                    WEXITSTATUS(status) != 0) {
+                reader_stop = 1;
+                pthread_join(thread, 0);
+                fail(21);
+            }
+        }
+    }
+    reader_stop = 1;
+    pthread_join(thread, 0);
+    close(reader_fds[0]);
+    close(reader_fds[1]);
+    if (forked != 50) fail(21);
+}
+
+static void maps_churn_check(void)
+{
+    char name[] = "/tmp/procfs-churn-XXXXXX";
+    pthread_t thread;
+    char line[512];
+    int i, lines = 0;
+
+    churn_file = mkstemp(name);
+    if (churn_file < 0 || ftruncate(churn_file, 8192) != 0) fail(22);
+    unlink(name);
+    churn_done = 0;
+    if (pthread_create(&thread, 0, churn_main, 0) != 0) fail(22);
+    for (i = 0; i != 200; ++i) {
+        FILE *maps = fopen("/proc/self/maps", "r");
+        if (maps == 0) fail(22);
+        while (fgets(line, sizeof(line), maps) != 0) {
+            unsigned long start, end;
+            char perms[8];
+            if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3 ||
+                    start >= end || strlen(perms) != 4) {
+                fprintf(stderr, "procfs-fd: bad maps line: %s", line);
+                fail(22);
+            }
+            ++lines;
+        }
+        fclose(maps);
+    }
+    pthread_join(thread, 0);
+    close(churn_file);
+    fprintf(stderr, "procfs-fd: %d maps lines, churn %s\n", lines,
+        churn_done ? "finished" : "cut short");
 }
 
 int main(void)
@@ -456,5 +593,11 @@ int main(void)
     close(copy);
     close(slave);
     close(master);
+
+    /* 21, 22 */
+    alarm(20);
+    stray_fd_check();
+    alarm(20);
+    maps_churn_check();
     return 0;
 }
