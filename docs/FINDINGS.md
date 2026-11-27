@@ -2097,3 +2097,215 @@ a probe with fds 0 to 3.
 **Installed rootfs packages** (`apk info -e procps-ng tmux htop`, through the
 dev core): `tmux` (3.7c-r0) and `htop` (3.5.3-r0) are installed;
 `procps-ng` is not (exit 1).
+
+## 2026-11-27 — Phase 5 part 3 gate: htop, procps, BusyBox, fastfetch (Passport, devuser)
+
+`scripts/run-htop-gate.sh`, run by hand on the device with the dev core
+(built warning-free from 9f366a2), `--linuxemu-exec` and the installed
+rootfs, with Term49 open. Battery 31% at the start, not charging; charged
+to 35% in between; 35% and not charging at the final run.
+
+**procps.** The installed rootfs has no procps-ng. The gate installs the
+pinned procps-ng 4.0.6-r0 with `libproc2`, `libintl`, `utmps-libs` and
+`skalibs-libs` from the Alpine 3.24 armhf main index
+(`docs/procps-runtime-apks.sha256`) as the virtual package
+`.linuxemu-procps-gate`, through `scripts/pinned-apks.sh` (taken out of
+the procfs smoke's Python block, which now sources it), and removes it on
+exit. procps-ng replaces BusyBox links (`ps`, `top`, `free`, `uptime`,
+`pidof`, `watch`, `sysctl`, `pgrep`, `pkill`, `pmap`, `pwdx`) that
+`apk del` doesn't put back, so the gate records and recreates them. After
+every run the world file, every installed name-version and those links
+were as before.
+
+**htop 3.5.3**, in a detached 120×40 tmux session next to a guest busy
+loop (`sh -c 'while :; do :; done'`, pinned to CPU 3 with `on -C 3`).
+The 65 s capture of the fifth run (Term49's application id shortened to
+`<id>` here and below):
+
+```
+    0[||||||                                         10.4%] Tasks: 11, 3 thr, 0 kthr; 2 running
+    1[                                                0.0%] Load average: 0.00 0.00 0.00
+    2[                                                0.0%] Uptime: 4 days, 10:49:32
+    3[|||||||||||||||||||||||||||||||||||||||||||||  85.1%]
+  Mem[|||||||||||||||||||||||||||||||          1.76G/3.00G]
+  Swp[                                               0K/0K]
+
+  [Main] [I/O]
+       PID USER       PRI  NI  VIRT   RES  PRIV S  CPU%▽MEM%   TIME+  Command
+ 161738989 101431000   20   0  5336  5332  3900 R  84.3  0.2  0:53.46 sh -c while :; do :; done
+ 161775857 101431000   20   0  5588  5584  4152 R   2.4  0.2  0:01.54 htop
+ 161255571 101431000   20   0  3780  3776   356 S   0.0  0.1  0:00.41 /accounts/1000/shared/misc/berrycore/sbin/sshd -f/
+ 161267912 101431000   20   0  1400  1396   148 S   0.0  0.0  0:00.01 sh -c sh
+ 161272023 101431000   20   0  1432  1428   184 S   0.0  0.0  0:00.09 sh scripts/run-htop-gate.sh
+ 161767669 101431000   20   0  6136  6132  4700 S   0.0  0.2  0:00.41 /usr/bin/tmux -S /tmp/linuxemu-htop-gate.sock new-
+ 162709506 101431000   20   0  1184  1180   100 S   0.0  0.0  0:00.00 sleep 1
+1996910633 101431000   20   0 83520 83504 59460 S   0.0  2.7  0:59.40 com.example.Term49.<id>
+1996910634 101431000   20   0 83520 83504     0 S   0.0  2.7  0:00.03 com.example.Term49.<id>
+1996910635 101431000   20   0 83520 83504     0 S   0.0  2.7  0:00.04 com.example.Term49.<id>
+1996910636 101431000   20   0 83520 83504     0 S   0.0  2.7  0:16.74 com.example.Term49.<id>
+1996910647 101431000   20   0  1536  1532   204 S   0.0  0.0  0:00.06 mksh -l
+1997025416 101431000   20   0 15356 15352  7120 S   0.0  0.5  0:09.19 /accounts/1000/shared/misc/berrycore/bin/../lib/py
+1997746399 101431000   20   0  3748  3744   324 S   0.0  0.1  0:00.52 /accounts/1000/shared/misc/berrycore/sbin/sshd -f/
+```
+
+Checks, final run (5 s / 65 s), `linuxemu_htop_gate_failures=0`, exit 0:
+- one meter per CPU, `0[` … `3[`, in both captures: **pass**;
+- `Mem[` used 1792.0 / 1802.2 MiB against `free -m` used 1797 / 1799:
+  **pass** (within 0.3%);
+- rows for `htop`, the busy `sh`, `sshd`, Term49 (`com.example.Term49.…`)
+  and `mksh -l`: **pass**; every USER is devuser's uid `101431000`:
+  **pass** (the rootfs `/etc/passwd` has no name for it);
+- htop's `pidin fds`: 9 lines at both times (fds 0–2 on the tmux pty,
+  hidden 744 `/dev/tymem/sysram`, 745/746 a pipe): **pass**;
+- htop's utime+stime grew 1.63 s over the 60 s (limit 12 s): **pass**;
+  htop alive at 65 s: **pass**;
+- the busy CPU's meter: 71.9% at 5 s (floor 70%) and 84.3% at 65 s
+  against the loop's own row of 84.3% (within 10 points): **pass**.
+
+**The CPU meter check (ruling).** The brief asked for one meter at ≥ 90%
+under a busy loop; that would need data that isn't there, so the gate
+checks instead that the meter tracks the loop. Unpinned, the loop's row
+read 100.0% / 81.8% while the busiest meter read 87.1% / 77.9% (QNX
+moves the thread between CPUs), so the loop is pinned to the last CPU.
+Over 20 s by `phase5-self-probe` utime + stime, a pinned busy loop gets
+84.3% of its core as native QNX `sh` and 85.6% as a guest while htop
+runs in tmux, 94.2% (native) without htop, and an unpinned guest loop
+alone gets 97%. The 10–15% goes to QNX scheduling around htop's refresh
+(htop, tmux and the process manager answering their queries), the same
+for a native loop, and the meter reports it. Meter against the loop's row
+in each capture:
+
+| capture | meter | row | meter − row |
+|---|---|---|---|
+| 5 s | 72.1 | 59.1 | +13.0 |
+| 5 s | 73.6 | 69.8 | +3.8 |
+| 5 s | 74.5 | 58.8 | +15.7 |
+| 5 s | 71.7 | 60.6 | +11.1 |
+| 5 s | 71.9 | 58.5 | +13.4 |
+| 65 s | 83.6 | 82.2 | +1.4 |
+| 65 s | 84.0 | 83.6 | +0.4 |
+| 65 s | 84.3 | 78.2 | +6.1 |
+| 65 s | 85.1 | 84.3 | +0.8 |
+| 65 s | 84.4 | 84.8 | −0.4 |
+| 65 s | 84.3 | 84.3 | 0.0 |
+
+At 5 s the start-up work of tmux, htop and their cores also runs on that
+CPU (CPUs 0–1 read 29–43% then, 0–10% at 65 s) and lifts the meter above
+the loop's row; the row is right too (the loop's TIME at 5 s is about
+55–60% of its wall time). So, as ruled: the meter must be ≥ 70% in both
+captures, and at the 65 s steady state also within 10 points of the
+loop's row, which still catches a meter that over-reports.
+
+Other run notes:
+- One run caught htop mid-refresh at 5 s: fds 3 (an unlinked shared-memory
+  procfs file) and 4 were open, 11 lines against 9 at 65 s. The gate now
+  keeps the smallest of five `pidin fds` samples 0.3 s apart.
+- In one run (right after the corpus, with three leftover native
+  `sleep 300` processes) the 5 s pane was still blank: htop had not drawn
+  its first screen. The 65 s capture was normal, and every later run
+  drew by 5 s.
+- The leftover `sleep 300` processes were listed with their argv, as
+  devuser's own processes should be.
+
+**SYSTRACE pass.** `LINUXEMU_SYSTRACE=1` prints registers, not strings, so
+the pass used a core built (not committed) with one extra trace line, the
+path argument of each path call. Every `/proc` and `/sys` path that
+failed with ENOENT or EACCES during the 65 s run:
+- `maps` (EACCES, 212×): htop reads other processes' `maps` to flag
+  deleted libraries; others' `maps` is EACCES by design.
+- `online` (ENOENT, 108×, via `openat` under
+  `/sys/devices/system/cpu/cpuN`): htop treats a CPU without the file as
+  online, which is right here.
+- 14 numeric pids (ENOENT): `sleep 1` processes of the gate itself that
+  exited between the listing and the open.
+- once or every refresh, optional features: `/proc/spl/kstat/zfs/arcstats`,
+  `/sys/block`, `/sys/kernel/mm/hugepages`, `/proc/self/smaps_rollup`
+  (`access`), `/proc/self/ns/pid` (`readlink`, `statx`), `/proc/1/mounts`,
+  `/proc/tty/drivers`.
+
+No gate tool shows anything broken for want of these, so no file was
+added.
+
+**procps-ng and BusyBox** (same run, over ssh; excerpts):
+
+```
+USER            PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
+1014310+  161738989 80.0  0.1   5336  5332 ?        R    21:24   1:00 sh -c while :; do :; done
+1014310+  161775857  2.2  0.1   5588  5584 ?        Ss   21:24   0:01 htop
+1014310+ 1996910633  0.3  2.6  83520 83504 ?        Sl   14:55   1:16 com.example.Term49.<id>
+1014310+ 1996910647  0.0  0.0   1536  1532 ?        Ss   14:55   0:00 mksh -l
+
+top - 21:26:07 up 4 days, 10:49,  0 users,  load average: 0.00, 0.00, 0.00
+Tasks: 11 total, 2 running, 9 sleep, 0 d-sleep, 0 stopped, 0 zombie
+%Cpu(s):  24.6 us,   0.0 sy,   0.0 ni,  75.4 id,   0.0 wa,   0.0 hi,   0.0 si
+MiB Mem :   3072.0 total,   1261.8 free,   1810.2 used,      0.0 buff/cache
+MiB Swap:      0.0 total,      0.0 free,      0.0 used.   1261.8 avail Mem
+       PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 161738989 1014310+  20   0    5336   5332   1432 R  86.1   0.2   1:04.79 busybox
+1996910633 1014310+  20   0   83520  83504  24044 S   0.0   2.7   1:16.22 Term49
+
+               total        used        free      shared  buff/cache   available
+Mem:         3145728     1851348     1294380           0           0     1294380
+ 21:26:11 up 4 days, 10:49,  0 users,  load average: 0.00, 0.00, 0.00
+
+PID   USER     TIME  COMMAND
+161738989   10143100  1:06 {busybox} sh -c while :; do :; done
+1996910633    10143100  1:16 {Term49} com.example.Term49.<id>
+
+Mem: 1851780K used, 1293948K free, 0K shrd, 0K buff, 0K cached
+CPU:  25% usr   0% sys   0% nic  75% idle   0% io   0% irq   0% sirq
+Load average: 0.00 0.00 0.00 2/14 163549186
+  PID  PPID USER     STAT   VSZ %VSZ CPU %CPU COMMAND
+161738989 161272023  R     5336   0%   0  19% {busybox} sh -c while :; do :; done
+1996910633 6983789 1 S    83520   3%   0   0% {Term49} com.example.Term49.<id>
+```
+
+All six list the same 11–14 visible processes. The wrong or missing
+fields of each are listed in `docs/compatibility.md` ("Other processes",
+Tools). `top -bn1` without `-w` drops COMMAND past 80 columns, because
+the pids are 9–10 digits.
+
+**fastfetch** (`fastfetch --pipe --show-errors -l none`, run before the
+procps install): over ssh the Terminal line is `Terminal: sshd`, the
+first ancestor fastfetch recognises as it walks the `/proc/<pid>/stat`
+parents (fastfetch → sh → sh → sshd). In Term49 the user saw
+`Terminal: Term49` with no error text (the same dev core, `--linuxemu-exec`,
+installed rootfs, `-s Terminal`). Against the part 2 output nothing
+regressed: Host, Kernel, CPU, Memory, Swap, Disk, Battery and Power
+Adapter are the same lines with current values. Terminal changed from
+`Couldn't detect terminal` to the walked process, and over ssh
+`Terminal Font: Unknown terminal: sshd` appears with it, as on Linux for
+an sshd parent. Local IP still fails in `getifaddrs` (part 4).
+Battery read `29% [Discharging]` in the first runs and `34% [Charging]`
+once the phone was plugged in, so the Charging path was seen again.
+
+```
+Host: BlackBerry Passport
+Kernel: Linux 5.15.0-linuxemu
+Terminal: sshd
+Terminal Font: Unknown terminal: sshd
+CPU: QCT Krait (MP) (4) @ 2.27 GHz
+Memory: 1.76 GiB / 3.00 GiB (59%)
+Swap: Unused
+Disk (/): 5.83 GiB / 27.87 GiB (21%) - qnx6
+Local IP: getifaddrs(&ifAddrStruct) failed
+Battery: 34% [Charging]
+Power Adapter: No power adapters found
+```
+
+**Regression** on the same core, `ssh -tt`:
+`linuxemu_full_regression_failures=0`, all 18 suites ok, the rootfs world
+and resolver restored. The procfs suite's Python gate passed 10 of 10
+through the extracted `pinned-apks.sh` (pinned install into the test
+rootfs). `procfs-bench`: 29 pids avg 186.5 ms, worst 203 ms, refresh
+194.3 ms; 69 pids 430.3 ms, ratio 0.97. The corpus scored 10 of 11, the
+same apps as in part 2; Node still fails at start-up.
+
+**Intermittent failures (watch items, not fixed here).**
+- A guest exec failing with `linuxemu load: Invalid argument`: seen in
+  Task 7 on 3 of 20 concurrent fork+exec of `/bin/sleep` right after a
+  guest gcc build; `procfs-bench` retries each child at most twice. Not
+  seen in this task's runs (regression, corpus, eight gate runs).
+- `procfs_python_maps_anonymous` failed once in Task 7 (the anonymous
+  mapping reused a range freed just before; the rerun passed). It passed
+  in this task's regression run.

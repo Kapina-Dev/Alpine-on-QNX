@@ -185,9 +185,11 @@ Fields shown as 0:
   `MemAvailable` is the same number as `MemFree`.
 - `stat`: the `nice`, `system`, `iowait`, `irq`, `softirq`, `steal`,
   `guest` and `guest_nice` columns, `intr`, `ctxt`, `processes`,
-  `procs_blocked` and the `softirq` line. `procs_running` is 1.
+  `procs_blocked` and the `softirq` line. `procs_running` counts the
+  running visible threads (part 3).
 - `loadavg`: all three loads are 0.00, because QNX keeps no load average.
-  The counts are `1/1` and the last pid is the reader's own until part 3.
+  Since part 3 the counts are the running and all visible threads, and
+  the last field is the visible pid started last (see "Other processes").
 
 Other fields:
 
@@ -230,11 +232,12 @@ Other fields:
 ### The process's own /proc (part 2)
 
 Phase 5 part 2 serves the calling process's own directory. Other
-processes' directories come in part 3.
+processes' directories came in part 3 (next section); this section is the
+caller's own view.
 
 - `/proc/self` links to `<pid>`, and `/proc/thread-self` to
   `<pid>/task/<tid>`. The `/proc` listing adds `self`, `thread-self` and
-  the caller's pid; nothing else.
+  the caller's pid (since part 3, every visible pid).
 - `/proc/<pid>/` and each `task/<tid>/` hold `cmdline`, `comm`, `cwd`,
   `environ`, `exe`, `fd/`, `maps`, `oom_score_adj`, `stat`, `statm` and
   `status`. `/proc/<own tid>` resolves but isn't listed.
@@ -323,11 +326,13 @@ threads:
   `exec`, shows a snapshot of the process that opened it. The snapshot is
   taken when that process last generated the text. Linux shows live
   data. Writes through such a descriptor fail with `ESRCH`. A directory
-  descriptor carried across `exec` lists only `.` and `..`.
-  `readlink /proc/$$/exe` from a child of the shell is `ENOENT`, because
-  only the caller's own pid is served until part 3.
+  descriptor carried across `exec` lists only `.` and `..`. Since part 3
+  a binding to another live pid reads that process live; the snapshot
+  is used only when the process or thread has gone.
 - **Other limits:**
-  - `d_type` is `DT_UNKNOWN` for every procfs entry, links included.
+  - `d_type` is `DT_DIR`, `DT_LNK` or `DT_REG` in `/proc` and `/sys`
+    since part 3; directories elsewhere still give `DT_UNKNOWN` (QNX
+    `readdir` has no type).
   - `..` after a procfs link is resolved by name, not through the link.
   - A rename with both names in `/proc` is `EXDEV`; Linux gives `EACCES`
     or `EPERM`.
@@ -400,8 +405,6 @@ descriptors never appear.
 
 Not yet present:
 
-- Other processes' `/proc/<pid>` directories (part 3). `ps`, `top` and
-  `htop` don't work yet.
 - `/proc/net` (part 4). fastfetch's Local IP line still fails, in
   `getifaddrs`.
 
@@ -428,10 +431,11 @@ Calls and descriptors:
   threads, or a concurrent `pread(fd, ..., 0)`) can race at offset 0: one
   regenerates the text while the other reads it, and the reader may see
   empty or mixed text. Linux serialises the two.
-- **Directory rewind doesn't reset.** `rewinddir` or `lseek(fd, 0)` on an
-  open `/proc` or `/sys` directory doesn't restart the listing, as with
-  other directories under Linuxemu. Open the directory again to re-scan
-  it. `d_type` is always `DT_UNKNOWN`.
+- **Directory rewind rescans.** Since part 3, `rewinddir` or
+  `lseek(fd, 0)` on an open directory restarts the listing; in `/proc`
+  it rescans the processes (about 100 ms with ~240 QNX pids). `seekdir`
+  to a `telldir` value works; `SEEK_END` and negative offsets give
+  `EINVAL`.
 - **`O_PATH` works only in `/proc` and `/sys`.** There, `fstat`, `fchdir`
   and use as an `openat` base work, and `read`, `pread` and `getdents64`
   fail with `EBADF`, as on Linux. `lseek` on one works, where Linux gives
@@ -444,6 +448,167 @@ Devices:
 - Verified only on the BlackBerry Passport. No value is specific to one
   device, so the Q20 Classic and Q5 are expected to work, but they have not
   been tested.
+
+### Other processes (part 3)
+
+Phase 5 part 3 lists other processes in `/proc` and serves their
+per-process files, so `htop`, procps `ps`/`top`/`free`/`uptime`, BusyBox
+`ps`/`top` and fastfetch's Terminal line work from the Alpine rootfs
+(`docs/FINDINGS.md`, 2026-11-27 part 3 gate; `scripts/run-htop-gate.sh`).
+Everything comes from QNX's `/proc/<pid>/as` (`DCMD_PROC_INFO`,
+`DCMD_PROC_MAPINFO`, `DCMD_PROC_TIDSTATUS`, thread names through
+`DCMD_PROC_THREADCTL`) and the QNX `cmdline`, `exefile` and `vmstat`
+files, read at run time.
+
+**Which processes are listed.**
+
+- The `/proc` listing holds `self`, `thread-self` and every pid whose QNX
+  `/proc/<pid>/as` the caller can open. As devuser that is devuser's own
+  processes: Term49, its `mksh`, `sshd`, the shells, Linuxemu guests.
+  This is Linux's `hidepid=invisible` view. Other users' processes are
+  not listed and their pids give `ENOENT`, never blank rows.
+- **Only the devuser view is verified.** As root the same code should list
+  every process, but that has not been run; nothing here is claimed for
+  it.
+- A process Linuxemu can't read, or one that exits or execs while it is
+  being read, gives `ENOENT` on lookup or `ESRCH` on read: every file is
+  whole or an error, never partly another process's.
+- A zombie other process gives `ESRCH`; there is no `Z` state for other
+  processes.
+- **Linuxemu or native.** A process is a Linuxemu guest when its QNX
+  executable carries the `.linuxemu.core` marker. Guests show their Linux
+  names, argv and guest `exe`. Linuxemu cores built before part 3 have no
+  marker and show as native processes (the core's own path and argv).
+  A guest started in the launcher form (not `--linuxemu-exec`) has no
+  guest path, so its `exe` is `ENOENT`.
+
+**Files of another process.**
+
+- `cmdline`, `comm`, `exe`, `oom_score_adj` (reads `0` for a native
+  process; `EACCES` for a guest), `stat`, `status`, `statm` and `task/`
+  are served. `maps`, `environ`, `cwd`, `fd/` (open and listing) and
+  `fd/N` give `EACCES`, for native and Linuxemu processes alike. Writes to
+  another process's files give `EACCES`.
+- An `fd/` descriptor that was already open (a `fork` child's inherited
+  `/proc/self/fd`, now naming its parent) lists no entries, as Linux
+  checks only at open. `lstat` of `/proc/<other>/fd/N` succeeds as a link
+  of size 0, where Linux gives `EACCES` at lookup; `open`, `stat` and
+  `readlink` of it give `EACCES`.
+- **Native `exe` is a host path**, the QNX `exefile` verbatim (for example
+  `/app/native/Term49`), not a path inside the guest root.
+- **Native argv is QNX's**: Term49's `cmdline` is its application id
+  (`com.example.Term49.<id>`), not the binary path. `comm` is the
+  `exefile` basename cut to 15 bytes. Guest argv is exact up to at least
+  4 KiB per argument (spaces, tabs, empty arguments kept).
+- **Fields shown as 0 or left out** (no QNX source for another process):
+  - `stat`: `tty_nr`, `tpgid`, `flags`, `minflt`, `cminflt`, `majflt`,
+    `cmajflt`, `cutime`, `cstime`, `itrealvalue`, `rsslim`, every address
+    field (`startcode` … `env_end`), the signal fields, `wchan`, `nswap`,
+    `cnswap`, `exit_signal`, `processor`, `rt_priority`, `policy`,
+    `delayacct_blkio_ticks`, `guest_time`, `cguest_time` and `exit_code`.
+    `priority` is always 20 and `nice` 0. In `task/<tid>/stat` all CPU
+    time is `utime` (QNX keeps one `sutime` per thread) and `stime` is 0.
+  - `status`: `Ngid`, `TracerPid`, `FDSize`, `VmPeak`, `VmLck`, `VmPin`,
+    `VmHWM`, `RssShmem`, `VmData`, `VmStk`, `VmExe`, `VmLib`, `VmPTE`,
+    `VmSwap`, `SigQ` (`0/0`), every `Sig*` and `Cap*` mask, `NoNewPrivs`,
+    `Seccomp` and both `ctxt_switches` are 0; `Groups` is empty.
+    `Cpus_allowed` shows every CPU, not the QNX runmask. The fourth
+    (filesystem) `Uid`/`Gid` is the effective id.
+  - `statm`: `text`, `lib`, `data` and `dt` are 0. `size` is the mapped
+    total, `resident` the QNX `vmstat` map size, `shared` resident less
+    QNX's private memory. `VmRSS` and `resident` read 0 if `vmstat` can't
+    be read at that instant (a process caught exiting).
+- **Pid reuse.** A descriptor bound to another pid checks the process's
+  QNX start time on each regeneration and gives `ESRCH` if the pid now
+  names another process. That check is not made across the reader's own
+  `exec` (the start time is taken again at restore), for a binding a
+  `fork` child inherited (it was bound as the parent's self), or for
+  paths resolved under a directory descriptor (`chdir /proc/<p>`,
+  `openat(dirfd, "stat")`, a directory `lseek(0)` rebuild). QNX pids carry
+  a generation, so reuse is rare.
+
+**Thread ids.**
+
+- Another process's threads are listed in `task/` as `pid + n - 1` for
+  QNX thread n (Term49's threads 1–4 show as `<pid>` … `<pid>+3`).
+  Linuxemu helper threads (names starting `linuxemu-internal-`) are never
+  listed or counted.
+- **These ids differ from what `gettid` returns inside that guest**
+  (`pid & 0x3fffffff` counting up), and **they don't resolve as
+  `/proc/<tid>`**: only `/proc/<pid>/task/<tid>` works. A shown tid can
+  equal a real pid of another process; `htop` then shows two rows with the
+  same number.
+
+**Counts and timing.**
+
+- `loadavg`'s `R/T` and `/proc/stat`'s `procs_running` count the visible
+  threads (the reader counts as running). They reuse a pid scan up to 2 s
+  old, so they may lag a process start or exit by up to 2 s. The three
+  loads stay 0.00.
+- One `htop` refresh with about 30 visible pids costs about 175–195 ms of
+  CPU in the guest (`procfs-bench`), and grows linearly with the pid
+  count.
+- **QNX stalls on families of fork images.** A query of a process that
+  forked but did not `exec` and shares copy-on-write memory with ~20
+  siblings takes about 13 s of wall time in QNX's process manager; native
+  `pidin` stalls the same way. `htop`'s wall time per refresh suffers on
+  fork-heavy guests (the CPU cost does not).
+
+**Descriptors.**
+
+- Reading another process uses at most one hidden descriptor per thread
+  (the cached `/proc/<pid>/as`, at or above the hidden base) plus short
+  windows that open, read and close QNX files below it. A `fork` from
+  another thread during such a read may inherit that one hidden
+  descriptor (close-on-exec) until its `exec`; it never appears in the
+  child's `fd/`.
+- A guest `open` in another thread during one of those windows may get a
+  higher fd number than Linux would give, because the window holds the
+  lowest free numbers for a moment.
+
+**Tools (Passport, devuser, 2026-11-27).**
+
+- **htop 3.5.3:** CPU meters, `Mem[`, `Swp[`, Tasks, Uptime and every row
+  are real. Wrong or missing:
+  - Load average is `0.00 0.00 0.00` (QNX has none).
+  - USER is the numeric uid (`101431000`): the rootfs `/etc/passwd` has no
+    entry for devuser.
+  - `PRI` is always 20 and `NI` 0.
+  - Another process's thread rows (shown by default) use the
+    `pid + n - 1` ids above, and their `PRIV` reads 0.
+  - The I/O tab has no data: there is no `/proc/<pid>/io`.
+  - A busy loop's CPU meter reads 72–87%, not ~100%: with htop running,
+    QNX gives a pinned loop 84–86% of the core (native or guest alike;
+    94% without htop), and moves an unpinned one between CPUs. The meter
+    matches the loop's own CPU share.
+- **procps-ng 4.0.6 `ps aux`:** PID, %CPU, %MEM, VSZ, RSS, STAT, START,
+  TIME and COMMAND are real. Wrong or missing: USER is the uid cut to
+  `1014310+`; TTY is `?` for every process (`tty_nr` is 0); VSZ and RSS
+  are nearly equal, because QNX commits what is mapped.
+- **procps-ng `top -bn1`:** the summary (`Tasks`, `%Cpu(s)`, `MiB Mem`)
+  and the rows are real. Wrong or missing: load average 0.00; `0 users`
+  (no utmp); `sy`, `ni`, `wa`, `hi`, `si` and `st` are 0 (QNX gives no
+  split); `buff/cache` is 0 and `avail Mem` equals free; SHR is resident
+  less QNX private memory, so every guest shows the same small value; with
+  10-digit pids the COMMAND column falls past 80 columns (`top -bn1 -w
+  512` shows it).
+- **procps-ng `free`:** total, used and free are real; `shared`,
+  `buff/cache` are 0 and `available` equals free.
+- **procps-ng `uptime`:** the uptime is real; `0 users` and load averages
+  0.00.
+- **BusyBox 1.37 `ps`:** PID, TIME and COMMAND are real (`{comm}` is shown
+  first when it differs from argv[0], as on Linux). USER is the uid cut to
+  8 digits.
+- **BusyBox `top -bn1`:** the Mem and CPU lines and `R/T last-pid` are
+  real; %CPU is a share of all CPUs (a loop pinning one of four CPUs reads
+  about 22%), as on Linux. Wrong or missing: the CPU column is always 0
+  (`processor` is 0), load average 0.00, and 10-digit pids push the PPID
+  and USER columns out of line.
+- **fastfetch 2.64.2:** the Terminal line names the first ancestor it
+  recognises by walking `/proc/<pid>/stat` parents. In Term49 it is
+  `Terminal: Term49`. Over ssh it is `Terminal: sshd`, followed by
+  `Terminal Font: Unknown terminal: sshd`, as on Linux for a shell whose
+  parent is sshd (there is no terminal emulator to ask for a font).
 
 ## Deliberate limits
 
