@@ -176,14 +176,17 @@ static int generate_meminfo(struct procfs_buffer *b)
 }
 
 /* Per-CPU idle time comes from cpu_idle_ticks, busy time is the rest of
-   the uptime, all reported as user (QNX has no user/system split).  The
-   counters QNX can't give are 0. */
+   the uptime, all reported as user (QNX has no user/system split).
+   procs_running is loadavg's R (procfs_thread_counts); the counters QNX
+   can't give are 0, processes and procs_blocked among them. */
 static int generate_stat(struct procfs_buffer *b)
 {
     unsigned cpu, cpus = _syspage_ptr->num_cpu;
     uint64_t uptime = boot_nanoseconds() / 10000000u;
     uint64_t user_total = 0, idle_total = 0;
     uint64_t *user, *idle;
+    unsigned running, total;
+    int32_t last_pid;
     int result = 0;
 
     if (cpus == 0) return -EIO;
@@ -207,17 +210,25 @@ static int generate_stat(struct procfs_buffer *b)
             (unsigned long long)user[cpu], (unsigned long long)idle[cpu]);
     free(user);
     if (result != 0) return result;
+    result = procfs_thread_counts(&running, &total, &last_pid);
+    if (result != 0) return result;
     return procfs_printf(b,
-        "intr 0\nctxt 0\nbtime %llu\nprocesses 0\nprocs_running 1\n"
+        "intr 0\nctxt 0\nbtime %llu\nprocesses 0\nprocs_running %u\n"
         "procs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n",
-        (unsigned long long)SYSPAGE_ENTRY(qtime)->boot_time);
+        (unsigned long long)SYSPAGE_ENTRY(qtime)->boot_time, running);
 }
 
-/* The load averages are 0: QNX has none.  The 1/1 counts and the last pid
-   are part 1's value; part 3 replaces them with the visible processes. */
+/* The load averages are 0: QNX has none.  R/T are the running and all
+   visible threads (helpers excluded; the reader counts as running), and
+   the last field is the visible pid started last. */
 static int generate_loadavg(struct procfs_buffer *b)
 {
-    return procfs_printf(b, "0.00 0.00 0.00 1/1 %d\n", (int)getpid());
+    unsigned running, total;
+    int32_t last_pid;
+    int result = procfs_thread_counts(&running, &total, &last_pid);
+    if (result != 0) return result;
+    return procfs_printf(b, "0.00 0.00 0.00 %u/%u %d\n", running, total,
+        (int)last_pid);
 }
 
 /* A version-4 random UUID from /dev/urandom. */

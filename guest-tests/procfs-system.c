@@ -18,7 +18,9 @@
  *      delta summed over all CPUs is >= 100 ticks and the user+idle delta
  *      over all CPUs is 150*N +- 15%
  *   14 uptime: first value within 2 s of sysinfo; 0 <= second <= N*first+1
- *   15 loadavg is "0.00 0.00 0.00 1/1 <getpid()>\n"
+ *   15 with a sleeping child, loadavg is "0.00 0.00 0.00 R/T L\n" with
+ *      1 <= R <= T, T >= 2 and at least the number of pids a /proc listing
+ *      just before gave, and L one of them
  *   16 uuid: two reads, 36 chars + \n, lowercase hex 8-4-4-4-12, version 4,
  *      variant 89ab, different
  *   17 pid_max "2147483647\n"; overcommit_memory "2\n"
@@ -26,8 +28,10 @@
  *      and devpts lines; getmntent on a symlink to /proc/mounts gives the
  *      same first entry
  *   19 version equals uname
+ *   20 stat: procs_running is at least 1 and at most loadavg's T
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mntent.h>
@@ -271,17 +275,71 @@ static void check_uptime(struct sysinfo *info)
         fail_plain(14);
 }
 
+/* A run of digits at *p (advanced past it) into *value: 1, or 0 when
+   there is none. */
+static int digits(const char **p, unsigned long *value)
+{
+    const char *s = *p;
+    *value = 0;
+    if (*s < '0' || *s > '9') return 0;
+    while (*s >= '0' && *s <= '9')
+        *value = *value * 10 + (unsigned long)(*s++ - '0');
+    *p = s;
+    return 1;
+}
+
+static unsigned long listed_pids[4096];
+
 static void check_loadavg(void)
 {
-    unsigned long pid = 0;
-    char tail = 0;
-    int consumed = 0;
+    unsigned long running, total, last, procs = 0, value;
+    size_t listed = 0, i;
+    int found = 0;
+    const char *p;
+    struct dirent *entry;
+    DIR *directory;
+    /* A sleeping child: another visible process, so T is at least 2. */
+    pid_t child = fork();
+
+    if (child < 0) fail(15);
+    if (child == 0) {
+        alarm(20);
+        for (;;) pause();
+    }
+    /* The listing stores the visible set; loadavg reuses it (< 2 s). */
+    directory = opendir("/proc");
+    if (directory == 0) fail(15);
+    while ((entry = readdir(directory)) != 0) {
+        p = entry->d_name;
+        if (*p == '0' || !digits(&p, &value) || *p != '\0') continue;
+        if (listed == sizeof(listed_pids) / sizeof(listed_pids[0]))
+            fail_plain(15);
+        listed_pids[listed++] = value;
+    }
+    closedir(directory);
     if (slurp("/proc/loadavg", body, sizeof(body)) < 0) fail(15);
-    if (strncmp(body, "0.00 0.00 0.00 1/1 ", 19) != 0 ||
-            sscanf(body + 19, "%lu%c%n", &pid, &tail, &consumed) != 2 ||
-            tail != '\n' || body[19 + consumed] != '\0' ||
-            pid != (unsigned long)getpid())
+    p = body + 15;
+    if (strncmp(body, "0.00 0.00 0.00 ", 15) != 0 ||
+            !digits(&p, &running) || *p++ != '/' ||
+            !digits(&p, &total) || *p++ != ' ' ||
+            !digits(&p, &last) || *p++ != '\n' || *p != '\0')
         fail_plain(15);
+    for (i = 0; i != listed; ++i)
+        if (listed_pids[i] == last) found = 1;
+    fprintf(stderr, "procfs-system: loadavg %lu/%lu %lu, %zu listed\n",
+        running, total, last, listed);
+    if (running < 1 || running > total || total < listed || total < 2 ||
+            !found)
+        fail_plain(15);
+    /* procs_running is the same R: at least the reader, at most T. */
+    if (slurp("/proc/stat", body, sizeof(body)) < 0) fail(20);
+    p = strstr(body, "\nprocs_running ");
+    if (p == 0) fail_plain(20);
+    p += 15;
+    if (!digits(&p, &procs) || *p != '\n' || procs < 1 || procs > total)
+        fail_plain(20);
+    kill(child, SIGKILL);
+    waitpid(child, 0, 0);
 }
 
 static void check_uuid(void)

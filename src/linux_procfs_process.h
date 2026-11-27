@@ -57,6 +57,13 @@ uint64_t procfs_process_vm_bytes(int as_fd);        /* MAPINFO total, 0 */
 uint64_t procfs_process_resident_pages(int32_t pid); /* vmstat map_size, 0 */
 /* Visible pids ascending, malloc'd; fresh = 1 always rescans.  0 / -errno. */
 int procfs_visible_pids(int32_t **pids, size_t *count, int fresh);
+/* Over the visible pids (procfs_visible_pids with fresh = 0: a set less
+   than 2 s old is reused) and their visible threads, helpers excluded:
+   *running those running or ready, the caller's thread always among
+   them; *total all of them; *last_pid the visible pid started last.
+   0 / -errno. */
+int procfs_thread_counts(unsigned *running, unsigned *total,
+    int32_t *last_pid);
 int32_t procfs_shown_tid(int32_t pid, int qnx_tid);   /* pid + n - 1 */
 int procfs_qnx_tid(int32_t pid, int32_t shown);      /* n, or 0 if out of range */
 

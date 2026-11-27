@@ -58,6 +58,9 @@ fi
 # listing (its parent is this native shell), per-pid owners and live
 # bindings against a child it execs.
 run_rootfs_fixture procfs-others
+# The CPU cost of an htop-like pass over /proc with 20 and then 60 sleeping
+# children: at most 250 ms per pass, and linear in the pid count.
+run_rootfs_fixture procfs-bench
 
 # "names": the fixture names its threads
 # and starts the helper threads; phase5-others-probe --threads reads the

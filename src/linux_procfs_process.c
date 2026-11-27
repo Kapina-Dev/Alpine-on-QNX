@@ -3,7 +3,9 @@
  * process, read without its cooperation (linux_procfs_process.h).
  *
  * Descriptors: the cached process's as fd is hidden (at or above the
- * hidden base) and lives until the outermost procfs scope ends.  Every
+ * hidden base) and lives until the outermost procfs scope ends; the as fd
+ * procfs_thread_counts opens per process is hidden too and closed before
+ * it moves on.  Every
  * other host fd here (the /proc scan, QNX cmdline, exefile and vmstat, the
  * ELF a detection reads) is opened and closed inside one transient window,
  * which takes no other lock and iterates no guest fd.
@@ -656,6 +658,74 @@ int procfs_visible_pids(int32_t **pids, size_t *count, int fresh)
     free(old);
     *pids = set;
     *count = used;
+    return 0;
+}
+
+/* ---- thread counts (loadavg, /proc/stat) ---- */
+
+/* One visible process's threads, helpers skipped: *total gets them all,
+   *running those QNX runs or has ready (R), the caller's own thread
+   always among them (it is running this code).  0, or -ESRCH when the
+   process can't be read now (it has gone: not counted).  The as fd is
+   hidden, so no transient window is held across the devctls (a process
+   QNX is busy with can stall them, and a window would stall fork). */
+static int count_process(int32_t pid, int32_t self, int caller_tid,
+    unsigned *running, unsigned *total, uint64_t *start_time)
+{
+    char path[64], name[_NTO_THREAD_NAME_MAX + 1];
+    debug_process_t info;
+    debug_thread_t thread;
+    int fd, tid = 1, result = 0;
+
+    snprintf(path, sizeof(path), "/proc/%d/as", (int)pid);
+    fd = guest_fd_open_hidden(path, O_RDONLY);
+    if (fd < 0) result = -ESRCH;
+    else if (devctl(fd, DCMD_PROC_INFO, &info, sizeof(info), 0) != EOK)
+        result = -ESRCH;
+    else {
+        *start_time = info.start_time;
+        while (tid <= QNX_TID_LIMIT && next_thread(fd, tid, &thread)) {
+            thread_name(fd, thread.tid, name);
+            tid = thread.tid + 1;
+            if (helper_name(name)) continue;
+            ++*total;
+            if (procfs_state_letter(thread.state) == 'R' ||
+                    (pid == self && (int)thread.tid == caller_tid))
+                ++*running;
+        }
+    }
+    if (fd >= 0) close(fd);
+    return result;
+}
+
+int procfs_thread_counts(unsigned *running, unsigned *total,
+    int32_t *last_pid)
+{
+    int32_t *pids, self = (int32_t)getpid();
+    int caller_tid = (int)pthread_self();
+    uint64_t latest = 0;
+    size_t count, i;
+    int result = procfs_visible_pids(&pids, &count, 0);
+
+    if (result != 0) return result;
+    *running = *total = 0;
+    *last_pid = self;
+    for (i = 0; i != count; ++i) {
+        unsigned r = 0, t = 0;
+        uint64_t start = 0;
+        if (count_process(pids[i], self, caller_tid, &r, &t, &start) != 0)
+            continue;
+        *running += r;
+        *total += t;
+        if (start >= latest) {
+            latest = start;
+            *last_pid = pids[i];
+        }
+    }
+    free(pids);
+    /* The caller runs even when its own as can't be read. */
+    if (*running == 0) *running = 1;
+    if (*total < *running) *total = *running;
     return 0;
 }
 
