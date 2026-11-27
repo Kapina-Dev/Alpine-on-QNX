@@ -971,10 +971,11 @@ static int32_t linux_getdents64(int fd, void *guest_buffer, size_t capacity)
         uint64_t inode;
         int64_t offset;
         const char *name;
+        unsigned char type;
         size_t name_length, record_length;
         uint16_t short_length;
         int status = guest_fd_object_directory_entry(object, &inode, &name,
-            &offset);
+            &offset, &type);
         if (status < 0) {
             if (used == 0) result = -(int32_t)linux_errno_number(errno);
             break;
@@ -992,13 +993,37 @@ static int32_t linux_getdents64(int fd, void *guest_buffer, size_t capacity)
         memcpy(buffer + used, &inode, 8);
         memcpy(buffer + used + 8, &offset, 8);
         memcpy(buffer + used + 16, &short_length, 2);
-        buffer[used + 18] = 0;
+        buffer[used + 18] = type;
         memcpy(buffer + used + 19, name, name_length);
         used += record_length;
         guest_fd_object_directory_advance(object);
     }
     guest_fd_put(object);
     return result != 0 ? result : (int32_t)used;
+}
+
+/* lseek on a directory fd (a path object or a procfs directory): handled
+   here, 1 with *result set, else 0 for the native lseek. */
+static int directory_seek(int fd, int64_t offset, int whence,
+    int32_t *result, int64_t *position)
+{
+    struct guest_fd_object *object;
+    struct stat64 status;
+    int handled = 0, type;
+
+    if (guest_fd_is_hidden(fd)) return 0;
+    type = guest_fd_type_of(fd);
+    if (type != GUEST_FD_PATH && type != GUEST_FD_PROCFS) return 0;
+    object = guest_fd_acquire(fd);
+    if (object == 0) return 0;
+    if ((linux_procfs_fstat(fd, &status) || fstat64(fd, &status) == 0) &&
+            S_ISDIR(status.st_mode)) {
+        handled = 1;
+        *result = guest_fd_object_directory_seek(object, offset, whence,
+            position) == 0 ? 0 : -(int32_t)linux_errno_number(errno);
+    }
+    guest_fd_put(object);
+    return handled;
 }
 
 static int32_t linux_close_fd(int fd)
@@ -2004,6 +2029,24 @@ void linux_syscall_dispatch(ucontext_t *context)
         break;
     }
     case LINUX_NR_READV:
+        if (procfs_fd((int)context->uc_mcontext.cpu.gpr[0])) {
+            int vector_fd = (int)context->uc_mcontext.cpu.gpr[0];
+            if (linux_procfs_path_only(vector_fd)) {
+                result = -EBADF;
+                break;
+            }
+            if (procfs_directory_fd(vector_fd)) {
+                result = -EISDIR;
+                break;
+            }
+            if (lseek(vector_fd, 0, SEEK_CUR) == 0)
+                linux_procfs_refresh(vector_fd);
+            result = linux_result(readv(vector_fd,
+                (const struct iovec *)context->uc_mcontext.cpu.gpr[1],
+                (int)context->uc_mcontext.cpu.gpr[2]));
+            linux_epoll_note_io(vector_fd);
+            break;
+        }
         if (!typed_vector_io((int)context->uc_mcontext.cpu.gpr[0],
                 (const struct iovec *)context->uc_mcontext.cpu.gpr[1],
                 (int)context->uc_mcontext.cpu.gpr[2], 0, &result))
@@ -2169,16 +2212,35 @@ void linux_syscall_dispatch(ucontext_t *context)
             (const char *)context->uc_mcontext.cpu.gpr[0]) == 0 ? 0 :
             -(int32_t)linux_errno_number(errno);
         break;
-    case LINUX_NR_LSEEK:
+    case LINUX_NR_LSEEK: {
+        int64_t position = 0;
+        if (directory_seek((int)context->uc_mcontext.cpu.gpr[0],
+                (int32_t)context->uc_mcontext.cpu.gpr[1],
+                (int)context->uc_mcontext.cpu.gpr[2], &result, &position)) {
+            if (result == 0) result = (int32_t)position;
+            break;
+        }
         result = linux_result(lseek((int)context->uc_mcontext.cpu.gpr[0],
             (off_t)(int32_t)context->uc_mcontext.cpu.gpr[1],
             (int)context->uc_mcontext.cpu.gpr[2]));
         break;
+    }
     case LINUX_NR_LLSEEK: {
         uint64_t unsigned_offset =
             ((uint64_t)context->uc_mcontext.cpu.gpr[1] << 32) |
             context->uc_mcontext.cpu.gpr[2];
-        off64_t offset = lseek64((int)context->uc_mcontext.cpu.gpr[0],
+        int64_t position;
+        off64_t offset;
+        if (directory_seek((int)context->uc_mcontext.cpu.gpr[0],
+                (int64_t)unsigned_offset,
+                (int)context->uc_mcontext.cpu.gpr[4], &result, &position)) {
+            if (result == 0) {
+                uint64_t stored = (uint64_t)position;
+                memcpy((void *)context->uc_mcontext.cpu.gpr[3], &stored, 8);
+            }
+            break;
+        }
+        offset = lseek64((int)context->uc_mcontext.cpu.gpr[0],
             (off64_t)unsigned_offset, (int)context->uc_mcontext.cpu.gpr[4]);
         if (offset == (off64_t)-1) result = -linux_errno_number(errno);
         else {

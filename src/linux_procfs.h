@@ -114,8 +114,19 @@ int linux_procfs_list(const char *guest_path, char **names, size_t *count);
    guest_fd_object_directory_entry (1 entry, 0 at the end, -1 and errno). */
 struct guest_fd_object;
 int linux_procfs_directory_entry(struct guest_fd_object *object,
-    uint64_t *inode, const char **name, int64_t *offset);
+    uint64_t *inode, const char **name, int64_t *offset,
+    unsigned char *type);
 void linux_procfs_directory_advance(struct guest_fd_object *object);
+/* lseek on a procfs directory object.  Entry k has d_off k + 1.  SEEK_SET
+   moves the cursor (offset 0 also rebuilds the listing), SEEK_CUR with 0
+   reports it, other requests are EINVAL.  0, or -1 with errno. */
+int linux_procfs_directory_seek(struct guest_fd_object *object,
+    int64_t offset, int whence, int64_t *result);
+/* Linux d_type values of listed entries. */
+#define LINUX_DT_UNKNOWN 0
+#define LINUX_DT_DIR 4
+#define LINUX_DT_REG 8
+#define LINUX_DT_LNK 10
 /* fd carries GUEST_FD_PROCFS: fills *out, returns 1; else 0. */
 int linux_procfs_fstat(int fd, struct stat64 *out);
 /* fd is a procfs fd whose reads fail EBADF (opened with O_PATH, or

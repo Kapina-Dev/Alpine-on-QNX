@@ -702,15 +702,16 @@ int32_t linux_procfs_statfs(const char *guest_path, size_t guest_size,
 /* The object's data: is-directory, is-symlink (always with path_only),
    opened with O_PATH (no reads, no listing), the Linux access mode it was
    opened with (0 read, 1 write, 2 both), the directory listing (names is
-   one block of NUL-separated names, built at open) with its read
-   position, the inode of ".." and the guest path. */
+   one block of records, a d_type byte then the NUL-terminated name, built
+   at open) with its read position (name_offset is where the cursor's
+   record starts), the inode of ".." and the guest path. */
 struct procfs_data {
     int directory;
     int symlink;
     int path_only;
     int access;
     char *names;
-    size_t count, cursor;
+    size_t count, cursor, name_offset;
     uint64_t parent_inode;
     char path[];
 };
@@ -725,19 +726,22 @@ struct list_context {
 
 /* Adds the first component of path below the listed directory, unless
    it is already there.  path must start with directory and a '/'. */
-static void list_add(struct list_context *list, const char *path)
+static void list_add(struct list_context *list, const char *path,
+    unsigned char type)
 {
     const char *child = path + list->prefix_length + 1, *cursor;
     size_t length = strcspn(child, "/"), seen;
 
     if (list->failed) return;
+    if (child[length] == '/') type = LINUX_DT_DIR;
     for (cursor = list->block, seen = 0; seen != list->total; ++seen) {
-        if (strlen(cursor) == length && strncmp(cursor, child, length) == 0)
+        if (strlen(cursor + 1) == length &&
+                strncmp(cursor + 1, child, length) == 0)
             return;
-        cursor += strlen(cursor) + 1;
+        cursor += strlen(cursor + 1) + 2;
     }
-    if (list->capacity - list->used < length + 1) {
-        size_t capacity = list->capacity * 2 + length + 1;
+    if (list->capacity - list->used < length + 2) {
+        size_t capacity = list->capacity * 2 + length + 2;
         char *grown = realloc(list->block, capacity);
         if (grown == 0) {
             list->failed = 1;
@@ -746,9 +750,10 @@ static void list_add(struct list_context *list, const char *path)
         list->block = grown;
         list->capacity = capacity;
     }
-    memcpy(list->block + list->used, child, length);
-    list->block[list->used + length] = '\0';
-    list->used += length + 1;
+    list->block[list->used] = (char)type;
+    memcpy(list->block + list->used + 1, child, length);
+    list->block[list->used + 1 + length] = '\0';
+    list->used += length + 2;
     ++list->total;
 }
 
@@ -760,12 +765,15 @@ static int under_directory(const struct list_context *list, const char *path)
 
 static int list_visit(const char *path, void *context)
 {
-    list_add(context, path);
+    const struct procfs_file *file = find_file(path);
+    list_add(context, path, file != 0 && file->kind == PROCFS_SYMLINK ?
+        LINUX_DT_LNK : LINUX_DT_REG);
     return 0;
 }
 
 /* Entries of a directory: ".", "..", then each distinct child name in
-   table order.  Presence is checked once per row under one scope. */
+   table order (each with its d_type byte).  Presence is checked once per
+   row under one scope. */
 int linux_procfs_list(const char *guest_path, char **names, size_t *count)
 {
     enum node_kind kind = node_kind(guest_path);
@@ -778,10 +786,10 @@ int linux_procfs_list(const char *guest_path, char **names, size_t *count)
     list.capacity = 256;
     list.block = malloc(list.capacity);
     if (list.block == 0) return -LINUX_ENOMEM;
-    memcpy(list.block, ".\0..\0", 5);
+    memcpy(list.block, "\x04.\0\x04..\0", 7);
     list.directory = guest_path;
     list.prefix_length = strlen(guest_path);
-    list.used = 5;
+    list.used = 7;
     list.total = 2;
     list.failed = 0;
     procfs_scope_enter();
@@ -789,7 +797,7 @@ int linux_procfs_list(const char *guest_path, char **names, size_t *count)
     procfs_scope_leave();
     for (i = 0; i != ALWAYS_COUNT; ++i)
         if (under_directory(&list, always_directories[i]))
-            list_add(&list, always_directories[i]);
+            list_add(&list, always_directories[i], LINUX_DT_DIR);
     if (list.failed) {
         free(list.block);
         return -LINUX_ENOMEM;
@@ -966,10 +974,10 @@ static int32_t attach_object(int fd, const char *guest_path,
         /* Another process's directory (exec restore): its entries can't
            be listed here, so only "." and "..". */
         if (foreign_path(guest_path)) {
-            data->names = malloc(5);
+            data->names = malloc(7);
             if (data->names == 0) result = -LINUX_ENOMEM;
             else {
-                memcpy(data->names, ".\0..\0", 5);
+                memcpy(data->names, "\x04.\0\x04..\0", 7);
                 data->count = 2;
             }
         } else
@@ -1009,12 +1017,12 @@ static int procfs_restore(int fd, int hidden_fd, int second_hidden_fd,
 }
 
 int linux_procfs_directory_entry(struct guest_fd_object *object,
-    uint64_t *inode, const char **name, int64_t *offset)
+    uint64_t *inode, const char **name, int64_t *offset,
+    unsigned char *type)
 {
     struct procfs_data *data = guest_fd_object_data(object);
-    const char *cursor = data->names;
+    const char *cursor;
     char child[PATH_MAX];
-    size_t i;
 
     if (data->path_only) {
         errno = EBADF;
@@ -1025,7 +1033,9 @@ int linux_procfs_directory_entry(struct guest_fd_object *object,
         return -1;
     }
     if (data->cursor >= data->count) return 0;
-    for (i = 0; i != data->cursor; ++i) cursor += strlen(cursor) + 1;
+    cursor = data->names + data->name_offset;
+    *type = (unsigned char)cursor[0];
+    ++cursor;
     if (data->cursor == 0) *inode = path_inode(data->path);
     else if (data->cursor == 1) *inode = data->parent_inode;
     else {
@@ -1044,7 +1054,55 @@ int linux_procfs_directory_entry(struct guest_fd_object *object,
 void linux_procfs_directory_advance(struct guest_fd_object *object)
 {
     struct procfs_data *data = guest_fd_object_data(object);
-    if (data->cursor < data->count) ++data->cursor;
+    if (data->cursor >= data->count) return;
+    data->name_offset += strlen(data->names + data->name_offset + 1) + 2;
+    ++data->cursor;
+}
+
+/* lseek on a directory: SEEK_SET moves the cursor to entry offset (past
+   the end is the end), offset 0 also rebuilds the listing; SEEK_CUR 0
+   reports the cursor; anything else is EINVAL. */
+int linux_procfs_directory_seek(struct guest_fd_object *object,
+    int64_t offset, int whence, int64_t *result)
+{
+    struct procfs_data *data = guest_fd_object_data(object);
+    size_t target, i, position = 0;
+
+    if (data->path_only) {
+        errno = EBADF;
+        return -1;
+    }
+    if (!data->directory) {
+        errno = ENOTDIR;
+        return -1;
+    }
+    if (whence == SEEK_CUR && offset == 0) {
+        *result = (int64_t)data->cursor;
+        return 0;
+    }
+    if (whence != SEEK_SET || offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (offset == 0 && !foreign_path(data->path)) {
+        char *names;
+        size_t count;
+        int32_t status = linux_procfs_list(data->path, &names, &count);
+        if (status != 0) {
+            errno = status == -LINUX_ENOMEM ? ENOMEM : ENOENT;
+            return -1;
+        }
+        free(data->names);
+        data->names = names;
+        data->count = count;
+    }
+    target = (uint64_t)offset > data->count ? data->count : (size_t)offset;
+    for (i = 0; i != target; ++i)
+        position += strlen(data->names + position + 1) + 2;
+    data->cursor = target;
+    data->name_offset = position;
+    *result = (int64_t)target;
+    return 0;
 }
 
 int linux_procfs_object_host_path(struct guest_fd_object *object,

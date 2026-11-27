@@ -385,11 +385,13 @@ static int load_directory(struct path_data *data)
 }
 
 int guest_fd_object_directory_entry(struct guest_fd_object *object,
-    uint64_t *inode, const char **name, int64_t *offset)
+    uint64_t *inode, const char **name, int64_t *offset,
+    unsigned char *type)
 {
     struct path_data *data;
     if (object != 0 && object->type == GUEST_FD_PROCFS)
-        return linux_procfs_directory_entry(object, inode, name, offset);
+        return linux_procfs_directory_entry(object, inode, name, offset,
+            type);
     if (object == 0 || object->type != GUEST_FD_PATH) {
         errno = EBADF;
         return -1;
@@ -400,7 +402,39 @@ int guest_fd_object_directory_entry(struct guest_fd_object *object,
     *inode = data->entries[data->cursor].inode;
     *name = data->entries[data->cursor].name;
     *offset = (int64_t)data->cursor + 1;
+    *type = 0;
     return 1;
+}
+
+int guest_fd_object_directory_seek(struct guest_fd_object *object,
+    int64_t offset, int whence, int64_t *result)
+{
+    struct path_data *data;
+    if (object != 0 && object->type == GUEST_FD_PROCFS)
+        return linux_procfs_directory_seek(object, offset, whence, result);
+    if (object == 0 || object->type != GUEST_FD_PATH) {
+        errno = EBADF;
+        return -1;
+    }
+    data = guest_fd_object_data(object);
+    if (whence == SEEK_CUR && offset == 0) {
+        *result = (int64_t)data->cursor;
+        return 0;
+    }
+    if (whence != SEEK_SET || offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (offset == 0) {
+        /* a fresh listing at the next read */
+        free_entries(data);
+        data->loaded = 0;
+        data->cursor = 0;
+    } else if (!data->loaded && load_directory(data) != 0) return -1;
+    if ((uint64_t)offset > data->count) offset = (int64_t)data->count;
+    data->cursor = (size_t)offset;
+    *result = offset;
+    return 0;
 }
 
 void guest_fd_object_directory_advance(struct guest_fd_object *object)

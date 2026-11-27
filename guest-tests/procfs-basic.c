@@ -65,6 +65,17 @@
  *      pwrite on an O_RDONLY fd fails EBADF, a read on an O_WRONLY fd
  *      EBADF; F_GETFL shows each access mode; /proc/version O_WRONLY is
  *      still EACCES
+ *   40 readv of /proc/self/status into three 200-byte iovecs returns more
+ *      than 64 bytes, and the Name:/Pid: lines equal a read after
+ *      lseek(0); readv on an O_PATH fd EBADF, on a directory EISDIR
+ *   41 rewinddir of /proc/self/fd after opening a new fd shows the new fd
+ *      (opendir/read all/open/rewinddir/read all)
+ *   42 telldir at the third entry, read on to the end, seekdir back: the
+ *      next name is the third entry's
+ *   43 the same rewind on a /tmp directory after creating a file
+ *   44 d_type in /proc: self DT_LNK, stat DT_REG, own pid DT_DIR
+ *   45 lseek(dirfd, 0, SEEK_END) is EINVAL (procfs and /tmp directories),
+ *      and a negative SEEK_SET too
  *   35 (last, it execs) exec carry: a /proc/uptime fd without FD_CLOEXEC
  *      survives execve of this fixture, with no FD_CLOEXEC from a plain open (fstat 0444, st_dev 0x15, a later
  *      read is larger); a /proc/version fd left close-on-exec is gone
@@ -79,6 +90,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <sys/sendfile.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -637,6 +649,146 @@ int main(int argc, char **argv)
         close(reader);
         close(writer);
         if (!expect_errno(open("/proc/version", O_WRONLY), EACCES)) fail(39);
+    }
+
+    /* 40 */
+    {
+        char first[600], second[600];
+        struct iovec vector[3];
+        const char *keys[2] = { "Name:", "Pid:" };
+        int status_fd = open("/proc/self/status", O_RDONLY), k, other_fd;
+        for (k = 0; k != 3; ++k) {
+            vector[k].iov_base = first + 200 * k;
+            vector[k].iov_len = 200;
+        }
+        if (status_fd < 0) fail(40);
+        length = readv(status_fd, vector, 3);
+        if (length <= 64) { errno = 0; fail(40); }
+        if (lseek(status_fd, 0, SEEK_SET) != 0 ||
+                read(status_fd, second, 600) < 64) {
+            errno = 0;
+            fail(40);
+        }
+        /* readv fills 200 bytes per iovec; compare the key lines */
+        for (k = 0; k != 2; ++k) {
+            const char *a = memmem(first, 200, keys[k], strlen(keys[k]));
+            const char *b = memmem(second, 200, keys[k], strlen(keys[k]));
+            size_t n;
+            if (a == 0 || b == 0) { errno = 0; fail(40); }
+            n = strcspn(a, "\n");
+            if (strncmp(a, b, n + 1) != 0) { errno = 0; fail(40); }
+        }
+        close(status_fd);
+        other_fd = open("/proc/uptime", O_PATH);
+        errno = 0;
+        if (other_fd < 0 || readv(other_fd, vector, 3) != -1 ||
+                errno != EBADF) fail(40);
+        close(other_fd);
+        other_fd = open("/proc", O_RDONLY | O_DIRECTORY);
+        errno = 0;
+        if (other_fd < 0 || readv(other_fd, vector, 3) != -1 ||
+                errno != EISDIR) fail(40);
+        close(other_fd);
+    }
+
+    /* 41 */
+    {
+        DIR *directory = opendir("/proc/self/fd");
+        struct dirent *entry;
+        int extra, found = 0;
+        char wanted[16];
+        if (directory == 0) fail(41);
+        while (readdir(directory) != 0) {}
+        extra = open("/proc/version", O_RDONLY);
+        if (extra < 0) fail(41);
+        snprintf(wanted, sizeof(wanted), "%d", extra);
+        rewinddir(directory);
+        while ((entry = readdir(directory)) != 0)
+            if (strcmp(entry->d_name, wanted) == 0) found = 1;
+        closedir(directory);
+        close(extra);
+        if (!found) { errno = 0; fail(41); }
+    }
+
+    /* 42 */
+    {
+        DIR *directory = opendir("/proc");
+        struct dirent *entry;
+        char third[256];
+        long position;
+        int i;
+        if (directory == 0) fail(42);
+        for (i = 0; i != 2; ++i)
+            if (readdir(directory) == 0) fail(42);
+        position = telldir(directory);
+        entry = readdir(directory);
+        if (entry == 0) fail(42);
+        snprintf(third, sizeof(third), "%s", entry->d_name);
+        while (readdir(directory) != 0) {}
+        seekdir(directory, position);
+        entry = readdir(directory);
+        if (entry == 0 || strcmp(entry->d_name, third) != 0) {
+            errno = 0;
+            fail(42);
+        }
+        closedir(directory);
+    }
+
+    /* 43 */
+    {
+        DIR *directory;
+        struct dirent *entry;
+        int made, found = 0;
+        mkdir("/tmp/procfs-basic-dir", 0700);
+        directory = opendir("/tmp/procfs-basic-dir");
+        if (directory == 0) fail(43);
+        while (readdir(directory) != 0) {}
+        made = open("/tmp/procfs-basic-dir/new", O_CREAT | O_WRONLY, 0600);
+        if (made < 0) fail(43);
+        close(made);
+        rewinddir(directory);
+        while ((entry = readdir(directory)) != 0)
+            if (strcmp(entry->d_name, "new") == 0) found = 1;
+        closedir(directory);
+        unlink("/tmp/procfs-basic-dir/new");
+        rmdir("/tmp/procfs-basic-dir");
+        if (!found) { errno = 0; fail(43); }
+    }
+
+    /* 44 */
+    {
+        DIR *directory = opendir("/proc");
+        struct dirent *entry;
+        int link_ok = 0, file_ok = 0, pid_ok = 0;
+        char own[16];
+        if (directory == 0) fail(44);
+        snprintf(own, sizeof(own), "%d", (int)getpid());
+        while ((entry = readdir(directory)) != 0) {
+            if (strcmp(entry->d_name, "self") == 0)
+                link_ok = entry->d_type == DT_LNK;
+            else if (strcmp(entry->d_name, "stat") == 0)
+                file_ok = entry->d_type == DT_REG;
+            else if (strcmp(entry->d_name, own) == 0)
+                pid_ok = entry->d_type == DT_DIR;
+        }
+        closedir(directory);
+        if (!link_ok || !file_ok || !pid_ok) { errno = 0; fail(44); }
+    }
+
+    /* 45 */
+    {
+        int proc_fd = open("/proc", O_RDONLY | O_DIRECTORY);
+        int tmp_fd = open("/tmp", O_RDONLY | O_DIRECTORY);
+        if (proc_fd < 0 || tmp_fd < 0) fail(45);
+        errno = 0;
+        if (!expect_errno((int)lseek(proc_fd, 0, SEEK_END), EINVAL))
+            fail(45);
+        if (!expect_errno((int)lseek(tmp_fd, 0, SEEK_END), EINVAL))
+            fail(45);
+        if (!expect_errno((int)lseek(proc_fd, -1, SEEK_SET), EINVAL))
+            fail(45);
+        close(proc_fd);
+        close(tmp_fd);
     }
 
     /* 35: execs this fixture, so it runs last */

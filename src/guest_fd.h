@@ -172,10 +172,18 @@ int linux_procfs_object_host_path(struct guest_fd_object *object,
    from it, so deleting entries while iterating (rm -r) never shifts the
    position, and no directory stream stays open between calls.
    Returns 1 with the entry at the cursor (not consumed), 0 at the end, or
-   -1 with errno.  *offset is the d_off cookie of the following entry. */
+   -1 with errno.  *offset is the d_off cookie of the following entry and
+   *type its Linux d_type (0, unknown, for a path directory). */
 int guest_fd_object_directory_entry(struct guest_fd_object *object,
-    uint64_t *inode, const char **name, int64_t *offset);
+    uint64_t *inode, const char **name, int64_t *offset,
+    unsigned char *type);
 void guest_fd_object_directory_advance(struct guest_fd_object *object);
+/* lseek on a directory object (path or procfs): SEEK_SET moves the cursor
+   to entry number offset, offset 0 also takes a fresh listing, SEEK_CUR with
+   0 reports the cursor, anything else is EINVAL.  0 with *result set, or -1
+   with errno. */
+int guest_fd_object_directory_seek(struct guest_fd_object *object,
+    int64_t offset, int whence, int64_t *result);
 
 /* Dispatch to a typed object's ops.  Return 0 when the fd is native (or
    the object lacks the op): the caller does the native call.  The read and
