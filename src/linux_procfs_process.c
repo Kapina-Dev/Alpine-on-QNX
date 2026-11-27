@@ -8,6 +8,9 @@
  * ELF a detection reads) is opened and closed inside one transient window,
  * which takes no other lock and iterates no guest fd.
  *
+ * The procfs_other_* generators at the end make another process's
+ * per-process files from these sources.
+ *
  * Locks: the visible-pid cache's mutex only, a leaf: it is never held
  * across a syscall, an allocation or another lock.  The detection cache
  * and the cached process are thread-local.
@@ -26,6 +29,7 @@
 #include <string.h>
 #include <sys/neutrino.h>
 #include <sys/procfs.h>
+#include <sys/syspage.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -221,15 +225,16 @@ int procfs_process_is_linuxemu(struct procfs_process *p)
     struct stat64 status;
     struct core_identity *slot;
     unsigned i;
-    int fd;
+    int fd, open_error;
 
     if (p->linuxemu >= 0) return p->linuxemu;
+    /* No exefile (the process is exiting), or a path that names nothing
+       now: it can't be told, so the caller treats the process as gone.
+       Treating it as native would serve a Linuxemu process's raw QNX argv
+       (the core's own arguments, host paths) as its cmdline. */
     if (read_exefile(p->pid, path, sizeof(path)) != 0 ||
-            stat64(path, &status) != 0) {
-        /* Unknown: not a Linuxemu core as far as anyone can tell. */
-        p->linuxemu = 0;
-        return 0;
-    }
+            stat64(path, &status) != 0)
+        return -ESRCH;
     for (i = 0; i != CORE_CACHE_SIZE; ++i) {
         slot = &core_cache[i];
         if (slot->valid && slot->dev == status.st_dev &&
@@ -241,10 +246,21 @@ int procfs_process_is_linuxemu(struct procfs_process *p)
     }
     guest_fd_transient_begin();
     fd = open(path, O_RDONLY | O_CLOEXEC);
-    p->linuxemu = fd >= 0 ? elf_has_marker(fd) : 0;
-    if (fd >= 0) close(fd);
+    open_error = fd < 0 ? errno : 0;
+    if (fd >= 0) {
+        p->linuxemu = elf_has_marker(fd);
+        close(fd);
+    }
     guest_fd_transient_end();
-    if (fd < 0) return p->linuxemu;   /* not cached: may be readable later */
+    if (fd < 0) {
+        /* A binary the reader may run but not read is no core Linuxemu
+           started (the core is always readable to its user): native,
+           though not cached, since it may become readable.  Any other
+           failure (the file went away meanwhile) can't be told. */
+        if (open_error != EACCES && open_error != EPERM) return -ESRCH;
+        p->linuxemu = 0;
+        return 0;
+    }
     slot = &core_cache[core_next];
     core_next = (core_next + 1) % CORE_CACHE_SIZE;
     slot->valid = 1;
@@ -350,7 +366,8 @@ int procfs_process_argv(struct procfs_process *p, struct procfs_buffer *argv,
     const char *arguments[6];
     size_t offset, first = 0, start;
     unsigned count = 0;
-    int result = read_qnx_file(p->pid, "cmdline", &qnx, (size_t)1 << 20);
+    int linuxemu, result = read_qnx_file(p->pid, "cmdline", &qnx,
+        (size_t)1 << 20);
 
     if (exe_size != 0) exe[0] = '\0';
     if (result == 0 && qnx.length != 0 && qnx.data[qnx.length - 1] != '\0')
@@ -364,7 +381,12 @@ int procfs_process_argv(struct procfs_process *p, struct procfs_buffer *argv,
         arguments[count] = qnx.data + offset;
         offset += strlen(qnx.data + offset) + 1;
     }
-    if (procfs_process_is_linuxemu(p) == 1) {
+    linuxemu = procfs_process_is_linuxemu(p);
+    if (linuxemu < 0) {
+        free(qnx.data);
+        return linuxemu;
+    }
+    if (linuxemu == 1) {
         if (count == 6 && strcmp(arguments[1], "--linuxemu-exec") == 0) {
             /* core --linuxemu-exec ROOT CWD HOSTEXE argv...: exe is
                HOSTEXE inside ROOT, as a guest path. */
@@ -379,8 +401,11 @@ int procfs_process_argv(struct procfs_process *p, struct procfs_buffer *argv,
                 strcpy(exe, host_exe + root_length);
         } else first = count != 0 ? 1 : 0;  /* the launcher: ROOT unknown */
     } else if (exe_size != 0 &&
-            read_exefile(p->pid, exe, exe_size) != 0)
-        exe[0] = '\0';
+            read_exefile(p->pid, exe, exe_size) != 0) {
+        /* Gone between the two reads. */
+        free(qnx.data);
+        return -ESRCH;
+    }
     start = 0;
     while (first != 0 && start < qnx.length) {
         start += strlen(qnx.data + start) + 1;
@@ -396,9 +421,10 @@ int procfs_process_comm(struct procfs_process *p, char comm[16])
 {
     char path[PATH_MAX], name[_NTO_THREAD_NAME_MAX + 1];
     struct procfs_buffer argv = { 0, 0, 0 };
-    int result;
+    int result, linuxemu = procfs_process_is_linuxemu(p);
 
-    if (procfs_process_is_linuxemu(p) == 1) {
+    if (linuxemu < 0) return linuxemu;
+    if (linuxemu == 1) {
         /* The main thread is the lowest live non-helper tid. */
         debug_thread_t thread;
         int tid = 1;
@@ -419,16 +445,10 @@ int procfs_process_comm(struct procfs_process *p, char comm[16])
         free(argv.data);
         return result;
     }
-    if (read_exefile(p->pid, path, sizeof(path)) == 0) {
-        copy_comm(comm, base_name(path));
-        return 0;
-    }
-    /* No exefile (it can't be read): argv[0]'s basename. */
-    result = procfs_process_argv(p, &argv, path, sizeof(path));
-    if (result == 0)
-        copy_comm(comm, base_name(argv.length != 0 ? argv.data : ""));
-    free(argv.data);
-    return result;
+    /* Native: the exefile's basename (no exefile now: it has gone). */
+    if (read_exefile(p->pid, path, sizeof(path)) != 0) return -ESRCH;
+    copy_comm(comm, base_name(path));
+    return 0;
 }
 
 /* ---- memory ---- */
@@ -636,4 +656,239 @@ int procfs_qnx_tid(int32_t pid, int32_t shown)
 {
     if (shown < pid || shown - pid >= QNX_TID_LIMIT) return 0;
     return (int)(shown - pid) + 1;
+}
+
+/* ---- the per-process files of another process ----
+
+   Each generator works on the row's pid (procfs_pid()) and, below task/,
+   its shown tid (procfs_tid()).  A process that ends or execs between the
+   listing and the read gives a whole file or ESRCH: everything is read
+   from sources taken in this call, and a source that has gone is ESRCH,
+   never a short or default line. */
+
+uint64_t procfs_process_start_time(int32_t pid)
+{
+    struct procfs_process *p;
+    return procfs_process_get(pid, &p) == 0 ? p->info.start_time : 0;
+}
+
+/* The row's process, told Linuxemu or native: 0, or -ESRCH (gone, or
+   its kind can't be told). */
+static int row_process(struct procfs_process **p, int *linuxemu)
+{
+    int kind;
+    if (procfs_process_get(procfs_pid(), p) != 0) return -ESRCH;
+    kind = procfs_process_is_linuxemu(*p);
+    if (kind < 0) return -ESRCH;
+    if (linuxemu != 0) *linuxemu = kind;
+    return 0;
+}
+
+/* The visible threads: their count, the main thread (the first, the
+   lowest QNX tid) and the one a task/<tid> row names (want, a QNX tid). */
+struct other_threads {
+    int want;
+    unsigned count;
+    int have_main, have_wanted;
+    debug_thread_t main, wanted;
+    char wanted_name[_NTO_THREAD_NAME_MAX + 1];
+};
+
+static void other_thread_visit(const debug_thread_t *thread,
+    const char *name, void *context)
+{
+    struct other_threads *o = context;
+    ++o->count;
+    if (!o->have_main) {
+        o->main = *thread;
+        o->have_main = 1;
+    }
+    if (o->want != 0 && (int)thread->tid == o->want) {
+        o->wanted = *thread;
+        o->have_wanted = 1;
+        strncpy(o->wanted_name, name, sizeof(o->wanted_name) - 1);
+        o->wanted_name[sizeof(o->wanted_name) - 1] = '\0';
+    }
+}
+
+/* What stat and status show for a row.  whole: the process, through its
+   main thread; otherwise the row's thread (task/<tid>). */
+struct other_sample {
+    struct procfs_process *p;
+    struct other_threads threads;
+    const debug_thread_t *thread;
+    char comm[16];
+};
+
+/* The row's comm: the process comm for the main thread (tid == pid; the
+   two rows can't be told apart), else the thread's QNX name cut to 15
+   bytes, or the process comm when that is empty. */
+static int row_comm(struct procfs_process *p, const char *thread_name,
+    char comm[16])
+{
+    if (procfs_tid() != procfs_pid() && thread_name[0] != '\0') {
+        copy_comm(comm, thread_name);
+        return 0;
+    }
+    return procfs_process_comm(p, comm) == 0 ? 0 : -ESRCH;
+}
+
+static int other_sample(struct other_sample *s, int whole)
+{
+    int result;
+
+    memset(s, 0, sizeof(*s));
+    result = row_process(&s->p, 0);
+    if (result != 0) return result;
+    s->threads.want = whole ? 0 : procfs_qnx_tid(procfs_pid(), procfs_tid());
+    if (!whole && s->threads.want == 0) return -ESRCH;
+    (void)procfs_process_threads(s->p, other_thread_visit, &s->threads);
+    /* No visible thread left (a zombie), or not the row's thread. */
+    if (!s->threads.have_main || (!whole && !s->threads.have_wanted))
+        return -ESRCH;
+    s->thread = whole ? &s->threads.main : &s->threads.wanted;
+    return row_comm(s->p, whole ? "" : s->threads.wanted_name, s->comm);
+}
+
+/* The guest argv (a Linuxemu process) or the QNX argv (native). */
+int procfs_other_cmdline(struct procfs_buffer *b)
+{
+    struct procfs_process *p;
+    char exe[PATH_MAX];
+    int result = row_process(&p, 0);
+    return result != 0 ? result : procfs_process_argv(p, b, exe, sizeof(exe));
+}
+
+int procfs_other_comm(struct procfs_buffer *b)
+{
+    struct procfs_process *p;
+    debug_thread_t thread;
+    char name[32], comm[16];
+    int result = row_process(&p, 0);
+
+    if (result != 0) return result;
+    name[0] = '\0';
+    if (procfs_tid() != procfs_pid()) {
+        result = procfs_process_thread(p, procfs_qnx_tid(procfs_pid(),
+            procfs_tid()), &thread, name);
+        if (result != 0) return result;
+    }
+    result = row_comm(p, name, comm);
+    return result != 0 ? result : procfs_printf(b, "%s\n", comm);
+}
+
+/* A Linuxemu process: its guest path (ENOENT for the launcher form, whose
+   rootfs isn't known).  Native: the QNX exefile path as it is, a host
+   path (docs/compatibility.md). */
+int procfs_other_exe(struct procfs_buffer *b)
+{
+    struct procfs_buffer argv = { 0, 0, 0 };
+    struct procfs_process *p;
+    char exe[PATH_MAX];
+    int result = row_process(&p, 0);
+
+    if (result != 0) return result;
+    result = procfs_process_argv(p, &argv, exe, sizeof(exe));
+    free(argv.data);
+    if (result != 0) return result;
+    if (exe[0] == '\0') return -ENOENT;
+    return procfs_printf(b, "%s", exe);
+}
+
+/* A native process has no Linux OOM adjustment: 0, as Linux's default.
+   A Linuxemu process keeps its own, which only it can read here. */
+int procfs_other_oom_score_adj(struct procfs_buffer *b)
+{
+    struct procfs_process *p;
+    int linuxemu = 0, result = row_process(&p, &linuxemu);
+    if (result != 0) return result;
+    return linuxemu ? -EACCES : procfs_printf(b, "0\n");
+}
+
+/* The pinned stat: pid, (comm), state, ppid, pgrp, session, utime,
+   stime, priority 20, nice 0, num_threads (visible threads), starttime,
+   vsize, rss; every other field is 0, the address fields included (Linux
+   zeroes them for a process the reader can't ptrace).  whole: the
+   process's state (its main thread's), CPU and start time; otherwise
+   (task/<tid>) the thread's, its CPU time all as utime. */
+int procfs_other_stat(struct procfs_buffer *b, int whole)
+{
+    struct other_sample s;
+    unsigned long long utime, stime = 0, start;
+    int result = other_sample(&s, whole), i;
+
+    if (result != 0) return result;
+    if (whole) {
+        utime = procfs_ticks(s.p->info.utime);
+        stime = procfs_ticks(s.p->info.stime);
+        start = procfs_boot_ticks(s.p->info.start_time);
+    } else {
+        utime = procfs_ticks(s.thread->sutime);
+        start = procfs_boot_ticks(s.thread->start_time);
+    }
+    result = procfs_printf(b,
+        "%d (%s) %c %d %d %d 0 0 0 0 0 0 0 %llu %llu 0 0 20 0 %u 0 %llu "
+        "%llu %llu",
+        (int)procfs_tid(), s.comm, procfs_state_letter(s.thread->state),
+        (int)s.p->info.parent, (int)s.p->info.pgrp, (int)s.p->info.sid,
+        utime, stime, s.threads.count, start,
+        (unsigned long long)procfs_process_vm_bytes(s.p->as_fd),
+        (unsigned long long)procfs_process_resident_pages(procfs_pid()));
+    /* Fields 25 to 52. */
+    for (i = 25; result == 0 && i <= 52; ++i) result = procfs_append(b, " 0", 2);
+    if (result == 0) result = procfs_append(b, "\n", 1);
+    return result;
+}
+
+/* Part 2's status from the process's own sources.  Not readable without
+   ptrace access, so 0 or empty: Groups, every Sig* mask and the SigQ
+   count, NoNewPrivs and VmExe (no code range); Cpus_allowed is every CPU
+   (QNX gives no other process's runmask). */
+int procfs_other_status(struct procfs_buffer *b)
+{
+    struct other_sample s;
+    struct procfs_status_values v;
+    uint32_t cpus[8] = { 0 };
+    uint64_t kb = procfs_page_bytes() / 1024u;
+    unsigned cpu, cpu_count = _syspage_ptr->num_cpu;
+    int result = other_sample(&s, procfs_tid() == procfs_pid());
+
+    if (result != 0) return result;
+    for (cpu = 0; cpu < cpu_count && cpu < 8 * 32; ++cpu)
+        cpus[cpu / 32] |= 1u << (cpu % 32);
+    memset(&v, 0, sizeof(v));
+    v.name = s.comm;
+    v.state = procfs_state_letter(s.thread->state);
+    v.tgid = procfs_pid();
+    v.pid = procfs_tid();
+    v.ppid = (int32_t)s.p->info.parent;
+    v.uid[0] = (unsigned)s.p->info.uid;
+    v.uid[1] = v.uid[3] = (unsigned)s.p->info.euid;
+    v.uid[2] = (unsigned)s.p->info.suid;
+    v.gid[0] = (unsigned)s.p->info.gid;
+    v.gid[1] = v.gid[3] = (unsigned)s.p->info.egid;
+    v.gid[2] = (unsigned)s.p->info.sgid;
+    v.vm_kb = procfs_process_vm_bytes(s.p->as_fd) / 1024u;
+    v.rss_kb = procfs_process_resident_pages(procfs_pid()) * kb;
+    v.anon_kb = s.p->info.private_mem / 1024u;
+    v.threads = s.threads.count;
+    v.cpus = cpus;
+    return procfs_write_status(b, &v);
+}
+
+/* As part 2's statm, from the process's sources: size resident shared
+   text lib data dt in pages; text has no source here (0). */
+int procfs_other_statm(struct procfs_buffer *b)
+{
+    struct procfs_process *p;
+    uint64_t page = procfs_page_bytes(), resident, anon_pages, shared;
+    int result = row_process(&p, 0);
+
+    if (result != 0) return result;
+    resident = procfs_process_resident_pages(procfs_pid());
+    anon_pages = p->info.private_mem / page;
+    shared = resident > anon_pages ? resident - anon_pages : 0;
+    return procfs_printf(b, "%llu %llu %llu 0 0 0 0\n",
+        (unsigned long long)(procfs_process_vm_bytes(p->as_fd) / page),
+        (unsigned long long)resident, (unsigned long long)shared);
 }

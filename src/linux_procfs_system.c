@@ -722,7 +722,7 @@ static int generate_link_thread_self(struct procfs_buffer *b)
 /* Linux's exe names the file actually loaded (a #! script's interpreter). */
 static int generate_link_exe(struct procfs_buffer *b)
 {
-    if (procfs_is_other()) return -EACCES;   /* not generated for others yet */
+    if (procfs_is_other()) return procfs_other_exe(b);
     const char *image = guest_process_image();
     if (image[0] == '\0') return -ENOENT;
     return procfs_printf(b, "%s", image);
@@ -917,13 +917,7 @@ static int generate_cmdline(struct procfs_buffer *b)
     size_t before = b->length;
     int result, fd;
 
-    if (procfs_is_other()) {
-        /* The guest argv (a Linuxemu process) or the QNX argv. */
-        struct procfs_process *p;
-        char exe[PATH_MAX];
-        if (procfs_process_get(procfs_pid(), &p) != 0) return -ESRCH;
-        return procfs_process_argv(p, b, exe, sizeof(exe));
-    }
+    if (procfs_is_other()) return procfs_other_cmdline(b);
     guest_process_layout(&arg_start, &arg_end, &env_start, &env_end,
         &start_stack);
     if (arg_start >= arg_end) return 0;
@@ -1006,7 +1000,7 @@ struct self_sample {
 
 /* QNX thread state to Linux's letter: running or ready is R, stopped T,
    dead Z, and every blocked state S (never D). */
-static char state_letter(int state)
+char procfs_state_letter(int state)
 {
     switch (state) {
     case STATE_RUNNING:
@@ -1043,7 +1037,7 @@ static int sample_self(struct self_sample *s, int memory)
        request to procfs.  A thread TIDSTATUS skips over has ended (Z);
        if QNX gives no answer at all it is shown sleeping. */
     if (s->thread.want == guest_thread_tid()) s->state = 'R';
-    else if (s->have_status) s->state = state_letter(s->status.state);
+    else if (s->have_status) s->state = procfs_state_letter(s->status.state);
     else s->state = s->thread_gone ? 'Z' : 'S';
     return 0;
 }
@@ -1056,7 +1050,7 @@ static int32_t shown_pid(void)
         procfs_tid();
 }
 
-static uint64_t page_bytes(void)
+uint64_t procfs_page_bytes(void)
 {
     long page = runtime_page_size();
     return page > 0 ? (uint64_t)page : 4096u;
@@ -1066,45 +1060,17 @@ static uint64_t page_bytes(void)
 static uint64_t code_pages(void)
 {
     uintptr_t start, end;
-    uint64_t page = page_bytes();
+    uint64_t page = procfs_page_bytes();
     guest_process_code(&start, &end);
     if (end <= start) return 0;
     return ((uint64_t)end + page - 1) / page - (uint64_t)start / page;
-}
-
-/* Another process's comm for procfs_tid(): the process comm for its main
-   thread (tid == pid), else the thread's QNX name (cut to 15 bytes) or,
-   when that is empty, the process comm. */
-static int other_comm(char comm[16])
-{
-    struct procfs_process *p;
-    debug_thread_t thread;
-    char name[32];
-    int result;
-
-    if (procfs_process_get(procfs_pid(), &p) != 0) return -ESRCH;
-    if (procfs_tid() != procfs_pid()) {
-        result = procfs_process_thread(p, procfs_qnx_tid(procfs_pid(),
-            procfs_tid()), &thread, name);
-        if (result != 0) return result;
-        if (name[0] != '\0') {
-            memset(comm, 0, 16);
-            memcpy(comm, name, 15);
-            return 0;
-        }
-    }
-    return procfs_process_comm(p, comm);
 }
 
 /* "<name>\n" of procfs_tid()'s thread. */
 static int generate_comm(struct procfs_buffer *b)
 {
     struct thread_scan scan;
-    if (procfs_is_other()) {
-        char comm[16];
-        int result = other_comm(comm);
-        return result != 0 ? result : procfs_printf(b, "%s\n", comm);
-    }
+    if (procfs_is_other()) return procfs_other_comm(b);
     scan_threads(&scan);
     if (!scan.found) return -ESRCH;
     return procfs_printf(b, "%s\n", scan.name);
@@ -1123,7 +1089,7 @@ static int32_t write_comm(const char *data, size_t length)
 
 static int generate_oom_score_adj(struct procfs_buffer *b)
 {
-    if (procfs_is_other()) return -EACCES;   /* not generated for others yet */
+    if (procfs_is_other()) return procfs_other_oom_score_adj(b);
     return procfs_printf(b, "%d\n", guest_process_oom_adj());
 }
 
@@ -1179,15 +1145,13 @@ static uint64_t words64(const uint32_t words[2])
 
 /* Cpus_allowed (Linux's %*pb: 32-bit chunks, most significant first,
    comma-separated, the first as wide as its CPUs need) and
-   Cpus_allowed_list (ranges), for the calling thread. */
-static int cpus_allowed(struct procfs_buffer *b)
+   Cpus_allowed_list (ranges), of the 8-word mask words. */
+static int cpus_allowed(struct procfs_buffer *b, const uint32_t words[8])
 {
-    uint32_t words[8] = { 0 };
     unsigned cpus = _syspage_ptr->num_cpu, chunks, i, cpu, first;
     int result = 0, any = 0;
 
     if (cpus > 8 * 32) cpus = 8 * 32;
-    (void)linux_resource_cpus_allowed(words, 8);
     chunks = cpus == 0 ? 1 : (cpus + 31) / 32;
     result = procfs_printf(b, "Cpus_allowed:\t");
     for (i = chunks; result == 0 && i != 0; --i) {
@@ -1212,36 +1176,21 @@ static int cpus_allowed(struct procfs_buffer *b)
     return result == 0 ? procfs_printf(b, "\n") : result;
 }
 
-/* Linux 5.15's status, in the pinned key order.  No source, so 0: Ngid,
-   TracerPid, FDSize, VmPeak, VmLck, VmPin, VmHWM, RssShmem, VmData, VmStk,
-   VmLib, VmPTE, VmSwap, the SigQ limit, every Cap set (Linuxemu reports
-   no capabilities), Seccomp (never enabled) and the context switches. */
-static int generate_status(struct procfs_buffer *b)
+/* Linux 5.15's status, in the pinned key order, for self and others.  No
+   source, so 0: Ngid, TracerPid, FDSize, VmPeak, VmLck, VmPin, VmHWM,
+   RssShmem, VmData, VmStk, VmLib, VmPTE, VmSwap, the SigQ limit, every Cap
+   set (Linuxemu reports no capabilities), Seccomp (never enabled) and the
+   context switches.  The Name is escaped as proc_task_name(..., true):
+   newline and backslash only. */
+int procfs_write_status(struct procfs_buffer *b,
+    const struct procfs_status_values *v)
 {
-    struct self_sample s;
-    uint64_t kb = page_bytes() / 1024u, rss_kb, anon_kb, file_kb;
-    uint32_t pending[2] = { 0, 0 }, blocked[2] = { 0, 0 };
-    uint32_t shared[2], ignored[2], caught[2];
+    uint64_t file_kb = v->rss_kb > v->anon_kb ? v->rss_kb - v->anon_kb : 0;
     const char *c;
-    uid_t euid = geteuid();
-    gid_t egid = getegid();
-    int result, count, i;
-    gid_t groups[NGROUPS_MAX];
+    int result, i;
 
-    if (procfs_is_other()) return -EACCES;   /* not generated for others yet */
-    result = sample_self(&s, 1);
-    if (result != 0) return result;
-    rss_kb = s.resident_pages * kb;
-    anon_kb = s.have_info ? s.info.private_mem / 1024u : 0;
-    file_kb = rss_kb > anon_kb ? rss_kb - anon_kb : 0;
-    (void)guest_thread_signal_words(s.thread.want, pending, blocked);
-    guest_process_pending_mask(shared, 1);
-    guest_signal_ignored_mask(ignored);
-    guest_signal_handled_mask(caught);
-
-    /* Name, escaped as Linux escapes it here: newline and backslash. */
     result = procfs_printf(b, "Name:\t");
-    for (c = s.thread.name; result == 0 && *c != '\0'; ++c)
+    for (c = v->name; result == 0 && *c != '\0'; ++c)
         result = *c == '\n' ? procfs_printf(b, "\\n") :
             *c == '\\' ? procfs_printf(b, "\\\\") : procfs_printf(b, "%c", *c);
     if (result == 0)
@@ -1249,15 +1198,12 @@ static int generate_status(struct procfs_buffer *b)
             "\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\n"
             "TracerPid:\t0\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n"
             "FDSize:\t0\nGroups:\t",
-            state_name(s.state), (int)procfs_pid(), (int)shown_pid(),
-            (int)getppid(), (unsigned)getuid(), (unsigned)euid,
-            (unsigned)(s.have_info ? s.info.suid : euid), (unsigned)euid,
-            (unsigned)getgid(), (unsigned)egid,
-            (unsigned)(s.have_info ? s.info.sgid : egid), (unsigned)egid);
-    count = getgroups(NGROUPS_MAX, groups);
-    for (i = 0; result == 0 && i < count; ++i)
+            state_name(v->state), (int)v->tgid, (int)v->pid, (int)v->ppid,
+            v->uid[0], v->uid[1], v->uid[2], v->uid[3],
+            v->gid[0], v->gid[1], v->gid[2], v->gid[3]);
+    for (i = 0; result == 0 && i < v->group_count; ++i)
         result = procfs_printf(b, "%s%u", i == 0 ? "" : " ",
-            (unsigned)groups[i]);
+            (unsigned)v->groups[i]);
     if (result == 0)
         result = procfs_printf(b, " \n"
             "VmPeak:\t%8u kB\nVmSize:\t%8llu kB\nVmLck:\t%8u kB\n"
@@ -1265,10 +1211,10 @@ static int generate_status(struct procfs_buffer *b)
             "RssAnon:\t%8llu kB\nRssFile:\t%8llu kB\nRssShmem:\t%8u kB\n"
             "VmData:\t%8u kB\nVmStk:\t%8u kB\nVmExe:\t%8llu kB\n"
             "VmLib:\t%8u kB\nVmPTE:\t%8u kB\nVmSwap:\t%8u kB\n",
-            0u, (unsigned long long)(s.vm_bytes / 1024u), 0u, 0u, 0u,
-            (unsigned long long)rss_kb, (unsigned long long)anon_kb,
+            0u, (unsigned long long)v->vm_kb, 0u, 0u, 0u,
+            (unsigned long long)v->rss_kb, (unsigned long long)v->anon_kb,
             (unsigned long long)file_kb, 0u, 0u, 0u,
-            (unsigned long long)(code_pages() * kb), 0u, 0u, 0u);
+            (unsigned long long)v->exe_kb, 0u, 0u, 0u);
     if (result == 0)
         result = procfs_printf(b,
             "Threads:\t%u\nSigQ:\t%u/0\nSigPnd:\t%016llx\nShdPnd:\t%016llx\n"
@@ -1276,33 +1222,82 @@ static int generate_status(struct procfs_buffer *b)
             "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\n"
             "CapBnd:\t%016llx\nCapAmb:\t%016llx\nNoNewPrivs:\t%d\n"
             "Seccomp:\t0\n",
-            s.thread.count,
-            popcount64(words64(pending)) + popcount64(words64(shared)),
-            (unsigned long long)words64(pending),
-            (unsigned long long)words64(shared),
-            (unsigned long long)words64(blocked),
-            (unsigned long long)words64(ignored),
-            (unsigned long long)words64(caught), 0ull, 0ull, 0ull, 0ull,
-            0ull, guest_process_no_new_privs());
-    if (result == 0) result = cpus_allowed(b);
+            v->threads, v->sigq, (unsigned long long)v->pending,
+            (unsigned long long)v->shared, (unsigned long long)v->blocked,
+            (unsigned long long)v->ignored, (unsigned long long)v->caught,
+            0ull, 0ull, 0ull, 0ull, 0ull, v->no_new_privs);
+    if (result == 0) result = cpus_allowed(b, v->cpus);
     if (result == 0)
         result = procfs_printf(b, "voluntary_ctxt_switches:\t0\n"
             "nonvoluntary_ctxt_switches:\t0\n");
     return result;
 }
 
+/* The caller's own status, from its own sources. */
+static int generate_status(struct procfs_buffer *b)
+{
+    struct self_sample s;
+    struct procfs_status_values v;
+    uint64_t kb = procfs_page_bytes() / 1024u;
+    uint32_t pending[2] = { 0, 0 }, blocked[2] = { 0, 0 };
+    uint32_t shared[2], ignored[2], caught[2], cpus[8] = { 0 };
+    uid_t euid = geteuid();
+    gid_t egid = getegid();
+    gid_t groups[NGROUPS_MAX];
+    int result, count;
+
+    if (procfs_is_other()) return procfs_other_status(b);
+    result = sample_self(&s, 1);
+    if (result != 0) return result;
+    (void)guest_thread_signal_words(s.thread.want, pending, blocked);
+    guest_process_pending_mask(shared, 1);
+    guest_signal_ignored_mask(ignored);
+    guest_signal_handled_mask(caught);
+    (void)linux_resource_cpus_allowed(cpus, 8);
+    count = getgroups(NGROUPS_MAX, groups);
+
+    memset(&v, 0, sizeof(v));
+    v.name = s.thread.name;
+    v.state = s.state;
+    v.tgid = procfs_pid();
+    v.pid = shown_pid();
+    v.ppid = (int32_t)getppid();
+    v.uid[0] = (unsigned)getuid();
+    v.uid[1] = v.uid[3] = (unsigned)euid;
+    v.uid[2] = (unsigned)(s.have_info ? s.info.suid : euid);
+    v.gid[0] = (unsigned)getgid();
+    v.gid[1] = v.gid[3] = (unsigned)egid;
+    v.gid[2] = (unsigned)(s.have_info ? s.info.sgid : egid);
+    v.groups = groups;
+    v.group_count = count > 0 ? count : 0;
+    v.vm_kb = s.vm_bytes / 1024u;
+    v.rss_kb = s.resident_pages * kb;
+    v.anon_kb = s.have_info ? s.info.private_mem / 1024u : 0;
+    v.exe_kb = code_pages() * kb;
+    v.threads = s.thread.count;
+    v.sigq = popcount64(words64(pending)) + popcount64(words64(shared));
+    v.pending = words64(pending);
+    v.shared = words64(shared);
+    v.blocked = words64(blocked);
+    v.ignored = words64(ignored);
+    v.caught = words64(caught);
+    v.no_new_privs = guest_process_no_new_privs();
+    v.cpus = cpus;
+    return procfs_write_status(b, &v);
+}
+
 /* Hundredths of a second, as Linux's USER_HZ clock ticks. */
-static unsigned long long ticks(uint64_t nanoseconds)
+unsigned long long procfs_ticks(uint64_t nanoseconds)
 {
     return (unsigned long long)(nanoseconds / 10000000u);
 }
 
 /* Ticks since boot of a QNX start time (realtime nanoseconds), 0 if it
    is before the boot time. */
-static unsigned long long boot_ticks(uint64_t start)
+unsigned long long procfs_boot_ticks(uint64_t start)
 {
     uint64_t boot = (uint64_t)SYSPAGE_ENTRY(qtime)->boot_time * 1000000000u;
-    return start > boot ? ticks(start - boot) : 0;
+    return start > boot ? procfs_ticks(start - boot) : 0;
 }
 
 /* Linux 5.15's 52 stat fields.  whole: the process's CPU and start time;
@@ -1326,12 +1321,12 @@ static int generate_stat_of(struct procfs_buffer *b, int whole)
         &start_stack);
     guest_process_code(&start_code, &end_code);
     if (whole && s.have_info) {
-        utime = ticks(s.info.utime);
-        stime = ticks(s.info.stime);
-        start = boot_ticks(s.info.start_time);
+        utime = procfs_ticks(s.info.utime);
+        stime = procfs_ticks(s.info.stime);
+        start = procfs_boot_ticks(s.info.start_time);
     } else if (!whole && s.have_status) {
-        utime = ticks(s.status.sutime);
-        start = boot_ticks(s.status.start_time);
+        utime = procfs_ticks(s.status.sutime);
+        start = procfs_boot_ticks(s.status.start_time);
     }
     return procfs_printf(b,
         "%d (%s) %c %d %d %d 0 0 0 0 0 0 0 %llu %llu 0 0 %d %d %u 0 %llu "
@@ -1346,89 +1341,15 @@ static int generate_stat_of(struct procfs_buffer *b, int whole)
         (unsigned long)env_start, (unsigned long)env_end);
 }
 
-/* Another process's threads, for its stat: the count, the main thread
-   (the first), and the one a task/<tid> row names (want, a QNX tid). */
-struct other_threads {
-    int want;
-    unsigned count;
-    int have_main, have_wanted;
-    debug_thread_t main, wanted;
-    char wanted_name[16];
-};
-
-static void other_thread_visit(const debug_thread_t *thread,
-    const char *name, void *context)
-{
-    struct other_threads *o = context;
-    ++o->count;
-    if (!o->have_main) {
-        o->main = *thread;
-        o->have_main = 1;
-    }
-    if ((int)thread->tid == o->want) {
-        o->wanted = *thread;
-        o->have_wanted = 1;
-        memset(o->wanted_name, 0, sizeof(o->wanted_name));
-        strncpy(o->wanted_name, name, sizeof(o->wanted_name) - 1);
-    }
-}
-
-/* The pinned stat of another process: pid, (comm), state, ppid, pgrp,
-   session, utime, stime, priority 20, nice 0, num_threads (visible
-   threads), starttime, vsize, rss; every other field is 0, the address
-   fields included (Linux zeroes them for a process the reader can't
-   ptrace).  whole: the process's state (its main thread's), CPU and start
-   time; otherwise (task/<tid>) the thread's, its CPU time all as utime. */
-static int generate_stat_other(struct procfs_buffer *b, int whole)
-{
-    struct procfs_process *p;
-    struct other_threads o;
-    const debug_thread_t *thread;
-    unsigned long long utime, stime = 0, start;
-    char comm[16];
-    int result, i;
-
-    if (procfs_process_get(procfs_pid(), &p) != 0) return -ESRCH;
-    memset(&o, 0, sizeof(o));
-    o.want = whole ? 1 : procfs_qnx_tid(procfs_pid(), procfs_tid());
-    result = procfs_process_threads(p, other_thread_visit, &o);
-    if (result < 0) return result;
-    if (!o.have_main || (!whole && !o.have_wanted)) return -ESRCH;
-    thread = whole ? &o.main : &o.wanted;
-    if (!whole && procfs_tid() != procfs_pid() && o.wanted_name[0] != '\0')
-        memcpy(comm, o.wanted_name, sizeof(comm));
-    else if ((result = procfs_process_comm(p, comm)) != 0) return result;
-    if (whole) {
-        utime = ticks(p->info.utime);
-        stime = ticks(p->info.stime);
-        start = boot_ticks(p->info.start_time);
-    } else {
-        utime = ticks(thread->sutime);
-        start = boot_ticks(thread->start_time);
-    }
-    result = procfs_printf(b,
-        "%d (%s) %c %d %d %d 0 0 0 0 0 0 0 %llu %llu 0 0 20 0 %u 0 %llu "
-        "%llu %llu",
-        (int)procfs_tid(), comm, state_letter(thread->state),
-        (int)p->info.parent, (int)p->info.pgrp, (int)p->info.sid, utime,
-        stime, o.count, start,
-        (unsigned long long)procfs_process_vm_bytes(p->as_fd),
-        (unsigned long long)procfs_process_resident_pages(procfs_pid()));
-    /* Fields 25 to 52. */
-    for (i = 25; result == 0 && i <= 52; ++i) result = procfs_append(b, " 0", 2);
-    if (result == 0) result = procfs_append(b, "\n", 1);
-    return result;
-}
-
 static int generate_stat_process(struct procfs_buffer *b)
 {
-    if (procfs_is_other()) return generate_stat_other(b, 1);
+    if (procfs_is_other()) return procfs_other_stat(b, 1);
     return generate_stat_of(b, 1);
 }
 
 static int generate_stat_task(struct procfs_buffer *b)
 {
-    if (procfs_is_other()) return generate_stat_other(b, 0);
+    if (procfs_is_other()) return procfs_other_stat(b, 0);
     return generate_stat_of(b, 0);
 }
 
@@ -1437,10 +1358,10 @@ static int generate_stat_task(struct procfs_buffer *b)
 static int generate_statm(struct procfs_buffer *b)
 {
     struct self_sample s;
-    uint64_t page = page_bytes(), anon_pages, shared;
+    uint64_t page = procfs_page_bytes(), anon_pages, shared;
     int result;
 
-    if (procfs_is_other()) return -EACCES;   /* not generated for others yet */
+    if (procfs_is_other()) return procfs_other_statm(b);
     result = sample_self(&s, 1);
     if (result != 0) return result;
     anon_pages = s.have_info ? s.info.private_mem / page : 0;

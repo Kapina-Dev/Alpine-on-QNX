@@ -19,6 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/procfs.h>
+#include <sys/types.h>
 
 struct procfs_process {
     int32_t pid;
@@ -34,6 +35,9 @@ int procfs_process_get(int32_t pid, struct procfs_process **out);
 /* Closes the cached process; procfs_scope_leave calls it when the
    outermost scope ends. */
 void procfs_process_release(void);
+/* 1 a Linuxemu core, 0 native, -ESRCH when it can't be told (the
+   exefile can't be read: the process is going), which callers treat as
+   gone, never as native. */
 int procfs_process_is_linuxemu(struct procfs_process *p);
 /* Live threads in QNX tid order, helpers skipped; name "" if unset.
    Returns the count visited, or -errno. */
@@ -55,5 +59,45 @@ uint64_t procfs_process_resident_pages(int32_t pid); /* vmstat map_size, 0 */
 int procfs_visible_pids(int32_t **pids, size_t *count, int fresh);
 int32_t procfs_shown_tid(int32_t pid, int qnx_tid);   /* pid + n - 1 */
 int procfs_qnx_tid(int32_t pid, int32_t shown);      /* n, or 0 if out of range */
+
+/* The per-process files of another process (procfs_is_other()), for the
+   row procfs_pid()/procfs_tid() name.  0 or -errno: -ESRCH once the
+   process has gone, -EACCES for what Linux shows only to a ptracer.
+   whole: /proc/<pid>/stat (the process's figures), else task/<tid>/stat. */
+int procfs_other_cmdline(struct procfs_buffer *b);
+int procfs_other_comm(struct procfs_buffer *b);
+int procfs_other_exe(struct procfs_buffer *b);
+int procfs_other_oom_score_adj(struct procfs_buffer *b);
+int procfs_other_stat(struct procfs_buffer *b, int whole);
+int procfs_other_status(struct procfs_buffer *b);
+int procfs_other_statm(struct procfs_buffer *b);
+/* The process's QNX start time (DCMD_PROC_INFO), for a binding to check
+   that its pid still names the same process; 0 when it can't be read.
+   Inside a scope only. */
+uint64_t procfs_process_start_time(int32_t pid);
+
+/* Shared with the caller's own files; defined in linux_procfs_system.c. */
+char procfs_state_letter(int qnx_state);                 /* R S T Z */
+unsigned long long procfs_ticks(uint64_t nanoseconds);   /* USER_HZ */
+unsigned long long procfs_boot_ticks(uint64_t start);    /* since boot */
+uint64_t procfs_page_bytes(void);
+/* Linux 5.15's status in the pinned key order, one writer for self and
+   others.  RssFile is rss - anon (0 when anon is larger); cpus is the
+   8-word allowed-CPU mask. */
+struct procfs_status_values {
+    const char *name;           /* escaped as proc_task_name(..., true) */
+    char state;                 /* R S T Z */
+    int32_t tgid, pid, ppid;
+    unsigned uid[4], gid[4];    /* real, effective, saved, filesystem */
+    const gid_t *groups;
+    int group_count;
+    uint64_t vm_kb, rss_kb, anon_kb, exe_kb;
+    unsigned threads, sigq;
+    uint64_t pending, shared, blocked, ignored, caught;
+    int no_new_privs;
+    const uint32_t *cpus;
+};
+int procfs_write_status(struct procfs_buffer *b,
+    const struct procfs_status_values *v);
 
 #endif

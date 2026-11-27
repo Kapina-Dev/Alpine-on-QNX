@@ -168,7 +168,10 @@ static int parse_number(const char **path, uint32_t *value)
 
 /* Binds a looked-up number to placeholder kind ('u', 'p', 't' or 'd'): 0
    when no node has it.
-     %d  an open fd below the hidden base, for the caller's own pid only;
+     %d  an open fd below the hidden base, for the caller's own pid; for
+         another process any number, bound as fd -1, so its fd/N rows
+         exist and their generator answers EACCES (Linux refuses the
+         lookup without ptrace access) rather than ENOENT;
      %p  the caller's pid or any of its guest tids, else any visible pid
          (procfs_process_get; its main thread is the tid); a number that is
          both one of self's tids and some QNX pid is self's tid (Phase 6
@@ -188,8 +191,12 @@ static int bind_lookup(char kind, uint32_t value, struct row_context *context)
         return 1;
     }
     if (kind == 'd') {
-        if (context->pid != procfs_self_pid() ||
-                value >= (uint32_t)guest_fd_hidden_base() ||
+        if (context->pid != procfs_self_pid()) {
+            /* Never one of the caller's own fds (magic_fd needs >= 0). */
+            context->fd = -1;
+            return 1;
+        }
+        if (value >= (uint32_t)guest_fd_hidden_base() ||
                 fcntl((int)value, F_GETFD) == -1) return 0;
         context->fd = (int)value;
         return 1;
@@ -620,6 +627,20 @@ static int32_t path_pid(const char *guest_path)
     return (int32_t)value;
 }
 
+/* Another process's fd/ directory (/proc/<n>/fd or task/<t>/fd): it
+   stats as S_IFDIR|0500, but opening it is EACCES, as Linux without
+   ptrace access.  As on Linux the check is at open only: a descriptor
+   already open on it (a fork child's inherited fd on its parent's fd/)
+   still lists, with no entries (expand never lists another process's
+   fds). */
+static int other_fd_directory(const char *guest_path)
+{
+    size_t length = strlen(guest_path);
+    return per_process(guest_path) && length >= 3 &&
+        strcmp(guest_path + length - 3, "/fd") == 0 &&
+        path_pid(guest_path) != procfs_self_pid();
+}
+
 static void fill_stat(const char *guest_path, enum node_kind kind,
     struct stat64 *out)
 {
@@ -754,7 +775,10 @@ int32_t linux_procfs_statfs(const char *guest_path, size_t guest_size,
    opened with (0 read, 1 write, 2 both), the directory listing (names is
    one block of records, a d_type byte then the NUL-terminated name, built
    at open) with its read position (name_offset is where the cursor's
-   record starts), the inode of ".." and the guest path. */
+   record starts), the inode of ".." and the guest path.  A node of another
+   process also keeps that process's QNX start time from when it was
+   bound (bound_start, else 0), so a read after the pid has been reaped
+   and reused is ESRCH instead of the new process's text. */
 struct procfs_data {
     int directory;
     int symlink;
@@ -763,6 +787,8 @@ struct procfs_data {
     char *names;
     size_t count, cursor, name_offset;
     uint64_t parent_inode;
+    int32_t bound_pid;
+    uint64_t bound_start;
     char path[];
 };
 
@@ -930,12 +956,22 @@ static int32_t regenerate(const char *path, int fd)
 
 /* regenerate for a read of a bound descriptor (a read at offset 0):
    bindings are live, so a /proc/<n> node that no longer exists (its
-   process or thread has gone) is ESRCH, as Linux's reads of a dead
-   task's files. */
-static int32_t regenerate_binding(const char *path, int fd)
+   process or thread has gone), or whose pid now names another process
+   (its start time differs), is ESRCH, as Linux's reads of a dead task's
+   files.  One scope: the pid's as file is opened once. */
+static int32_t regenerate_binding(const struct procfs_data *data, int fd)
 {
-    int32_t result = regenerate(path, fd);
-    if (result == -LINUX_ENOENT && per_process(path)) result = -LINUX_ESRCH;
+    int32_t result;
+    procfs_scope_enter();
+    if (data->bound_start != 0 &&
+            procfs_process_start_time(data->bound_pid) != data->bound_start)
+        result = -LINUX_ESRCH;
+    else {
+        result = regenerate(data->path, fd);
+        if (result == -LINUX_ENOENT && per_process(data->path))
+            result = -LINUX_ESRCH;
+    }
+    procfs_scope_leave();
     return result;
 }
 
@@ -951,7 +987,7 @@ static int32_t procfs_read(struct guest_fd_object *object, int fd,
     position = lseek(fd, 0, SEEK_CUR);
     if (position < 0) return host_error();
     if (position == 0) {
-        int32_t result = regenerate_binding(data->path, fd);
+        int32_t result = regenerate_binding(data, fd);
         if (result != 0) return result;
     }
     count = read(fd, buffer, length);
@@ -1080,6 +1116,13 @@ static int32_t attach_object(int fd, const char *guest_path,
     data->path_only = path_only;
     data->access = access;
     memcpy(data->path, guest_path, path_length + 1);
+    data->bound_pid = path_pid(guest_path);
+    data->bound_start = 0;
+    if (data->bound_pid != procfs_self_pid()) {
+        procfs_scope_enter();
+        data->bound_start = procfs_process_start_time(data->bound_pid);
+        procfs_scope_leave();
+    }
     if (directory && !path_only) {
         result = linux_procfs_list(guest_path, &data->names, &data->count);
         /* A per-process directory that has gone (an exec restore of a
@@ -1297,6 +1340,8 @@ static int32_t open_in_scope(const char *guest_path, uint32_t linux_flags,
     } else if (kind == NODE_DIRECTORY) {
         if (access_mode != 0 || (linux_flags & LINUX_O_CREAT) != 0)
             return -LINUX_EISDIR;
+        if (!path_only && other_fd_directory(guest_path))
+            return -LINUX_EACCES;
     } else if (!path_only) {
         const struct procfs_file *file = file_row(guest_path);
         /* Another process's writable files are read-only to the caller
@@ -1382,7 +1427,7 @@ int32_t linux_procfs_refresh(int fd)
     if (object == 0) return 0;
     data = guest_fd_object_data(object);
     if (!data->directory && !data->path_only && data->access != 1)
-        result = regenerate_binding(data->path, fd);
+        result = regenerate_binding(data, fd);
     guest_fd_put(object);
     return result;
 }
