@@ -243,6 +243,8 @@ static void raise_matching(int linux_signal)
 static void *collector_main(void *argument)
 {
     (void)argument;
+    (void)pthread_setname_np(pthread_self(),
+        LINUXEMU_INTERNAL_THREAD_PREFIX "signalfd");
     for (;;) {
         uint32_t wanted[2], full[2];
         sigset_t set;

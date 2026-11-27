@@ -9,6 +9,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+/* Lets other processes recognise a Linuxemu core by its ELF sections. */
+static const char linuxemu_core_marker[]
+    __attribute__((section(".linuxemu.core"), used)) = "linuxemu-core-v1";
+
 #ifdef LINUXEMU_TESTING
 static int occupy_test_range(void)
 {

@@ -54,6 +54,75 @@ if [ "$(ls -laR "$alpine_root/dev" 2>&1)" != "$dev_before" ]; then
     failures=$((failures + 1))
 fi
 
+# Other processes (Phase 5 part 3).  "names": the fixture names its threads
+# and starts the helper threads; phase5-others-probe --threads reads the
+# QNX thread names of its pid, which must be exactly the Linux comms and the
+# two reserved helper names.  The fixture's stdin is a fifo held open here,
+# so it stays alive while the probe reads (it bounds itself at 10 s, since
+# BerryCore's timeout never fires).
+probe="$project_dir/build/native-probes/phase5-others-probe"
+procfs_names_check()
+{
+    echo "=== procfs guest: procfs-others names ==="
+    fixture="$project_dir/guest-tests/fixtures/procfs-others-armhf"
+    guest_copy=/tmp/linuxemu-fixture-procfs-others
+    scratch="$project_dir/build/procfs-names.$$"
+    mkdir -p "$scratch" || return 1
+    cp "$fixture" "$alpine_root$guest_copy"
+    mkfifo "$scratch/stdin" || return 1
+    "$linuxemu" --linuxemu-exec "$alpine_root" / "$alpine_root$guest_copy" \
+        "$guest_copy" names < "$scratch/stdin" > "$scratch/out" 2>&1 &
+    names_pid=$!
+    exec 7> "$scratch/stdin"
+    waited=0
+    while ! grep -q '^ready' "$scratch/out" 2>/dev/null &&
+            [ "$waited" -lt 8 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    pid=$(sed -n 's/^pid=//p' "$scratch/out")
+    if [ -z "$pid" ] || ! grep -q '^ready' "$scratch/out"; then
+        echo "procfs-others names: the fixture did not get ready:" >&2
+        cat "$scratch/out" >&2
+        names_status=1
+    else
+        "$probe" --threads "$pid" > "$scratch/threads" 2>&1
+        sed -n 's/^tid=[0-9]* name=//p' "$scratch/threads" | sort \
+            > "$scratch/got"
+        printf '%s\n' kid-worker linuxemu-intern \
+            linuxemu-internal-signalfd linuxemu-internal-timerfd \
+            procfs-main | sort > "$scratch/want"
+        if cmp -s "$scratch/got" "$scratch/want"; then
+            names_status=0
+        else
+            echo "procfs-others names: thread names differ" \
+                "(< expected, > got):" >&2
+            diff "$scratch/want" "$scratch/got" >&2
+            cat "$scratch/threads" >&2
+            names_status=1
+        fi
+    fi
+    exec 7>&-
+    wait "$names_pid"
+    fixture_status=$?
+    if [ "$names_status" -eq 0 ] && [ "$fixture_status" -ne 0 ]; then
+        echo "procfs-others names: the fixture exited $fixture_status" >&2
+        names_status=1
+    fi
+    rm -f "$alpine_root$guest_copy"
+    rm -rf "$scratch"
+    return "$names_status"
+}
+if [ ! -x "$probe" ]; then
+    echo "procfs-others names: $probe missing (run build-native-probes.sh)" >&2
+    failures=$((failures + 1))
+elif procfs_names_check; then
+    echo "procfs-others names ok"
+else
+    echo "procfs-others names FAILED"
+    failures=$((failures + 1))
+fi
+
 python_archive=${PYTHON_APK_ARCHIVE:-"$project_dir/artifacts/python-3.14.7-alpine-3.24-armhf"}
 python_manifest="$project_dir/docs/python-runtime-apks.sha256"
 python_manifest_prefix=artifacts/python-3.14.7-alpine-3.24-armhf/

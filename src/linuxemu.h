@@ -17,6 +17,10 @@
 #include <sys/resource.h>
 #include <ucontext.h>
 
+/* QNX thread names of Linuxemu's own helper threads start with this; the
+   guest threads are named by their Linux comm. */
+#define LINUXEMU_INTERNAL_THREAD_PREFIX "linuxemu-internal-"
+
 #define ARRAY_COUNT(array) (sizeof(array) / sizeof((array)[0]))
 #define MAX_LOAD_SEGMENTS 32
 #define MAX_PATCHES 4096

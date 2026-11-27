@@ -480,6 +480,8 @@ static void on_clock_set(void)
 static void *manager_main(void *argument)
 {
     int channel = (int)(intptr_t)argument;
+    (void)pthread_setname_np(pthread_self(),
+        LINUXEMU_INTERNAL_THREAD_PREFIX "timerfd");
     for (;;) {
         struct _pulse pulse;
         if (MsgReceivePulse(channel, &pulse, sizeof(pulse), 0) == -1) {

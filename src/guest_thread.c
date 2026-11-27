@@ -182,6 +182,13 @@ static void *guest_thread_start(void *argument)
     sigset_t traps;
 
     pthread_setspecific(thread_state_key, state);
+    /* The QNX thread name is the Linux comm (inherited from the creator). */
+    {
+        char inherited[16];
+        memcpy(inherited, state->name, sizeof(inherited));
+        inherited[15] = '\0';
+        (void)pthread_setname_np(pthread_self(), inherited);
+    }
     sigemptyset(&traps);
     sigaddset(&traps, SIGILL);
     sigaddset(&traps, SIGSEGV);
@@ -1119,21 +1126,28 @@ void guest_thread_name_set(const char *name)
     if (state == 0) return;
     strncpy(state->name, name, sizeof(state->name) - 1);
     state->name[sizeof(state->name) - 1] = '\0';
+    (void)pthread_setname_np(pthread_self(), state->name);
 }
 
 int guest_thread_name_set_tid(int32_t tid, const char *name)
 {
     struct guest_thread_state *state;
     int result = -1;
+    pthread_t host = 0;
+    char copy[16] = { 0 };
     pthread_mutex_lock(&thread_registry_lock);
     for (state = thread_registry; state != 0; state = state->next) {
         if (state->tid != tid) continue;
         memset(state->name, 0, sizeof(state->name));
         strncpy(state->name, name, sizeof(state->name) - 1);
+        memcpy(copy, state->name, sizeof(copy));
+        host = state->host_thread;
         result = 0;
         break;
     }
     pthread_mutex_unlock(&thread_registry_lock);
+    /* Outside the registry lock; a thread that just exited gives ESRCH. */
+    if (result == 0) (void)pthread_setname_np(host, copy);
     return result;
 }
 
