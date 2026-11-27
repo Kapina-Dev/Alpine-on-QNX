@@ -11,6 +11,10 @@
  * process that exited meanwhile, or one whose file Linux shows only to a
  * ptracer) still counts as read.
  *
+ * Before each pass a separately timed segment reads /proc/stat and
+ * /proc/loadavg once each: htop's other per-refresh reads that count
+ * processes (segment()).
+ *
  * Phase 1 forks 20 children that exec /bin/sleep (fork_children), runs 10 passes and prints the
  * visible pid count with the average and worst pass in ms.  Phase 2 forks
  * 40 more (60 in all) and does the same.  The cost per visible pid of
@@ -28,8 +32,13 @@
  *      pids are visible
  *   11 phase 2's average per visible pid is above 1.5 times phase 1's, or
  *      fewer than 60 pids are visible
- *   20 a child could not be forked, or its cmdline did not read "sleep"
- *      within 10 s
+ *   12 phase 1's average pass plus its average segment is above 300 ms
+ *      (htop's 0.3 s per refresh), or phase 2's per-pid cost of the two
+ *      together is above 1.5 times phase 1's
+ *   13 the watchdog fired (the children are killed first)
+ *   20 a child could not be forked, its cmdline did not read "sleep"
+ *      within 10 s, or its exec failed three times (each failure is
+ *      logged; a failed exec is forked again)
  *   21 /proc could not be listed, or a file failed with another errno
  *   22 the CPU clock could not be read
  */
@@ -72,6 +81,21 @@ static void fail_plain(int check)
 {
     errno = 0;
     fail(check);
+}
+
+/* The watchdog: kill (and reap) the children, so no "sleep 300" is left
+   in the next fixture's /proc listing, then exit 13.  kill, waitpid,
+   write and _exit are async-signal-safe. */
+static void on_alarm(int signal_number)
+{
+    static const char message[] = "procfs-bench: check 13 failed "
+        "(watchdog)\n";
+    int i;
+    (void)signal_number;
+    for (i = 0; i != child_count; ++i) kill(children[i], SIGKILL);
+    for (i = 0; i != child_count; ++i) waitpid(children[i], 0, 0);
+    (void)!write(2, message, sizeof(message) - 1);
+    _exit(13);
 }
 
 static char buffer[65536];
@@ -154,7 +178,7 @@ static void read_file_timed(const char *path)
 
 static void read_tasks(const char *pid)
 {
-    char path[96];
+    char path[600];  /* two d_name (256) plus the fixed text */
     struct dirent *entry;
     DIR *directory;
 
@@ -192,7 +216,7 @@ static int pass(void)
 {
     static const char *const files[] = { "stat", "statm", "status",
         "cmdline" };
-    char path[96];
+    char path[600];  /* two d_name (256) plus the fixed text */
     struct dirent *entry;
     DIR *directory = open_directory("/proc");
     int pids = 0;
@@ -220,42 +244,71 @@ static int pass(void)
    siblings (native pidin stalls the same way), which would measure QNX,
    not the emulator.  Waits up to 10 s for each child's cmdline to read
    "sleep". */
+static pid_t spawn_sleep(void)
+{
+    pid_t child = fork();
+    if (child < 0) fail(20);
+    if (child == 0) {
+        execl("/bin/sleep", "sleep", "300", (char *)0);
+        _exit(127);
+    }
+    return child;
+}
+
 static void fork_children(int want)
 {
-    int first = child_count, i, tries;
+    int first = child_count, i, tries, respawns;
     char path[64], text[16];
 
-    while (child_count < want) {
-        pid_t child = fork();
-        if (child < 0) fail(20);
-        if (child == 0) {
-            execl("/bin/sleep", "sleep", "300", (char *)0);
-            _exit(127);
-        }
-        children[child_count++] = child;
-    }
+    while (child_count < want) children[child_count++] = spawn_sleep();
     for (i = first; i != child_count; ++i) {
-        snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)children[i]);
+        respawns = 0;
         for (tries = 0; ; ++tries) {
-            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            int fd, status;
             ssize_t count = -1;
             struct timespec pause_time = { 0, 50000000L };
+            snprintf(path, sizeof(path), "/proc/%d/cmdline",
+                (int)children[i]);
+            fd = open(path, O_RDONLY | O_CLOEXEC);
             if (fd >= 0) {
                 count = read(fd, text, sizeof(text));
                 close(fd);
             }
             if (count >= 6 && memcmp(text, "sleep", 6) == 0) break;
+            /* An exec that failed (the child exited): logged and forked
+               again, at most twice per child. */
+            if (waitpid(children[i], &status, WNOHANG) == children[i]) {
+                fprintf(stderr, "procfs-bench: child %d exited (status "
+                    "0x%x) before its exec showed; forking again\n",
+                    (int)children[i], status);
+                if (++respawns > 2) fail_plain(20);
+                children[i] = spawn_sleep();
+                tries = 0;
+                continue;
+            }
             if (tries == 200) fail_plain(20);
             nanosleep(&pause_time, 0);
         }
     }
 }
 
-/* Runs PASSES passes with want children; *pids is the fewest pids a pass
-   listed.  Returns the average pass in ms. */
-static double phase(int want, int *pids, double *worst)
+/* htop's other per-refresh reads that count processes: /proc/stat (its
+   procs_running) and /proc/loadavg, once each.  stat comes first, as in
+   htop's refresh, where the last listing may be over 2 s old; loadavg
+   then reuses the set that read stored. */
+static void segment(void)
 {
-    double total = 0.0;
+    read_file("/proc/stat");
+    read_file("/proc/loadavg");
+}
+
+/* Runs PASSES passes with want children; *pids is the fewest pids a pass
+   listed and *segment_average the average segment() in ms.  Returns the
+   average pass in ms. */
+static double phase(int want, int *pids, double *worst,
+    double *segment_average)
+{
+    double total = 0.0, segment_total = 0.0;
     int i;
 
     alarm(getenv("PROCFS_BENCH_NOALARM") != 0 ? 0 : 60);
@@ -263,8 +316,14 @@ static double phase(int want, int *pids, double *worst)
     *pids = -1;
     *worst = 0.0;
     for (i = 0; i != PASSES; ++i) {
-        double start = cpu_ms(), wall = wall_ms(), spent;
-        int listed = pass();
+        double start = cpu_ms(), wall, spent, segment_spent;
+        int listed;
+        segment();
+        segment_spent = cpu_ms() - start;
+        segment_total += segment_spent;
+        start = cpu_ms();
+        wall = wall_ms();
+        listed = pass();
         spent = cpu_ms() - start;
         wall = wall_ms() - wall;
         total += spent;
@@ -272,29 +331,40 @@ static double phase(int want, int *pids, double *worst)
         if (*pids < 0 || listed < *pids) *pids = listed;
         if (getenv("PROCFS_BENCH_VERBOSE") != 0)
             fprintf(stderr, "procfs-bench: children=%d pass=%d pids=%d "
-                "cpu_ms=%.1f wall_ms=%.1f\n", want, i, listed, spent, wall);
+                "cpu_ms=%.1f wall_ms=%.1f segment_ms=%.1f\n", want, i,
+                listed, spent, wall, segment_spent);
     }
+    *segment_average = segment_total / PASSES;
     return total / PASSES;
 }
 
 int main(void)
 {
     double average20, worst20, average60, worst60, per20, per60;
+    double segment20, segment60, all20, all60;
     int pids20, pids60;
 
-    average20 = phase(20, &pids20, &worst20);
+    signal(SIGALRM, on_alarm);
+    average20 = phase(20, &pids20, &worst20, &segment20);
     per20 = average20 / (pids20 > 0 ? pids20 : 1);
+    all20 = (average20 + segment20) / (pids20 > 0 ? pids20 : 1);
     printf("procfs-bench: children=20 pids=%d avg_ms=%.1f worst_ms=%.1f "
-        "per_pid_ms=%.2f\n", pids20, average20, worst20, per20);
+        "per_pid_ms=%.2f segment_ms=%.1f refresh_ms=%.1f\n", pids20,
+        average20, worst20, per20, segment20, average20 + segment20);
     fflush(stdout);
-    average60 = phase(60, &pids60, &worst60);
+    average60 = phase(60, &pids60, &worst60, &segment60);
     per60 = average60 / (pids60 > 0 ? pids60 : 1);
+    all60 = (average60 + segment60) / (pids60 > 0 ? pids60 : 1);
     printf("procfs-bench: children=60 pids=%d avg_ms=%.1f worst_ms=%.1f "
-        "per_pid_ms=%.2f ratio=%.2f\n", pids60, average60, worst60, per60,
-        per20 > 0.0 ? per60 / per20 : 0.0);
+        "per_pid_ms=%.2f ratio=%.2f segment_ms=%.1f refresh_ms=%.1f "
+        "refresh_ratio=%.2f\n", pids60, average60, worst60, per60,
+        per20 > 0.0 ? per60 / per20 : 0.0, segment60,
+        average60 + segment60, all20 > 0.0 ? all60 / all20 : 0.0);
     fflush(stdout);
     if (average20 > 250.0 || pids20 < 20) fail_plain(10);
     if (pids60 < 60 || per60 > 1.5 * per20) fail_plain(11);
+    if (average20 + segment20 > 300.0 || all60 > 1.5 * all20)
+        fail_plain(12);
     kill_children();
     return 0;
 }
