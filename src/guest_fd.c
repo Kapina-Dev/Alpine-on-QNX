@@ -28,6 +28,10 @@ struct guest_fd_object {
     dev_t device;
     ino64_t inode;
     const struct guest_fd_ops *ops;
+    /* Leaf lock over the object's directory listing and cursor (Linux's
+       f_pos_lock): getdents and seek serialise on it.  Nothing else is
+       taken while it is held. */
+    pthread_mutex_t position_lock;
     union { long long integer; void *pointer; double real; } data[];
 };
 
@@ -64,7 +68,18 @@ struct guest_fd_object *guest_fd_object_new(enum guest_fd_type type,
     object->device = status.st_dev;
     object->inode = status.st_ino;
     object->ops = ops;
+    pthread_mutex_init(&object->position_lock, 0);
     return object;
+}
+
+void guest_fd_object_position_lock(struct guest_fd_object *object)
+{
+    pthread_mutex_lock(&object->position_lock);
+}
+
+void guest_fd_object_position_unlock(struct guest_fd_object *object)
+{
+    pthread_mutex_unlock(&object->position_lock);
 }
 
 void *guest_fd_object_data(struct guest_fd_object *object)
@@ -86,6 +101,7 @@ void guest_fd_put(struct guest_fd_object *object)
     pthread_mutex_unlock(&table_lock);
     if (!last) return;
     if (object->ops->release != 0) object->ops->release(object);
+    pthread_mutex_destroy(&object->position_lock);
     free(object);
 }
 
@@ -410,6 +426,7 @@ int guest_fd_object_directory_seek(struct guest_fd_object *object,
     int64_t offset, int whence, int64_t *result)
 {
     struct path_data *data;
+    int status = 0;
     if (object != 0 && object->type == GUEST_FD_PROCFS)
         return linux_procfs_directory_seek(object, offset, whence, result);
     if (object == 0 || object->type != GUEST_FD_PATH) {
@@ -417,24 +434,33 @@ int guest_fd_object_directory_seek(struct guest_fd_object *object,
         return -1;
     }
     data = guest_fd_object_data(object);
-    if (whence == SEEK_CUR && offset == 0) {
-        *result = (int64_t)data->cursor;
-        return 0;
-    }
-    if (whence != SEEK_SET || offset < 0) {
+    if (whence != SEEK_SET && !(whence == SEEK_CUR && offset == 0)) {
         errno = EINVAL;
         return -1;
+    }
+    if (whence == SEEK_SET && offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    guest_fd_object_position_lock(object);
+    if (whence == SEEK_CUR) {
+        *result = (int64_t)data->cursor;
+        guest_fd_object_position_unlock(object);
+        return 0;
     }
     if (offset == 0) {
         /* a fresh listing at the next read */
         free_entries(data);
         data->loaded = 0;
         data->cursor = 0;
-    } else if (!data->loaded && load_directory(data) != 0) return -1;
-    if ((uint64_t)offset > data->count) offset = (int64_t)data->count;
-    data->cursor = (size_t)offset;
-    *result = offset;
-    return 0;
+    } else if (!data->loaded && load_directory(data) != 0) status = -1;
+    if (status == 0) {
+        if ((uint64_t)offset > data->count) offset = (int64_t)data->count;
+        data->cursor = (size_t)offset;
+        *result = offset;
+    }
+    guest_fd_object_position_unlock(object);
+    return status;
 }
 
 void guest_fd_object_directory_advance(struct guest_fd_object *object)

@@ -961,12 +961,22 @@ static int32_t linux_fstat_fd(int fd, void *guest_status)
 
 static int32_t linux_getdents64(int fd, void *guest_buffer, size_t capacity)
 {
-    unsigned char *buffer = guest_buffer;
+    unsigned char *buffer;
     size_t used = 0;
     struct guest_fd_object *object = guest_fd_acquire(fd);
     int32_t result = 0;
 
     if (object == 0) return -EBADF;
+    /* Records are built in host memory under the object's position lock
+       (a seek frees the listing) and copied to the guest after it is
+       released, so a guest fault never happens with the lock held. */
+    if (capacity > 65536) capacity = 65536;
+    buffer = malloc(capacity == 0 ? 1 : capacity);
+    if (buffer == 0) {
+        guest_fd_put(object);
+        return -ENOMEM;
+    }
+    guest_fd_object_position_lock(object);
     for (;;) {
         uint64_t inode;
         int64_t offset;
@@ -998,6 +1008,9 @@ static int32_t linux_getdents64(int fd, void *guest_buffer, size_t capacity)
         used += record_length;
         guest_fd_object_directory_advance(object);
     }
+    guest_fd_object_position_unlock(object);
+    if (used != 0) memcpy(guest_buffer, buffer, used);
+    free(buffer);
     guest_fd_put(object);
     return result != 0 ? result : (int32_t)used;
 }

@@ -1066,7 +1066,9 @@ int linux_procfs_directory_seek(struct guest_fd_object *object,
     int64_t offset, int whence, int64_t *result)
 {
     struct procfs_data *data = guest_fd_object_data(object);
-    size_t target, i, position = 0;
+    size_t target, i, position = 0, fresh_count = 0;
+    char *fresh = 0, *old = 0;
+    int32_t status;
 
     if (data->path_only) {
         errno = EBADF;
@@ -1077,30 +1079,37 @@ int linux_procfs_directory_seek(struct guest_fd_object *object,
         return -1;
     }
     if (whence == SEEK_CUR && offset == 0) {
+        guest_fd_object_position_lock(object);
         *result = (int64_t)data->cursor;
+        guest_fd_object_position_unlock(object);
         return 0;
     }
     if (whence != SEEK_SET || offset < 0) {
         errno = EINVAL;
         return -1;
     }
+    /* The new listing is built before the position lock is taken, so no
+       other lock is held with it. */
     if (offset == 0 && !foreign_path(data->path)) {
-        char *names;
-        size_t count;
-        int32_t status = linux_procfs_list(data->path, &names, &count);
+        status = linux_procfs_list(data->path, &fresh, &fresh_count);
         if (status != 0) {
             errno = status == -LINUX_ENOMEM ? ENOMEM : ENOENT;
             return -1;
         }
-        free(data->names);
-        data->names = names;
-        data->count = count;
+    }
+    guest_fd_object_position_lock(object);
+    if (fresh != 0) {
+        old = data->names;
+        data->names = fresh;
+        data->count = fresh_count;
     }
     target = (uint64_t)offset > data->count ? data->count : (size_t)offset;
     for (i = 0; i != target; ++i)
         position += strlen(data->names + position + 1) + 2;
     data->cursor = target;
     data->name_offset = position;
+    guest_fd_object_position_unlock(object);
+    free(old);
     *result = (int64_t)target;
     return 0;
 }

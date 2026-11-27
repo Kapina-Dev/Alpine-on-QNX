@@ -178,6 +178,11 @@ int guest_fd_object_directory_entry(struct guest_fd_object *object,
     uint64_t *inode, const char **name, int64_t *offset,
     unsigned char *type);
 void guest_fd_object_directory_advance(struct guest_fd_object *object);
+/* The object's leaf position lock: held around directory_entry/advance
+   (getdents) and taken inside directory_seek, so a rewind never frees a
+   listing another thread is reading.  Take no other lock while holding it. */
+void guest_fd_object_position_lock(struct guest_fd_object *object);
+void guest_fd_object_position_unlock(struct guest_fd_object *object);
 /* lseek on a directory object (path or procfs): SEEK_SET moves the cursor
    to entry number offset, offset 0 also takes a fresh listing, SEEK_CUR with
    0 reports the cursor, anything else is EINVAL.  0 with *result set, or -1

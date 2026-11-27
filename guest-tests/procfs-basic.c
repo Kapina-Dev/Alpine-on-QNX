@@ -76,6 +76,8 @@
  *   44 d_type in /proc: self DT_LNK, stat DT_REG, own pid DT_DIR
  *   45 lseek(dirfd, 0, SEEK_END) is EINVAL (procfs and /tmp directories),
  *      and a negative SEEK_SET too
+ *   46 getdents64 on a /proc fd from one thread while another rewinds it
+ *      with lseek(0) 1500 times: no crash, every call succeeds
  *   35 (last, it execs) exec carry: a /proc/uptime fd without FD_CLOEXEC
  *      survives execve of this fixture, with no FD_CLOEXEC from a plain open (fstat 0444, st_dev 0x15, a later
  *      read is larger); a /proc/version fd left close-on-exec is gone
@@ -89,6 +91,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <sys/sendfile.h>
@@ -175,6 +178,20 @@ static int directory_matches(const char *path, const char *const *names,
     }
     closedir(directory);
     return total == count;
+}
+
+/* Check 46: one thread rewinds a directory fd while another reads it. */
+static int stress_fd;
+static volatile int stress_done;
+
+static void *rewinder(void *unused)
+{
+    int i;
+    (void)unused;
+    for (i = 0; i != 1500; ++i)
+        if (lseek(stress_fd, 0, SEEK_SET) != 0) break;
+    stress_done = 1;
+    return (void *)(long)(i == 1500 ? 0 : 1);
 }
 
 /* The exec'd image of check 35: argv[2] is the carried /proc/uptime fd,
@@ -789,6 +806,27 @@ int main(int argc, char **argv)
             fail(45);
         close(proc_fd);
         close(tmp_fd);
+    }
+
+    /* 46 */
+    {
+        pthread_t thread;
+        void *thread_result = (void *)1;
+        char records[512];
+        long count = 0;
+        stress_fd = open("/proc", O_RDONLY | O_DIRECTORY);
+        if (stress_fd < 0) fail(46);
+        if (pthread_create(&thread, 0, rewinder, 0) != 0) fail(46);
+        while (!stress_done) {
+            count = syscall(SYS_getdents64, stress_fd, records,
+                sizeof(records));
+            if (count < 0) break;
+        }
+        stress_done = 1;
+        pthread_join(thread, &thread_result);
+        if (thread_result != 0) { errno = 0; fail(46); }
+        if (count < 0) fail(46);
+        close(stress_fd);
     }
 
     /* 35: execs this fixture, so it runs last */
