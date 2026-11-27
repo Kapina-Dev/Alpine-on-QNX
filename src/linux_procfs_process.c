@@ -366,7 +366,7 @@ int procfs_process_argv(struct procfs_process *p, struct procfs_buffer *argv,
     const char *arguments[6];
     size_t offset, first = 0, start;
     unsigned count = 0;
-    int linuxemu, result = read_qnx_file(p->pid, "cmdline", &qnx,
+    int before, linuxemu, result = read_qnx_file(p->pid, "cmdline", &qnx,
         (size_t)1 << 20);
 
     if (exe_size != 0) exe[0] = '\0';
@@ -381,10 +381,25 @@ int procfs_process_argv(struct procfs_process *p, struct procfs_buffer *argv,
         arguments[count] = qnx.data + offset;
         offset += strlen(qnx.data + offset) + 1;
     }
+    /* Told again now that the cmdline is in hand: a kind decided earlier
+       in the scope may predate an exec (a native shell's fork execs the
+       core), and parsing the core's argv as native would serve its own
+       arguments (host paths) as the cmdline.  A changed kind is ESRCH, as
+       for a process caught mid-exec. */
+    before = p->linuxemu;
+    p->linuxemu = -1;
     linuxemu = procfs_process_is_linuxemu(p);
-    if (linuxemu < 0) {
+    if (linuxemu < 0 || (before >= 0 && before != linuxemu)) {
         free(qnx.data);
-        return linuxemu;
+        return -ESRCH;
+    }
+    /* Backstop: a "native" process whose argv is the core's exec form (an
+       exec after the re-check, or a core the reader can't read, which
+       detection calls native) is never served as it is. */
+    if (linuxemu == 0 && count >= 2 &&
+            strcmp(arguments[1], "--linuxemu-exec") == 0) {
+        free(qnx.data);
+        return -ESRCH;
     }
     if (linuxemu == 1) {
         if (count == 6 && strcmp(arguments[1], "--linuxemu-exec") == 0) {
@@ -730,7 +745,7 @@ static int row_comm(struct procfs_process *p, const char *thread_name,
         copy_comm(comm, thread_name);
         return 0;
     }
-    return procfs_process_comm(p, comm) == 0 ? 0 : -ESRCH;
+    return procfs_process_comm(p, comm);   /* -ESRCH when gone */
 }
 
 static int other_sample(struct other_sample *s, int whole)

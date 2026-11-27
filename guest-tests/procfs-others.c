@@ -4,12 +4,12 @@
  *
  * Default mode (run by scripts/run-procfs-smoke.sh from the native smoke
  * shell): forks a child that execs /proc/self/exe as
- * "procfs-others child 'a b' ''", so it is a separate Linuxemu process,
- * and waits until /proc/<child>/comm shows the name the child sets.  Then
- * it checks the /proc listing, the per-pid owner, live inherited
- * bindings to another pid, the child's per-process files (cmdline, comm,
- * exe, task/, status, stat, statm, and EACCES for what Linux shows only
- * to a ptracer), the native parent's, a thread named like a helper, the
+ * "procfs-others child 'a b' '' t<TAB>b", so it is a separate Linuxemu
+ * process, and waits until /proc/<child>/comm shows the name the child
+ * sets.  Then it checks the /proc listing, the per-pid owner, live
+ * inherited bindings to another pid, the child's per-process files
+ * (cmdline, comm, exe, task/, status, stat, statm, and EACCES for what
+ * Linux shows only to a ptracer), the native parent's, a thread named like a helper, the
  * child's exec of /bin/sleep, the bindings of a process that has exited,
  * that rewinddir on /proc sees a new child, a 4 KiB argument, and reads
  * racing 50 exiting children.
@@ -58,7 +58,7 @@
  *   31 rewinddir on an open /proc stream doesn't list a child forked after
  *      the first pass
  * The child's files (the exec'd child; values must be exact):
- *   32 cmdline isn't "procfs-others\0child\0a b\0\0"
+ *   32 cmdline isn't "procfs-others\0child\0a b\0\0t\tb\0"
  *   33 comm isn't "kid-renamed\n"
  *   34 readlink exe isn't this fixture's /proc/self/exe
  *   35 task/ doesn't list exactly the child and one tid in child+1..+63
@@ -335,7 +335,7 @@ static pid_t start_exec_child_with(char **arguments)
 
 static pid_t start_exec_child(void)
 {
-    char *arguments[] = { "procfs-others", "child", "a b", "", 0 };
+    char *arguments[] = { "procfs-others", "child", "a b", "", "t\tb", 0 };
     return start_exec_child_with(arguments);
 }
 
@@ -675,7 +675,7 @@ static void expect_open_eacces(const char *path, int flags, int check)
 
 static void check_child_files(pid_t child)
 {
-    static const char expected_cmdline[] = "procfs-others\0child\0a b\0";
+    static const char expected_cmdline[] = "procfs-others\0child\0a b\0\0t\tb";
     char path[128], text[4096], self_exe[512], child_exe[512];
     long tids[8], uptime_ticks;
     struct stat_line line;
