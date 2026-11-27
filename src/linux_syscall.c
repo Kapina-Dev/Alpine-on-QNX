@@ -1930,8 +1930,9 @@ void linux_syscall_dispatch(ucontext_t *context)
             result = -EISDIR;
             break;
         }
-        if (offset == 0)
-            linux_procfs_refresh((int)context->uc_mcontext.cpu.gpr[0]);
+        if (offset == 0 && (result = linux_procfs_refresh(
+                (int)context->uc_mcontext.cpu.gpr[0])) != 0)
+            break;
         result = linux_result(pread64((int)context->uc_mcontext.cpu.gpr[0],
             (void *)context->uc_mcontext.cpu.gpr[1],
             (size_t)context->uc_mcontext.cpu.gpr[2], (off64_t)offset));
@@ -1970,11 +1971,14 @@ void linux_syscall_dispatch(ucontext_t *context)
             ((uint64_t)context->uc_mcontext.cpu.gpr[4] << 32);
         int kind = number >= 392;
         uint32_t flags = kind ? context->uc_mcontext.cpu.gpr[5] : 0;
+        int32_t refreshed = 0;
         if ((number == 361 || number == 392) && offset == 0)
-            linux_procfs_refresh((int)context->uc_mcontext.cpu.gpr[0]);
+            refreshed = linux_procfs_refresh(
+                (int)context->uc_mcontext.cpu.gpr[0]);
         if ((number == 361 || number == 392) &&
                 linux_procfs_path_only((int)context->uc_mcontext.cpu.gpr[0]))
             result = -EBADF;
+        else if (refreshed != 0) result = refreshed;
         else if ((number == 361 || number == 392) &&
                 procfs_directory_fd((int)context->uc_mcontext.cpu.gpr[0]))
             result = -EISDIR;
@@ -2057,8 +2061,9 @@ void linux_syscall_dispatch(ucontext_t *context)
                 result = -EISDIR;
                 break;
             }
-            if (lseek(vector_fd, 0, SEEK_CUR) == 0)
-                linux_procfs_refresh(vector_fd);
+            if (lseek(vector_fd, 0, SEEK_CUR) == 0 &&
+                    (result = linux_procfs_refresh(vector_fd)) != 0)
+                break;
             result = linux_result(readv(vector_fd,
                 (const struct iovec *)context->uc_mcontext.cpu.gpr[1],
                 (int)context->uc_mcontext.cpu.gpr[2]));

@@ -40,17 +40,24 @@ typedef int32_t (*procfs_write_fn)(const char *data, size_t length);
 enum procfs_kind { PROCFS_FILE, PROCFS_SYMLINK };
 /* path may hold placeholders, each a whole number in the path:
      %u  each CPU number below num_cpu (procfs_index());
-     %p  the caller's pid; a lookup also accepts any of the caller's guest
-         tids (/proc/<own tid> resolves but isn't listed) (procfs_pid());
-     %t  each of the caller's guest tids (procfs_tid());
-     %d  each open guest fd below the hidden base (procfs_fd_number()); a lookup
-         accepts a number only while it is open.
+     %p  a pid: the caller's, or any visible pid (one whose QNX
+         /proc/<pid>/as the caller can open; others are ENOENT); a lookup
+         also accepts any of the caller's guest tids (/proc/<own tid>
+         resolves but isn't listed) (procfs_pid()).  The /proc listing
+         takes its pids from one scan (linux_procfs_process.h);
+     %t  each of the caller's guest tids, or for another process each
+         shown tid (pid + QNX tid - 1) of its live non-helper threads
+         (procfs_tid());
+     %d  each open guest fd below the hidden base, of the caller only
+         (procfs_fd_number()); a lookup accepts a number only while it is
+         open.
    While present or generate runs, procfs_index/pid/tid give the values
    the path matched.  Outside /proc/%p/task/%t, procfs_tid() is the tid a
    /proc/<n> path named (the main thread's for the pid), or for a row
    without %p/%t the calling thread's.  present is null for a file that
    always exists; otherwise it returns 0 when the file is absent right now
-   (not listed, ENOENT).  mode is a file's permission bits, 0 for 0444.
+   (not listed, ENOENT).  Outside /proc/%p/task/%t, another process's
+   procfs_tid() is its pid.  mode is a file's permission bits, 0 for 0444.
    write is null for a read-only file; a file with one opens O_WRONLY or
    O_RDWR (O_CREAT and O_TRUNC are accepted and do nothing, as on Linux),
    and a read-only file's open for writing is EACCES. */
@@ -68,8 +75,13 @@ unsigned procfs_index(void);
 int32_t procfs_pid(void);
 int32_t procfs_tid(void);
 int procfs_fd_number(void);
+/* The pid /proc shows for the caller (what getpid gives guests). */
+int32_t procfs_self_pid(void);
+/* The row is about another process: procfs_pid() != procfs_self_pid(). */
+int procfs_is_other(void);
 /* Within a scope the PPS-backed sources are read once and reused, so a
-   listing or an open doesn't re-read per entry.  A scope never outlives one
+   listing or an open doesn't re-read per entry, and another process's as
+   file is opened once (procfs_process_get).  A scope never outlives one
    call, so every read at offset 0 starts fresh.  Scopes nest. */
 void procfs_scope_enter(void);
 void procfs_scope_leave(void);
@@ -132,8 +144,10 @@ int linux_procfs_fstat(int fd, struct stat64 *out);
 /* fd is a procfs fd whose reads fail EBADF (opened with O_PATH, or
    O_WRONLY): 1; else 0. */
 int linux_procfs_path_only(int fd);
-/* Before a positional read at offset 0 on a procfs fd: regenerate. */
-void linux_procfs_refresh(int fd);
+/* Before a positional read at offset 0 on a procfs fd: regenerate.  0, or
+   the negative Linux errno the read must return (a binding to a process
+   or thread that has gone is -ESRCH). */
+int32_t linux_procfs_refresh(int fd);
 void linux_procfs_register(void);   /* called from linux_syscall_register_fd_types */
 
 #endif

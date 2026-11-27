@@ -79,7 +79,8 @@
  *   37 the same fd read in a fork child (no exec) after lseek(0) gives the
  *      parent's cmdline
  *   38 a write in a fork child to the parent's oom_score_adj fd fails
- *      ESRCH
+ *      EACCES (since Phase 5 part 3 the binding is live, and another
+ *      process's files are never written)
  *   22 (last, it execs) execve("/proc/self/exe", ["x", "again"]) runs this
  *      fixture again, whose /proc/self/exe is still its guest path
  */
@@ -884,7 +885,7 @@ static void check_inherited(int argc, char **argv)
     child = fork();
     if (child < 0) fail(38);
     if (child == 0) {
-        if (!expect_errno((int)write(fd, "0", 1), ESRCH)) _exit(38);
+        if (!expect_errno((int)write(fd, "0", 1), EACCES)) _exit(38);
         _exit(0);
     }
     close(fd);

@@ -1,6 +1,7 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
 #include "linux_procfs.h"
+#include "linux_procfs_process.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -93,8 +94,9 @@ struct row_context {
 };
 
 static __thread struct row_context current;
-/* Set while matching the path of a descriptor bound to another process
-   (foreign_path): %p and %t then take any number. */
+/* Set while procfs_restore matches the path of a binding whose node no
+   longer exists (a process or thread that has gone): %p and %t then take
+   any number, so the descriptor survives exec and its reads are ESRCH. */
 static __thread int any_number;
 
 unsigned procfs_index(void)
@@ -119,16 +121,21 @@ int procfs_fd_number(void)
 
 /* The pid /proc shows for the caller: the number getpid gives guests.
    Phase 6 pid virtualisation changes it here only. */
-static int32_t self_pid(void)
+int32_t procfs_self_pid(void)
 {
     return (int32_t)getpid();
+}
+
+int procfs_is_other(void)
+{
+    return procfs_pid() != procfs_self_pid();
 }
 
 /* What a row sees for a placeholder its path doesn't hold. */
 static void context_default(struct row_context *context)
 {
     context->index = 0;
-    context->pid = self_pid();
+    context->pid = procfs_self_pid();
     context->tid = guest_thread_tid();
     context->fd = -1;
 }
@@ -160,12 +167,20 @@ static int parse_number(const char **path, uint32_t *value)
 }
 
 /* Binds a looked-up number to placeholder kind ('u', 'p', 't' or 'd'): 0
-   when no node has it.  %d takes an open fd below the hidden base.  %p takes the pid or any of the caller's guest tids; a
-   number that is both one of self's tids and some QNX pid is self's tid
-   (Phase 6 removes the overlap). */
+   when no node has it.
+     %d  an open fd below the hidden base, for the caller's own pid only;
+     %p  the caller's pid or any of its guest tids, else any visible pid
+         (procfs_process_get; its main thread is the tid); a number that is
+         both one of self's tids and some QNX pid is self's tid (Phase 6
+         removes the overlap);
+     %t  for the caller one of its guest tids; for another process a
+         shown tid (pid + n - 1) of a live thread that isn't a helper.
+   Must run inside a scope: another pid's as file is opened once per
+   scope. */
 static int bind_lookup(char kind, uint32_t value, struct row_context *context)
 {
     int32_t number = (int32_t)value;
+    struct procfs_process *process;
 
     if (kind == 'u') {
         if (value >= _syspage_ptr->num_cpu) return 0;
@@ -173,7 +188,8 @@ static int bind_lookup(char kind, uint32_t value, struct row_context *context)
         return 1;
     }
     if (kind == 'd') {
-        if (value >= (uint32_t)guest_fd_hidden_base() ||
+        if (context->pid != procfs_self_pid() ||
+                value >= (uint32_t)guest_fd_hidden_base() ||
                 fcntl((int)value, F_GETFD) == -1) return 0;
         context->fd = (int)value;
         return 1;
@@ -183,10 +199,28 @@ static int bind_lookup(char kind, uint32_t value, struct row_context *context)
         context->tid = number;
         return 1;
     }
-    if (guest_thread_exists(number)) context->tid = number;
-    else if (kind == 'p' && number == self_pid())
-        context->tid = guest_thread_main_tid();
-    else return 0;
+    if (kind == 'p') {
+        if (guest_thread_exists(number)) context->tid = number;
+        else if (number == procfs_self_pid())
+            context->tid = guest_thread_main_tid();
+        else if (procfs_process_get(number, &process) == 0) {
+            context->pid = number;
+            context->tid = number;
+        } else return 0;
+        return 1;
+    }
+    if (context->pid == procfs_self_pid()) {
+        if (!guest_thread_exists(number)) return 0;
+    } else {
+        debug_thread_t thread;
+        char name[32];
+        int qnx_tid = procfs_qnx_tid(context->pid, number);
+        if (qnx_tid == 0 ||
+                procfs_process_get(context->pid, &process) != 0 ||
+                procfs_process_thread(process, qnx_tid, &thread, name) != 0)
+            return 0;
+    }
+    context->tid = number;
     return 1;
 }
 
@@ -244,33 +278,28 @@ static const struct procfs_file *find_file(const char *guest_path)
     return find_file_context(guest_path, &context);
 }
 
-static int foreign_path(const char *guest_path);
-
-/* The file row at guest_path (present now), under its own scope; or 0.
-   For a path bound to another process (foreign_path) the row its
-   pattern names, whatever the number. */
+/* The file row at guest_path (present now), under its own scope; or 0. */
 static const struct procfs_file *file_row(const char *guest_path)
 {
     const struct procfs_file *file;
     procfs_scope_enter();
     file = find_file(guest_path);
-    if (file == 0 && foreign_path(guest_path)) {
-        any_number = 1;
-        file = find_file(guest_path);
-        any_number = 0;
-    }
     procfs_scope_leave();
     return file != 0 && file->kind == PROCFS_FILE ? file : 0;
 }
 
 /* Expanding the rows below a directory, for a listing: each placeholder
-   past the directory takes its listed values (%u each CPU, %p the pid
-   only, %t each guest tid, %d each open fd), and visit sees each complete
-   path whose row is present.  A nonzero visit result stops the expansion
-   and is kept.  A %d deeper than the listed directory's children isn't
-   enumerated: its fd/ directory always exists, so visit sees that
-   directory's path instead. */
-typedef int (*expansion_visitor)(const char *path, void *context);
+   past the directory takes its listed values (%u each CPU, %t each guest
+   tid or, for another process, each shown tid, %d each open fd of the
+   caller), and visit sees each complete path whose row is present, with
+   that row.  A nonzero visit result stops the expansion and is kept.  A %d
+   deeper than the listed directory's children isn't enumerated: its fd/
+   directory always exists, so visit sees that directory's path instead,
+   with a null row.  %p is never expanded: the /proc listing takes its pids
+   from one scan (linux_procfs_list), and no other listed directory has a
+   %p below it. */
+typedef int (*expansion_visitor)(const char *path,
+    const struct procfs_file *file, void *context);
 
 struct expansion {
     const struct procfs_file *file;
@@ -298,6 +327,17 @@ struct tid_step {
     size_t used;
     const char *rest;
 };
+
+static void expand_other_tid(const debug_thread_t *thread, const char *name,
+    void *argument)
+{
+    struct tid_step *step = argument;
+    int32_t tid = procfs_shown_tid(step->e->bound.pid, (int)thread->tid);
+    (void)name;
+    if (step->e->result != 0 || tid == 0) return;
+    step->e->bound.tid = tid;
+    expand_number(step->e, step->used, step->rest, (uint32_t)tid);
+}
 
 static void expand_tid(int32_t tid, const char *name, pthread_t host,
     void *argument)
@@ -338,7 +378,7 @@ static void expand(struct expansion *e, size_t used, const char *rest)
     if (*mark == '\0') {
         e->text[used] = '\0';
         if (row_present(e->file, &e->bound))
-            e->result = e->visit(e->text, e->context);
+            e->result = e->visit(e->text, e->file, e->context);
         return;
     }
     if (mark[1] == 'u') {
@@ -353,23 +393,25 @@ static void expand(struct expansion *e, size_t used, const char *rest)
            children, that always-present fd/ stands for the row. */
         if (used - 1 > e->directory_length) {
             e->text[used - 1] = '\0';
-            e->result = e->visit(e->text, e->context);
+            e->result = e->visit(e->text, 0, e->context);
             return;
         }
+        /* Another process's fds are never listed. */
+        if (e->bound.pid != procfs_self_pid()) return;
         step.e = e;
         step.used = used;
         step.rest = mark + 2;
         guest_fd_for_each_open(expand_fd, &step);
-    } else if (mark[1] == 'p') {
-        e->bound.pid = self_pid();
-        e->bound.tid = guest_thread_main_tid();
-        expand_number(e, used, mark + 2, (uint32_t)self_pid());
-    } else {
+    } else if (mark[1] == 't') {
         struct tid_step step;
+        struct procfs_process *process;
         step.e = e;
         step.used = used;
         step.rest = mark + 2;
-        guest_thread_for_each(expand_tid, &step);
+        if (e->bound.pid == procfs_self_pid())
+            guest_thread_for_each(expand_tid, &step);
+        else if (procfs_process_get(e->bound.pid, &process) == 0)
+            (void)procfs_process_threads(process, expand_other_tid, &step);
     }
 }
 
@@ -412,9 +454,11 @@ static int always_directory(const char *guest_path)
     return 0;
 }
 
-static int found_visit(const char *path, void *context)
+static int found_visit(const char *path, const struct procfs_file *file,
+    void *context)
 {
     (void)path;
+    (void)file;
     (void)context;
     return 1;
 }
@@ -562,30 +606,18 @@ static int per_process(const char *guest_path)
         guest_path[6] >= '0' && guest_path[6] <= '9';
 }
 
-/* A /proc/<n> path whose n is neither the caller's pid nor one of its
-   guest tids: the binding of a descriptor opened by another process (the
-   parent, before fork).  Linuxemu can't generate another process's files,
-   so such a descriptor keeps the text its process last generated (the shm
-   is shared across fork) and its writes are ESRCH. */
-static int foreign_path(const char *guest_path)
+/* The pid a /proc/<n> path names: n when it is another process, else
+   (the caller's pid or one of its guest tids, or not a per-process path)
+   the caller's pid. */
+static int32_t path_pid(const char *guest_path)
 {
     const char *cursor = guest_path + 6;
     uint32_t value;
     if (!per_process(guest_path) || !parse_number(&cursor, &value) ||
-            (*cursor != '\0' && *cursor != '/'))
-        return 0;
-    return (int32_t)value != self_pid() &&
-        !guest_thread_exists((int32_t)value);
-}
-
-/* node_kind of a foreign path, matching %p and %t as any number. */
-static enum node_kind foreign_kind(const char *guest_path)
-{
-    enum node_kind kind;
-    any_number = 1;
-    kind = node_kind(guest_path);
-    any_number = 0;
-    return kind;
+            (*cursor != '\0' && *cursor != '/') ||
+            guest_thread_exists((int32_t)value))
+        return procfs_self_pid();
+    return (int32_t)value;
 }
 
 static void fill_stat(const char *guest_path, enum node_kind kind,
@@ -606,9 +638,19 @@ static void fill_stat(const char *guest_path, enum node_kind kind,
             out->st_mode = S_IFDIR | 0500;
     }
     out->st_nlink = directory ? 2 : 1;
-    /* Per-process nodes belong to the caller, as on Linux. */
-    out->st_uid = per_process(guest_path) ? geteuid() : 0;
-    out->st_gid = per_process(guest_path) ? getegid() : 0;
+    /* Per-process nodes belong to the process's effective ids, as on
+       Linux; the caller's own are its ids. */
+    if (per_process(guest_path)) {
+        int32_t pid = path_pid(guest_path);
+        struct procfs_process *process;
+        if (pid == procfs_self_pid()) {
+            out->st_uid = geteuid();
+            out->st_gid = getegid();
+        } else if (procfs_process_get(pid, &process) == 0) {
+            out->st_uid = process->info.euid;
+            out->st_gid = process->info.egid;
+        }
+    }
     out->st_size = !directory && sys ? 4096 : 0;
     out->st_blksize = sys ? 4096 : 1024;
     out->st_atime = boot;
@@ -630,13 +672,19 @@ static void fill_stat(const char *guest_path, enum node_kind kind,
     }
 }
 
+/* One scope: another pid's as file is opened once for the whole call. */
 int32_t linux_procfs_stat(const char *guest_path, struct stat64 *out)
 {
-    enum node_kind kind = node_kind(guest_path);
+    enum node_kind kind;
+    int32_t result = 0;
+
+    procfs_scope_enter();
+    kind = node_kind(guest_path);
     if (kind == NODE_MISSING || kind == NODE_UNDER_FILE)
-        return node_error(kind);
-    fill_stat(guest_path, kind, out);
-    return 0;
+        result = node_error(kind);
+    else fill_stat(guest_path, kind, out);
+    procfs_scope_leave();
+    return result;
 }
 
 int linux_procfs_is_directory(const char *guest_path)
@@ -652,7 +700,9 @@ int32_t linux_procfs_access(const char *guest_path, uint32_t mode)
     if ((mode & 2u) != 0) {
         const struct procfs_file *file = kind == NODE_FILE ?
             file_row(guest_path) : 0;
-        if (file == 0 || file->write == 0) return -LINUX_EACCES;
+        if (file == 0 || file->write == 0 ||
+                path_pid(guest_path) != procfs_self_pid())
+            return -LINUX_EACCES;
     }
     if ((mode & 1u) != 0 && kind != NODE_DIRECTORY) return -LINUX_EACCES;
     return 0;
@@ -763,44 +813,90 @@ static int under_directory(const struct list_context *list, const char *path)
         path[list->prefix_length] == '/';
 }
 
-static int list_visit(const char *path, void *context)
+/* A row's d_type comes from the row the expansion matched (a null row is
+   an fd/ directory); list_add makes a deeper path's child a directory. */
+static int list_visit(const char *path, const struct procfs_file *file,
+    void *context)
 {
-    const struct procfs_file *file = find_file(path);
-    list_add(context, path, file != 0 && file->kind == PROCFS_SYMLINK ?
-        LINUX_DT_LNK : LINUX_DT_REG);
+    list_add(context, path, file == 0 ? LINUX_DT_DIR :
+        file->kind == PROCFS_SYMLINK ? LINUX_DT_LNK : LINUX_DT_REG);
     return 0;
 }
 
+/* Appends one record (DT_DIR, the decimal pid) without list_add's
+   duplicate check: the scan's pids are distinct and no static entry is a
+   number. */
+static void list_add_pid(struct list_context *list, int32_t pid)
+{
+    char name[16];
+    int length = snprintf(name, sizeof(name), "%d", (int)pid);
+
+    if (list->failed || length <= 0) return;
+    if (list->capacity - list->used < (size_t)length + 2) {
+        size_t capacity = list->capacity * 2 + (size_t)length + 2;
+        char *grown = realloc(list->block, capacity);
+        if (grown == 0) {
+            list->failed = 1;
+            return;
+        }
+        list->block = grown;
+        list->capacity = capacity;
+    }
+    list->block[list->used] = (char)LINUX_DT_DIR;
+    memcpy(list->block + list->used + 1, name, (size_t)length + 1);
+    list->used += (size_t)length + 2;
+    ++list->total;
+}
+
 /* Entries of a directory: ".", "..", then each distinct child name in
-   table order (each with its d_type byte).  Presence is checked once per
-   row under one scope. */
+   table order (each with its d_type byte), and for /proc one entry per
+   visible pid, ascending, from one fresh scan.  The whole call is one
+   scope, so presence is checked once per row and another pid's as file is
+   opened once. */
 int linux_procfs_list(const char *guest_path, char **names, size_t *count)
 {
-    enum node_kind kind = node_kind(guest_path);
+    enum node_kind kind;
     size_t i;
     struct list_context list;
+    int result = 0;
 
-    if (kind != NODE_DIRECTORY)
+    procfs_scope_enter();
+    kind = node_kind(guest_path);
+    if (kind != NODE_DIRECTORY) {
+        procfs_scope_leave();
         return kind == NODE_MISSING || kind == NODE_UNDER_FILE ?
             (int)node_error(kind) : -LINUX_ENOTDIR;
+    }
     list.capacity = 256;
     list.block = malloc(list.capacity);
-    if (list.block == 0) return -LINUX_ENOMEM;
+    if (list.block == 0) {
+        procfs_scope_leave();
+        return -LINUX_ENOMEM;
+    }
     memcpy(list.block, "\x04.\0\x04..\0", 7);
     list.directory = guest_path;
     list.prefix_length = strlen(guest_path);
     list.used = 7;
     list.total = 2;
     list.failed = 0;
-    procfs_scope_enter();
     for_each_below(guest_path, list_visit, &list);
-    procfs_scope_leave();
     for (i = 0; i != ALWAYS_COUNT; ++i)
         if (under_directory(&list, always_directories[i]))
             list_add(&list, always_directories[i], LINUX_DT_DIR);
-    if (list.failed) {
+    if (strcmp(guest_path, "/proc") == 0) {
+        int32_t *pids;
+        size_t pid_count;
+        result = procfs_visible_pids(&pids, &pid_count, 1);
+        if (result == 0) {
+            for (i = 0; i != pid_count; ++i) list_add_pid(&list, pids[i]);
+            free(pids);
+        }
+    }
+    procfs_scope_leave();
+    if (result == 0 && list.failed) result = -LINUX_ENOMEM;
+    if (result != 0) {
         free(list.block);
-        return -LINUX_ENOMEM;
+        return result;
     }
     *names = list.block;
     *count = list.total;
@@ -832,6 +928,17 @@ static int32_t regenerate(const char *path, int fd)
     return result;
 }
 
+/* regenerate for a read of a bound descriptor (a read at offset 0):
+   bindings are live, so a /proc/<n> node that no longer exists (its
+   process or thread has gone) is ESRCH, as Linux's reads of a dead
+   task's files. */
+static int32_t regenerate_binding(const char *path, int fd)
+{
+    int32_t result = regenerate(path, fd);
+    if (result == -LINUX_ENOENT && per_process(path)) result = -LINUX_ESRCH;
+    return result;
+}
+
 static int32_t procfs_read(struct guest_fd_object *object, int fd,
     void *buffer, size_t length)
 {
@@ -843,8 +950,8 @@ static int32_t procfs_read(struct guest_fd_object *object, int fd,
     if (data->directory) return -LINUX_EISDIR;
     position = lseek(fd, 0, SEEK_CUR);
     if (position < 0) return host_error();
-    if (position == 0 && !foreign_path(data->path)) {
-        int32_t result = regenerate(data->path, fd);
+    if (position == 0) {
+        int32_t result = regenerate_binding(data->path, fd);
         if (result != 0) return result;
     }
     count = read(fd, buffer, length);
@@ -852,7 +959,9 @@ static int32_t procfs_read(struct guest_fd_object *object, int fd,
 }
 
 /* Only a writable row's file opens for writing; the write goes to its
-   row, with the values its path matched. */
+   row, with the values its path matched.  Another process's files are
+   never written (EACCES, as Linux without ptrace access); a node that has
+   gone is ESRCH. */
 static int32_t procfs_write(struct guest_fd_object *object, int fd,
     const void *buffer, size_t length)
 {
@@ -864,10 +973,11 @@ static int32_t procfs_write(struct guest_fd_object *object, int fd,
     (void)fd;
     if (data->path_only || data->directory || data->access == 0)
         return -LINUX_EBADF;
-    if (foreign_path(data->path)) return -LINUX_ESRCH;
     procfs_scope_enter();
     file = find_file_context(data->path, &context);
-    if (file == 0) result = -LINUX_ENOENT;
+    if (file == 0)
+        result = per_process(data->path) ? -LINUX_ESRCH : -LINUX_ENOENT;
+    else if (context.pid != procfs_self_pid()) result = -LINUX_EACCES;
     else if (file->write == 0) result = -LINUX_EBADF;
     else {
         current = context;
@@ -971,18 +1081,20 @@ static int32_t attach_object(int fd, const char *guest_path,
     data->access = access;
     memcpy(data->path, guest_path, path_length + 1);
     if (directory && !path_only) {
-        /* Another process's directory (exec restore): its entries can't
-           be listed here, so only "." and "..". */
-        if (foreign_path(guest_path)) {
+        result = linux_procfs_list(guest_path, &data->names, &data->count);
+        /* A per-process directory that has gone (an exec restore of a
+           binding to a process or thread that ended) lists only "." and
+           "..". */
+        if ((result == -LINUX_ENOENT || result == -LINUX_ENOTDIR) &&
+                per_process(guest_path)) {
             data->names = malloc(7);
             if (data->names == 0) result = -LINUX_ENOMEM;
             else {
                 memcpy(data->names, "\x04.\0\x04..\0", 7);
                 data->count = 2;
+                result = 0;
             }
-        } else
-            result = linux_procfs_list(guest_path, &data->names,
-                &data->count);
+        }
         data->parent_inode = parent_inode(guest_path);
     }
     if (result == 0 && guest_fd_attach(fd, object) != 0) result = host_error();
@@ -991,7 +1103,10 @@ static int32_t attach_object(int fd, const char *guest_path,
 }
 
 /* Exec restore: the shm fd survived with its text; the record gives the
-   guest path.  A file keeps its last text until a read at offset 0. */
+   guest path.  A file keeps its last text until a read at offset 0.  A
+   per-process node that no longer exists (its process or thread has gone)
+   is re-attached by matching %p and %t as any number: the binding
+   survives, and its reads are ESRCH. */
 static int procfs_restore(int fd, int hidden_fd, int second_hidden_fd,
     const char *guest_path)
 {
@@ -1000,19 +1115,19 @@ static int procfs_restore(int fd, int hidden_fd, int second_hidden_fd,
         guest_path[0] == READ_WRITE_MARK ? 2 : 0;
     const char *path = guest_path + (path_only || access != 0 ? 1 : 0);
     enum node_kind kind = node_kind(path);
-    /* An fd the parent opened before fork names the parent's /proc/<n>:
-       it is re-attached as it was, with the text already in the shm. */
-    if (kind == NODE_MISSING && foreign_path(path))
-        kind = foreign_kind(path);
+    int vanished = kind == NODE_MISSING && per_process(path);
+    const struct procfs_file *file = 0;
     (void)hidden_fd;
     (void)second_hidden_fd;
+    if (vanished) {
+        any_number = 1;
+        kind = node_kind(path);
+    }
+    if (access != 0 && kind == NODE_FILE) file = file_row(path);
+    any_number = 0;
     if (kind == NODE_MISSING || kind == NODE_UNDER_FILE ||
             (kind == NODE_SYMLINK && !path_only)) return -1;
-    if (access != 0) {
-        const struct procfs_file *file = kind == NODE_FILE ?
-            file_row(path) : 0;
-        if (file == 0 || file->write == 0) return -1;
-    }
+    if (access != 0 && (file == 0 || file->write == 0)) return -1;
     return attach_object(fd, path, kind, path_only, access) == 0 ? 0 : -1;
 }
 
@@ -1090,7 +1205,7 @@ int linux_procfs_directory_seek(struct guest_fd_object *object,
     }
     /* The new listing is built before the position lock is taken, so no
        other lock is held with it. */
-    if (offset == 0 && !foreign_path(data->path)) {
+    if (offset == 0) {
         status = linux_procfs_list(data->path, &fresh, &fresh_count);
         if (status != 0) {
             errno = status == -LINUX_ENOMEM ? ENOMEM : ENOENT;
@@ -1127,7 +1242,21 @@ int linux_procfs_object_host_path(struct guest_fd_object *object,
     return 0;
 }
 
+static int32_t open_in_scope(const char *guest_path, uint32_t linux_flags,
+    int host_flags);
+
+/* One scope: another pid's as file is opened once for the whole call. */
 int32_t linux_procfs_open(const char *guest_path, uint32_t linux_flags,
+    int host_flags)
+{
+    int32_t result;
+    procfs_scope_enter();
+    result = open_in_scope(guest_path, linux_flags, host_flags);
+    procfs_scope_leave();
+    return result;
+}
+
+static int32_t open_in_scope(const char *guest_path, uint32_t linux_flags,
     int host_flags)
 {
     enum node_kind kind = node_kind(guest_path);
@@ -1170,7 +1299,10 @@ int32_t linux_procfs_open(const char *guest_path, uint32_t linux_flags,
             return -LINUX_EISDIR;
     } else if (!path_only) {
         const struct procfs_file *file = file_row(guest_path);
-        if (file != 0 && file->write != 0) {
+        /* Another process's writable files are read-only to the caller
+           (EACCES on a write open, as Linux without ptrace access). */
+        if (file != 0 && file->write != 0 && path_pid(guest_path) ==
+                procfs_self_pid()) {
             /* A writable file exists: O_CREAT|O_EXCL is EEXIST, and plain
                O_CREAT or O_TRUNC (a shell's "> file") change nothing. */
             if ((linux_flags & (LINUX_O_CREAT | LINUX_O_EXCL)) ==
@@ -1222,8 +1354,10 @@ int linux_procfs_fstat(int fd, struct stat64 *out)
     struct procfs_data *data;
     if (object == 0) return 0;
     data = guest_fd_object_data(object);
+    procfs_scope_enter();
     fill_stat(data->path, data->directory ? NODE_DIRECTORY :
         data->symlink ? NODE_SYMLINK : NODE_FILE, out);
+    procfs_scope_leave();
     guest_fd_put(object);
     return 1;
 }
@@ -1240,18 +1374,17 @@ int linux_procfs_path_only(int fd)
     return path_only;
 }
 
-void linux_procfs_refresh(int fd)
+int32_t linux_procfs_refresh(int fd)
 {
     struct guest_fd_object *object = procfs_object(fd);
     struct procfs_data *data;
-    if (object == 0) return;
+    int32_t result = 0;
+    if (object == 0) return 0;
     data = guest_fd_object_data(object);
-    /* A failed generation leaves the previous text; the read reports
-       nothing different from a read of the old contents. */
-    if (!data->directory && !data->path_only && data->access != 1 &&
-            !foreign_path(data->path))
-        (void)regenerate(data->path, fd);
+    if (!data->directory && !data->path_only && data->access != 1)
+        result = regenerate_binding(data->path, fd);
     guest_fd_put(object);
+    return result;
 }
 
 /* A procfs fd that survives exec is restored by procfs_restore. */

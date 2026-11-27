@@ -182,8 +182,10 @@ static int32_t sendfile_transfer(int out_fd, int in_fd,
     }
     /* a read starting at offset 0 sees fresh text, as for read/pread */
     if (procfs_input && (offset_pointer != 0 ? offset == 0 :
-            lseek64(in_fd, 0, SEEK_CUR) == 0))
-        linux_procfs_refresh(in_fd);
+            lseek64(in_fd, 0, SEEK_CUR) == 0)) {
+        int32_t refreshed = linux_procfs_refresh(in_fd);
+        if (refreshed != 0) return refreshed;
+    }
     if (count > SENDFILE_MAX) count = SENDFILE_MAX;
     while (total < count) {
         uint32_t chunk = count - total;

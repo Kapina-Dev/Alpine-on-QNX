@@ -40,7 +40,8 @@
  *      (0x400)
  *   30 getdents64 of /proc holds exactly the table of names (".", "..",
  *      cpuinfo, loadavg, meminfo, mounts, stat, sys, uptime, version) and,
- *      since Phase 5 part 2, self, thread-self and the caller's pid
+ *      since Phase 5 part 2, self, thread-self and the caller's pid; since
+ *      part 3 any other entry is another visible pid (a number)
  *   31 /proc/sys lists ".", "..", kernel and vm once
  *   32 openat(dirfd, "version") reads the version text; fstatat(dirfd,
  *      "uptime") is 0444
@@ -76,8 +77,9 @@
  *   44 d_type in /proc: self DT_LNK, stat DT_REG, own pid DT_DIR
  *   45 lseek(dirfd, 0, SEEK_END) is EINVAL (procfs and /tmp directories),
  *      and a negative SEEK_SET too
- *   46 getdents64 on a /proc fd from one thread while another rewinds it
- *      with lseek(0) 1500 times: no crash, every call succeeds
+ *   46 getdents64 on a /proc/self fd from one thread while another
+ *      rewinds it with lseek(0) 1500 times: no crash, every call succeeds
+ *      (/proc/self: each rewind of /proc itself rescans the QNX /proc)
  *   35 (last, it execs) exec carry: a /proc/uptime fd without FD_CLOEXEC
  *      survives execve of this fixture, with no FD_CLOEXEC from a plain open (fstat 0444, st_dev 0x15, a later
  *      read is larger); a /proc/version fd left close-on-exec is gone
@@ -159,10 +161,20 @@ static const char *const proc_names[] = { ".", "..", "cpuinfo", "loadavg",
     "thread-self", pid_name };
 static const char *const sys_names[] = { ".", "..", "kernel", "vm" };
 
+/* A name made of decimal digits only. */
+static int numeric_name(const char *name)
+{
+    if (*name == '\0') return 0;
+    for (; *name != '\0'; ++name)
+        if (*name < '0' || *name > '9') return 0;
+    return 1;
+}
+
 /* Lists directory path; each name must be in names[0..count) exactly once
-   and nothing else may appear.  Returns 1 when it matches. */
+   and nothing else may appear but, with other_pids, numbers (other
+   processes' pids).  Returns 1 when it matches. */
 static int directory_matches(const char *path, const char *const *names,
-    size_t count)
+    size_t count, int other_pids)
 {
     DIR *directory = opendir(path);
     struct dirent *entry;
@@ -172,6 +184,8 @@ static int directory_matches(const char *path, const char *const *names,
     while ((entry = readdir(directory)) != 0) {
         for (i = 0; i != count; ++i)
             if (strcmp(entry->d_name, names[i]) == 0) break;
+        if (i == count && other_pids && numeric_name(entry->d_name))
+            continue;
         if (i == count || seen[i]) { closedir(directory); return 0; }
         seen[i] = 1;
         ++total;
@@ -463,10 +477,10 @@ int main(int argc, char **argv)
     /* 30, 31 */
     snprintf(pid_name, sizeof(pid_name), "%d", (int)getpid());
     if (!directory_matches("/proc", proc_names,
-            sizeof(proc_names) / sizeof(proc_names[0])))
+            sizeof(proc_names) / sizeof(proc_names[0]), 1))
         fail(30);
     if (!directory_matches("/proc/sys", sys_names,
-            sizeof(sys_names) / sizeof(sys_names[0])))
+            sizeof(sys_names) / sizeof(sys_names[0]), 0))
         fail(31);
 
     /* 32 */
@@ -814,7 +828,7 @@ int main(int argc, char **argv)
         void *thread_result = (void *)1;
         char records[512];
         long count = 0;
-        stress_fd = open("/proc", O_RDONLY | O_DIRECTORY);
+        stress_fd = open("/proc/self", O_RDONLY | O_DIRECTORY);
         if (stress_fd < 0) fail(46);
         if (pthread_create(&thread, 0, rewinder, 0) != 0) fail(46);
         while (!stress_done) {

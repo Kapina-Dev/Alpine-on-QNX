@@ -54,7 +54,12 @@ if [ "$(ls -laR "$alpine_root/dev" 2>&1)" != "$dev_before" ]; then
     failures=$((failures + 1))
 fi
 
-# Other processes (Phase 5 part 3).  "names": the fixture names its threads
+# Other processes (Phase 5 part 3).  The default mode checks the /proc
+# listing (its parent is this native shell), per-pid owners and live
+# bindings against a child it execs.
+run_rootfs_fixture procfs-others
+
+# "names": the fixture names its threads
 # and starts the helper threads; phase5-others-probe --threads reads the
 # QNX thread names of its pid, which must be exactly the Linux comms and the
 # two reserved helper names.  The fixture's stdin is a fifo held open here,

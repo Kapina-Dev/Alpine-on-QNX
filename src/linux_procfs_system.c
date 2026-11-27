@@ -8,6 +8,7 @@
  */
 #include "linuxemu.h"
 #include "linux_procfs.h"
+#include "linux_procfs_process.h"
 #include "guest_fd.h"
 
 #include <devctl.h>
@@ -338,7 +339,8 @@ static int generate_cpu_max_freq(struct procfs_buffer *b)
    listing or an open asks for presence of many files); outside one, every
    request reads afresh.  Nothing outlives the outermost scope's use: the
    next scope bumps the generation, so a read at offset 0 always sees
-   current values. */
+   current values.  The cached other process (procfs_process_get) is
+   closed when the outermost scope ends. */
 static __thread unsigned scope_depth, scope_generation;
 
 void procfs_scope_enter(void)
@@ -348,7 +350,7 @@ void procfs_scope_enter(void)
 
 void procfs_scope_leave(void)
 {
-    if (scope_depth != 0) --scope_depth;
+    if (scope_depth != 0 && --scope_depth == 0) procfs_process_release();
 }
 
 /* Reads a whole PPS object into a NUL-terminated heap string, in one read
@@ -720,6 +722,7 @@ static int generate_link_thread_self(struct procfs_buffer *b)
 /* Linux's exe names the file actually loaded (a #! script's interpreter). */
 static int generate_link_exe(struct procfs_buffer *b)
 {
+    if (procfs_is_other()) return -EACCES;   /* not generated for others yet */
     const char *image = guest_process_image();
     if (image[0] == '\0') return -ENOENT;
     return procfs_printf(b, "%s", image);
@@ -768,6 +771,8 @@ static int generate_link_fd(struct procfs_buffer *b)
 {
     int fd = procfs_fd_number();
     int type;
+
+    if (procfs_is_other()) return -EACCES;
     struct stat64 status;
     const char *terminal;
 
@@ -849,6 +854,7 @@ enum procfs_fd_link linux_procfs_fd_link_class(int fd)
 
 static int generate_link_cwd(struct procfs_buffer *b)
 {
+    if (procfs_is_other()) return -EACCES;   /* as Linux, no ptrace access */
     return procfs_printf(b, "%s", guest_path_cwd());
 }
 
@@ -911,6 +917,13 @@ static int generate_cmdline(struct procfs_buffer *b)
     size_t before = b->length;
     int result, fd;
 
+    if (procfs_is_other()) {
+        /* The guest argv (a Linuxemu process) or the QNX argv. */
+        struct procfs_process *p;
+        char exe[PATH_MAX];
+        if (procfs_process_get(procfs_pid(), &p) != 0) return -ESRCH;
+        return procfs_process_argv(p, b, exe, sizeof(exe));
+    }
     guest_process_layout(&arg_start, &arg_end, &env_start, &env_end,
         &start_stack);
     if (arg_start >= arg_end) return 0;
@@ -939,6 +952,8 @@ static int generate_environ(struct procfs_buffer *b)
 {
     uintptr_t arg_start, arg_end, env_start, env_end, start_stack;
     int result, fd;
+
+    if (procfs_is_other()) return -EACCES;
 
     guest_process_layout(&arg_start, &arg_end, &env_start, &env_end,
         &start_stack);
@@ -989,50 +1004,6 @@ struct self_sample {
     uint64_t resident_pages;    /* vmstat map_size, 0 if unknown */
 };
 
-/* The sum of the DCMD_PROC_MAPINFO segment sizes, or 0. */
-static uint64_t mapped_bytes(int fd)
-{
-    int count = 0, got = 0, i;
-    procfs_mapinfo *segments;
-    uint64_t total = 0;
-
-    if (devctl(fd, DCMD_PROC_MAPINFO, 0, 0, &count) != EOK || count <= 0)
-        return 0;
-    count += 16;    /* room for mappings made meanwhile */
-    segments = malloc((size_t)count * sizeof(*segments));
-    if (segments == 0) return 0;
-    if (devctl(fd, DCMD_PROC_MAPINFO, segments,
-            (size_t)count * sizeof(*segments), &got) == EOK) {
-        if (got > count) got = count;
-        for (i = 0; i < got; ++i) total += segments[i].size;
-    }
-    free(segments);
-    return total;
-}
-
-/* vmstat's "as_stats.map_size=0x<pages> (...)", or 0. */
-static uint64_t resident_pages(void)
-{
-    char text[4096];
-    size_t used = 0;
-    const char *at;
-    int fd = open_own("vmstat");
-
-    if (fd < 0) return 0;
-    for (;;) {
-        ssize_t count = read(fd, text + used, sizeof(text) - 1 - used);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) break;
-        used += (size_t)count;
-        if (used == sizeof(text) - 1) break;
-    }
-    close(fd);
-    text[used] = '\0';
-    at = strstr(text, "as_stats.map_size=");
-    if (at == 0) return 0;
-    return strtoull(at + strlen("as_stats.map_size="), 0, 0);
-}
-
 /* QNX thread state to Linux's letter: running or ready is R, stopped T,
    dead Z, and every blocked state S (never D). */
 static char state_letter(int state)
@@ -1064,10 +1035,10 @@ static int sample_self(struct self_sample *s, int memory)
             s->have_status = s->status.tid == s->thread.host;
             s->thread_gone = !s->have_status;
         }
-        if (memory) s->vm_bytes = mapped_bytes(fd);
+        if (memory) s->vm_bytes = procfs_process_vm_bytes(fd);
         close(fd);
     }
-    if (memory) s->resident_pages = resident_pages();
+    if (memory) s->resident_pages = procfs_process_resident_pages(getpid());
     /* The caller is running; QNX would show it blocked on this very
        request to procfs.  A thread TIDSTATUS skips over has ended (Z);
        if QNX gives no answer at all it is shown sleeping. */
@@ -1101,10 +1072,39 @@ static uint64_t code_pages(void)
     return ((uint64_t)end + page - 1) / page - (uint64_t)start / page;
 }
 
+/* Another process's comm for procfs_tid(): the process comm for its main
+   thread (tid == pid), else the thread's QNX name (cut to 15 bytes) or,
+   when that is empty, the process comm. */
+static int other_comm(char comm[16])
+{
+    struct procfs_process *p;
+    debug_thread_t thread;
+    char name[32];
+    int result;
+
+    if (procfs_process_get(procfs_pid(), &p) != 0) return -ESRCH;
+    if (procfs_tid() != procfs_pid()) {
+        result = procfs_process_thread(p, procfs_qnx_tid(procfs_pid(),
+            procfs_tid()), &thread, name);
+        if (result != 0) return result;
+        if (name[0] != '\0') {
+            memset(comm, 0, 16);
+            memcpy(comm, name, 15);
+            return 0;
+        }
+    }
+    return procfs_process_comm(p, comm);
+}
+
 /* "<name>\n" of procfs_tid()'s thread. */
 static int generate_comm(struct procfs_buffer *b)
 {
     struct thread_scan scan;
+    if (procfs_is_other()) {
+        char comm[16];
+        int result = other_comm(comm);
+        return result != 0 ? result : procfs_printf(b, "%s\n", comm);
+    }
     scan_threads(&scan);
     if (!scan.found) return -ESRCH;
     return procfs_printf(b, "%s\n", scan.name);
@@ -1123,6 +1123,7 @@ static int32_t write_comm(const char *data, size_t length)
 
 static int generate_oom_score_adj(struct procfs_buffer *b)
 {
+    if (procfs_is_other()) return -EACCES;   /* not generated for others yet */
     return procfs_printf(b, "%d\n", guest_process_oom_adj());
 }
 
@@ -1224,9 +1225,11 @@ static int generate_status(struct procfs_buffer *b)
     const char *c;
     uid_t euid = geteuid();
     gid_t egid = getegid();
-    int result = sample_self(&s, 1), count, i;
+    int result, count, i;
     gid_t groups[NGROUPS_MAX];
 
+    if (procfs_is_other()) return -EACCES;   /* not generated for others yet */
+    result = sample_self(&s, 1);
     if (result != 0) return result;
     rss_kb = s.resident_pages * kb;
     anon_kb = s.have_info ? s.info.private_mem / 1024u : 0;
@@ -1343,13 +1346,89 @@ static int generate_stat_of(struct procfs_buffer *b, int whole)
         (unsigned long)env_start, (unsigned long)env_end);
 }
 
+/* Another process's threads, for its stat: the count, the main thread
+   (the first), and the one a task/<tid> row names (want, a QNX tid). */
+struct other_threads {
+    int want;
+    unsigned count;
+    int have_main, have_wanted;
+    debug_thread_t main, wanted;
+    char wanted_name[16];
+};
+
+static void other_thread_visit(const debug_thread_t *thread,
+    const char *name, void *context)
+{
+    struct other_threads *o = context;
+    ++o->count;
+    if (!o->have_main) {
+        o->main = *thread;
+        o->have_main = 1;
+    }
+    if ((int)thread->tid == o->want) {
+        o->wanted = *thread;
+        o->have_wanted = 1;
+        memset(o->wanted_name, 0, sizeof(o->wanted_name));
+        strncpy(o->wanted_name, name, sizeof(o->wanted_name) - 1);
+    }
+}
+
+/* The pinned stat of another process: pid, (comm), state, ppid, pgrp,
+   session, utime, stime, priority 20, nice 0, num_threads (visible
+   threads), starttime, vsize, rss; every other field is 0, the address
+   fields included (Linux zeroes them for a process the reader can't
+   ptrace).  whole: the process's state (its main thread's), CPU and start
+   time; otherwise (task/<tid>) the thread's, its CPU time all as utime. */
+static int generate_stat_other(struct procfs_buffer *b, int whole)
+{
+    struct procfs_process *p;
+    struct other_threads o;
+    const debug_thread_t *thread;
+    unsigned long long utime, stime = 0, start;
+    char comm[16];
+    int result, i;
+
+    if (procfs_process_get(procfs_pid(), &p) != 0) return -ESRCH;
+    memset(&o, 0, sizeof(o));
+    o.want = whole ? 1 : procfs_qnx_tid(procfs_pid(), procfs_tid());
+    result = procfs_process_threads(p, other_thread_visit, &o);
+    if (result < 0) return result;
+    if (!o.have_main || (!whole && !o.have_wanted)) return -ESRCH;
+    thread = whole ? &o.main : &o.wanted;
+    if (!whole && procfs_tid() != procfs_pid() && o.wanted_name[0] != '\0')
+        memcpy(comm, o.wanted_name, sizeof(comm));
+    else if ((result = procfs_process_comm(p, comm)) != 0) return result;
+    if (whole) {
+        utime = ticks(p->info.utime);
+        stime = ticks(p->info.stime);
+        start = boot_ticks(p->info.start_time);
+    } else {
+        utime = ticks(thread->sutime);
+        start = boot_ticks(thread->start_time);
+    }
+    result = procfs_printf(b,
+        "%d (%s) %c %d %d %d 0 0 0 0 0 0 0 %llu %llu 0 0 20 0 %u 0 %llu "
+        "%llu %llu",
+        (int)procfs_tid(), comm, state_letter(thread->state),
+        (int)p->info.parent, (int)p->info.pgrp, (int)p->info.sid, utime,
+        stime, o.count, start,
+        (unsigned long long)procfs_process_vm_bytes(p->as_fd),
+        (unsigned long long)procfs_process_resident_pages(procfs_pid()));
+    /* Fields 25 to 52. */
+    for (i = 25; result == 0 && i <= 52; ++i) result = procfs_append(b, " 0", 2);
+    if (result == 0) result = procfs_append(b, "\n", 1);
+    return result;
+}
+
 static int generate_stat_process(struct procfs_buffer *b)
 {
+    if (procfs_is_other()) return generate_stat_other(b, 1);
     return generate_stat_of(b, 1);
 }
 
 static int generate_stat_task(struct procfs_buffer *b)
 {
+    if (procfs_is_other()) return generate_stat_other(b, 0);
     return generate_stat_of(b, 0);
 }
 
@@ -1359,8 +1438,10 @@ static int generate_statm(struct procfs_buffer *b)
 {
     struct self_sample s;
     uint64_t page = page_bytes(), anon_pages, shared;
-    int result = sample_self(&s, 1);
+    int result;
 
+    if (procfs_is_other()) return -EACCES;   /* not generated for others yet */
+    result = sample_self(&s, 1);
     if (result != 0) return result;
     anon_pages = s.have_info ? s.info.private_mem / page : 0;
     shared = s.resident_pages > anon_pages ? s.resident_pages - anon_pages :
@@ -1424,6 +1505,7 @@ static void maps_line(const struct guest_mapping_view *view, void *data)
    runs with no fd-table lock held. */
 static int generate_maps(struct procfs_buffer *b)
 {
+    if (procfs_is_other()) return -EACCES;   /* as Linux, no ptrace access */
     struct maps_context context;
     context.b = b;
     context.result = 0;
