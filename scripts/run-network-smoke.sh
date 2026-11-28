@@ -140,6 +140,8 @@ run_netlink_route()
         >"$probe_log.all"
     grep '^if ' "$probe_log.all" >"$probe_log"
     grep '^addr ' "$probe_log.all" >"$probe_log.addr"
+    "$project_dir/build/native-probes/phase5-net-probe" --routes \
+        >"$probe_log.route"
     cat "$guest_log"
     echo "netlink-route exit=$status expected=0"
     if [ "$status" -ne 0 ]; then
@@ -162,6 +164,17 @@ run_netlink_route()
         else
             echo "netlink-route addr lines match phase5-net-probe --list" \
                 "($(wc -l <"$probe_log.addr" | tr -d ' ') addresses)"
+        fi
+        # The default routes: the guest's "route" lines (gateway and
+        # interface of each family) must be the PF_ROUTE RTM_GET answers
+        # of the probe, and nothing else.
+        if ! grep '^route ' "$guest_log" | cmp -s - "$probe_log.route"; then
+            echo "netlink-route: route lines differ from phase5-net-probe --routes:"
+            grep '^route ' "$guest_log" | diff - "$probe_log.route"
+            failures=$((failures + 1))
+        else
+            echo "netlink-route route lines match phase5-net-probe --routes" \
+                "($(wc -l <"$probe_log.route" | tr -d ' ') default routes)"
         fi
     fi
 }

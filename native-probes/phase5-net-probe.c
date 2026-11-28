@@ -6,6 +6,9 @@
  *                              rx_errs=.. rx_drop=.. rx_multicast=.. tx_bytes=..
  *                              tx_packets=.. tx_errs=.. collisions=.." line per
  *                              interface (the AF_LINK if_data), index order
+ *   phase5-net-probe --routes  one "route family=<4|6> gateway=<text|-> ifname=<n>"
+ *                              line per default route (PF_ROUTE RTM_GET; no
+ *                              line when there is none, ESRCH)
  *   phase5-net-probe --facts   raw QNX facts (AF_LINK types, scope ids,
  *                              if_data, SIOCGIFMTU, PF_ROUTE RTM_GET)
  *   phase5-net-probe           both
@@ -254,6 +257,8 @@ static void counters_all(void)
     }
 }
 
+static int route_lines;  /* --routes: the guest-comparable lines */
+
 static void route_get(int i)
 {
     struct {
@@ -267,7 +272,8 @@ static void route_get(int i)
     int rs = socket(PF_ROUTE, SOCK_RAW, 0);
 
     if (rs < 0) {
-        printf("route %s socket errno=%d\n", lab, errno);
+        if (route_lines) printf("route family=%d errno=%d\n", i ? 6 : 4, errno);
+        else printf("route %s socket errno=%d\n", lab, errno);
         return;
     }
     memset(&m, 0, sizeof(m));
@@ -297,18 +303,45 @@ static void route_get(int i)
     }
     m.h.rtm_msglen = cp - (char *)&m;
     if (write(rs, &m, m.h.rtm_msglen) < 0) {
-        printf("route %s write errno=%d\n", lab, errno);
+        if (route_lines) {
+            if (errno != ESRCH)
+                printf("route family=%d errno=%d\n", i ? 6 : 4, errno);
+        } else printf("route %s write errno=%d\n", lab, errno);
     } else {
         char rb[1024];
         for (;;) {
             struct rt_msghdr *h = (struct rt_msghdr *)rb;
             int n = read(rs, rb, sizeof(rb));
             if (n < (int)sizeof(struct rt_msghdr)) {
-                printf("route %s read n=%d errno=%d\n", lab, n, errno);
+                if (route_lines)
+                    printf("route family=%d errno=%d\n", i ? 6 : 4, errno);
+                else printf("route %s read n=%d errno=%d\n", lab, n, errno);
                 break;
             }
             if (h->rtm_pid != getpid() || h->rtm_seq != 1)
                 continue;
+            if (route_lines) {
+                char nm[IF_NAMESIZE];
+                char *q = rb + sizeof(*h);
+                char gw[64] = "-";
+                int bit;
+                if (h->rtm_errno) {
+                    printf("route family=%d errno=%d\n", i ? 6 : 4, h->rtm_errno);
+                    break;
+                }
+                for (bit = 0; bit < 8; bit++) {
+                    struct sockaddr *sa;
+                    if (!(h->rtm_addrs & (1 << bit)))
+                        continue;
+                    sa = (struct sockaddr *)q;
+                    if (bit == 1 && (sa->sa_family == AF_INET || sa->sa_family == AF_INET6))
+                        txt(sa, gw, sizeof(gw));
+                    q += sa->sa_len ? ((sa->sa_len + 3) & ~3) : 4;
+                }
+                printf("route family=%d gateway=%s ifname=%s\n", i ? 6 : 4, gw,
+                       if_indextoname(h->rtm_index, nm) ? nm : "?");
+                break;
+            }
             printf("route %s reply errno=%d addrs=0x%x flags=0x%x index=%d", lab,
                    h->rtm_errno, h->rtm_addrs, h->rtm_flags, h->rtm_index);
             if (!h->rtm_errno) {
@@ -409,6 +442,11 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "--counters")) {
         do_list = do_facts = 0;
         do_counters = 1;
+    } else if (argc > 1 && !strcmp(argv[1], "--routes")) {
+        route_lines = 1;
+        route_get(0);
+        route_get(1);
+        return 0;
     } else if (argc > 1 && !strcmp(argv[1], "--list"))
         do_facts = 0;
     else if (argc > 1 && !strcmp(argv[1], "--facts"))

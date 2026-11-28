@@ -19,11 +19,14 @@
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <net/if_types.h>
+#include <net/route.h>
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 static uint32_t map_flags(unsigned q)
 {
@@ -242,4 +245,105 @@ void netif_snapshot_free(struct netif *list, size_t count)
     if (list == 0) return;
     for (i = 0; i != count; ++i) free(list[i].addrs);
     free(list);
+}
+
+/* ---- default routes ---- */
+
+/* One RTM_GET for the default route of host_family on socket rs.  Returns
+   1 with *out filled, 0 when there is none (ESRCH), or -(host errno). */
+static int route_get(int rs, int host_family, struct netif_route *out)
+{
+    struct {
+        struct rt_msghdr h;
+        char buf[2 * sizeof(struct sockaddr_in6)];
+    } m;
+    char reply[1024];
+    struct sockaddr_in d4, k4;
+    struct sockaddr_in6 d6, k6;
+    char *cp = m.buf;
+    pid_t me = getpid();
+    int bit;
+
+    memset(&m, 0, sizeof(m));
+    memset(&d4, 0, sizeof(d4));
+    memset(&k4, 0, sizeof(k4));
+    memset(&d6, 0, sizeof(d6));
+    memset(&k6, 0, sizeof(k6));
+    m.h.rtm_version = RTM_VERSION;
+    m.h.rtm_type = RTM_GET;
+    m.h.rtm_addrs = RTA_DST | RTA_NETMASK;
+    m.h.rtm_seq = (host_family == AF_INET) ? 1 : 2;
+    m.h.rtm_pid = me;
+    if (host_family == AF_INET) {
+        d4.sin_family = k4.sin_family = AF_INET;
+        d4.sin_len = k4.sin_len = sizeof(d4);
+        memcpy(cp, &d4, sizeof(d4));
+        cp += sizeof(d4);
+        memcpy(cp, &k4, sizeof(k4));
+        cp += sizeof(k4);
+    } else {
+        d6.sin6_family = k6.sin6_family = AF_INET6;
+        d6.sin6_len = k6.sin6_len = sizeof(d6);
+        memcpy(cp, &d6, sizeof(d6));
+        cp += sizeof(d6);
+        memcpy(cp, &k6, sizeof(k6));
+        cp += sizeof(k6);
+    }
+    m.h.rtm_msglen = (unsigned short)(cp - (char *)&m);
+    if (write(rs, &m, m.h.rtm_msglen) < 0)
+        return errno == ESRCH ? 0 : -errno;
+    for (;;) {
+        const struct rt_msghdr *h = (const struct rt_msghdr *)reply;
+        const char *q = reply + sizeof(*h);
+        const char *end;
+        int n = (int)read(rs, reply, sizeof(reply));
+        if (n < (int)sizeof(*h)) return -(errno != 0 ? errno : EIO);
+        if (h->rtm_pid != me || h->rtm_seq != m.h.rtm_seq) continue;
+        if (h->rtm_errno != 0) return h->rtm_errno == ESRCH ? 0 : -h->rtm_errno;
+        end = reply + n;
+        memset(out, 0, sizeof(*out));
+        out->family = host_family == AF_INET ? 2 : 10;
+        out->index = h->rtm_index;
+        for (bit = 0; bit < 8 && q < end; ++bit) {
+            const struct sockaddr *sa = (const struct sockaddr *)q;
+            if (!(h->rtm_addrs & (1 << bit))) continue;
+            if (bit == 1 && sa->sa_family == host_family)
+                out->has_gateway = address_bytes(sa, host_family,
+                    out->gateway);
+            q += sa->sa_len ? ((sa->sa_len + 3) & ~3) : 4;
+        }
+        return 1;
+    }
+}
+
+int netif_default_routes(struct netif_route **list, size_t *count)
+{
+    static const int families[2] = { AF_INET, AF_INET6 };
+    struct netif_route *result = calloc(2, sizeof(*result));
+    size_t used = 0, i;
+    int failure = 0, rs;
+
+    if (result == 0) return -(int)linux_errno_number(ENOMEM);
+    guest_fd_transient_begin();
+    rs = socket(PF_ROUTE, SOCK_RAW, 0);
+    if (rs < 0) {
+        failure = -errno;
+    } else {
+        struct timeval wait = { 5, 0 };
+        (void)setsockopt(rs, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+        for (i = 0; i != 2 && failure == 0; ++i) {
+            int got = route_get(rs, families[i], &result[used]);
+            if (got < 0) failure = got;
+            else if (got > 0) ++used;
+        }
+        close(rs);
+    }
+    guest_fd_transient_end();
+    if (failure != 0) {
+        free(result);
+        return -(int)linux_errno_number(-failure);
+    }
+    *list = result;
+    *count = used;
+    return 0;
 }

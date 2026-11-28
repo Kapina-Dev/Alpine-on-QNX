@@ -85,6 +85,8 @@
 #define RTM_GETLINK 18
 #define RTM_NEWADDR 20
 #define RTM_GETADDR 22
+#define RTM_NEWROUTE 24
+#define RTM_GETROUTE 26
 /* Linux 5.15's last rtnetlink type (RTM_GETNEXTHOPBUCKET's group). */
 #define RTM_MAX 119
 #define LINUX_AF_UNSPEC 0
@@ -107,6 +109,14 @@
 #define IFA_LABEL 3
 #define IFA_BROADCAST 4
 #define IFA_F_PERMANENT 0x80
+
+#define RTA_OIF 4
+#define RTA_GATEWAY 5
+#define RTA_PRIORITY 6
+#define RTA_TABLE 15
+#define RT_TABLE_MAIN 254
+#define RTPROT_BOOT 3
+#define RTN_UNICAST 1
 
 #define NETLINK_DATAGRAM_MAX 4096u
 /* Linux's default net.core.[rw]mem_default. */
@@ -439,14 +449,66 @@ static int32_t dump_addrs(struct reply *r, const struct request *q,
     return 0;
 }
 
-/* The GET types that answer dumps.  RTM_GETROUTE (task 6) joins here; any
-   other GET is -EOPNOTSUPP. */
+/* ---- RTM_GETROUTE: the default routes only ---- */
+
+static void route_message(struct reply *r, const struct netif_route *route,
+    const struct request *q, uint32_t port)
+{
+    size_t size = route->family == LINUX_AF_INET ? 4 : 16;
+    size_t length = NLMSG_HEADER + 12 + 3 * attr_size(4) +
+        (route->has_gateway ? attr_size(size) : 0);
+    unsigned char *at, *p;
+    uint32_t table = RT_TABLE_MAIN, priority = 0;
+    int32_t index = route->index;
+
+    at = reply_message(r, length);
+    if (at == 0) return;
+    put_header(at, (uint32_t)length, RTM_NEWROUTE, NLM_F_MULTI, q->seq, port);
+    p = at + NLMSG_HEADER;
+    /* rtmsg: family, dst_len 0, src_len 0, tos 0, table, protocol, scope 0,
+       type, flags 0 */
+    p[0] = (uint8_t)route->family;
+    p[4] = RT_TABLE_MAIN;
+    p[5] = RTPROT_BOOT;
+    p[7] = RTN_UNICAST;
+    p += 12;
+    p += put_attr(p, RTA_TABLE, &table, 4);
+    p += put_attr(p, RTA_PRIORITY, &priority, 4);
+    if (route->has_gateway) p += put_attr(p, RTA_GATEWAY, route->gateway, size);
+    p += put_attr(p, RTA_OIF, &index, 4);
+}
+
+static int32_t dump_routes(struct reply *r, const struct request *q,
+    uint32_t port)
+{
+    struct netif_route *list;
+    size_t count, i;
+    unsigned family = request_family(q);
+    int result;
+    if (family != LINUX_AF_UNSPEC && family != LINUX_AF_INET &&
+            family != LINUX_AF_INET6)
+        return 0;
+    result = netif_default_routes(&list, &count);
+    if (result != 0) return result;
+    for (i = 0; i != count; ++i)
+        if (family == LINUX_AF_UNSPEC || (unsigned)list[i].family == family)
+            route_message(r, &list[i], q, port);
+    free(list);
+    /* As the kernel's rtnetlink dumps: the routes come in a datagram of
+       their own and NLMSG_DONE in the next (fastfetch reads again after
+       the routes and blocks otherwise). */
+    reply_close(r);
+    return 0;
+}
+
+/* The GET types that answer dumps; any other GET is -EOPNOTSUPP. */
 static const struct {
     uint16_t type;
     dump_handler dump;
 } dump_handlers[] = {
     { RTM_GETLINK, dump_links },
     { RTM_GETADDR, dump_addrs },
+    { RTM_GETROUTE, dump_routes },
 };
 
 static void answer(struct reply *r, const struct request *q,

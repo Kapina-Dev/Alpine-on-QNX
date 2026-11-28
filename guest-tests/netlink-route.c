@@ -69,8 +69,19 @@
  *      isn't that link's name
  *   53 a fe80::/10 address has non-zero bytes 2-3
  *   54 a non-dump RTM_GETADDR isn't -EOPNOTSUPP, or replies are left over
- * The "addr" lines on stdout (phase5-net-probe --list's format, with the
- * kernel's scope) are compared by the smoke.
+ *   60 an RTM_GETROUTE dump (filter 0, 2 or 10, request carrying an
+ *      RTA_TABLE attribute) doesn't end in NLMSG_DONE, has a message that
+ *      isn't RTM_NEWROUTE|NLM_F_MULTI with the request's seq and pid, a
+ *      family outside the filter, or a filter of 1 isn't NLMSG_DONE alone
+ *   61 an rtmsg isn't dst_len 0, table 254, protocol RTPROT_BOOT 3, scope 0,
+ *      type RTN_UNICAST 1; or the attributes aren't RTA_TABLE 254,
+ *      RTA_PRIORITY 0, [RTA_GATEWAY], RTA_OIF in that order
+ *   62 more than one route per family, an RTA_OIF matching no link of a
+ *      link dump, a gateway of the wrong size, or filter 0 isn't the
+ *      family-2 and family-10 messages
+ *   63 a non-dump RTM_GETROUTE isn't -EOPNOTSUPP, or replies are left over
+ * The "addr" and "route" lines on stdout (phase5-net-probe --list's and
+ * --routes' format, with the kernel's scope) are compared by the smoke.
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -103,6 +114,12 @@
 #define RTM_GETLINK 18
 #define RTM_NEWADDR 20
 #define RTM_GETADDR 22
+#define RTM_NEWROUTE 24
+#define RTM_GETROUTE 26
+#define RTA_OIF 4
+#define RTA_GATEWAY 5
+#define RTA_PRIORITY 6
+#define RTA_TABLE 15
 #define IFA_ADDRESS 1
 #define IFA_LOCAL 2
 #define IFA_LABEL 3
@@ -657,6 +674,190 @@ static int addr_check(int fd, struct dump *links)
     return 0;
 }
 
+/* ---- RTM_GETROUTE (checks 60-63) ---- */
+
+struct route_entry {
+    uint8_t family, dst_len, table, protocol, scope, type;
+    int has_gateway, has_oif, order_ok;
+    unsigned char gateway[16];
+    int32_t oif;
+};
+
+struct route_dump {
+    int count, done, bad_header, bad_parse;
+    struct route_entry e[8];
+};
+
+struct route_request {
+    struct nl_header h;
+    uint8_t family, dst_len, src_len, tos, table, protocol, scope, type;
+    uint32_t flags;
+    struct rt_attr a;
+    uint32_t table_id;
+};
+
+static int send_route_request(int fd, uint16_t flags, uint32_t seq,
+    uint8_t family)
+{
+    struct route_request r;
+    memset(&r, 0, sizeof(r));
+    r.h.len = sizeof(r);
+    r.h.type = RTM_GETROUTE;
+    r.h.flags = flags;
+    r.h.seq = seq;
+    r.family = family;
+    r.a.len = 8;
+    r.a.type = RTA_TABLE;
+    r.table_id = 254;
+    return send(fd, &r, sizeof(r), 0) == (ssize_t)sizeof(r) ? 0 : -1;
+}
+
+/* Attribute order: RTA_TABLE 254, RTA_PRIORITY 0, [RTA_GATEWAY], RTA_OIF. */
+static void describe_route(struct route_entry *e, const unsigned char *m,
+    size_t length)
+{
+    size_t at = 16 + 12;
+    int stage = 0;
+    memset(e, 0, sizeof(*e));
+    e->family = m[16];
+    e->dst_len = m[17];
+    e->table = m[20];
+    e->protocol = m[21];
+    e->scope = m[22];
+    e->type = m[23];
+    e->order_ok = 1;
+    while (at + 4 <= length) {
+        struct rt_attr a;
+        uint32_t value = 0;
+        size_t payload;
+        memcpy(&a, m + at, 4);
+        if (a.len < 4 || at + a.len > length) {
+            e->order_ok = 0;
+            break;
+        }
+        payload = a.len - 4;
+        if (payload == 4) memcpy(&value, m + at + 4, 4);
+        if (a.type == RTA_TABLE && stage == 0 && payload == 4 && value == 254)
+            stage = 1;
+        else if (a.type == RTA_PRIORITY && stage == 1 && payload == 4 &&
+                value == 0)
+            stage = 2;
+        else if (a.type == RTA_GATEWAY && stage == 2 &&
+                payload == (e->family == AF_INET ? 4u : 16u)) {
+            memcpy(e->gateway, m + at + 4, payload);
+            e->has_gateway = 1;
+            stage = 3;
+        } else if (a.type == RTA_OIF && stage >= 2 && stage <= 3 &&
+                payload == 4) {
+            memcpy(&e->oif, m + at + 4, 4);
+            e->has_oif = 1;
+            stage = 4;
+        } else {
+            e->order_ok = 0;
+        }
+        at += NLA4(a.len);
+    }
+    if (stage != 4) e->order_ok = 0;
+}
+
+static int read_route_dump(int fd, uint32_t seq, int32_t port,
+    struct route_dump *d)
+{
+    static unsigned char buffer[32768];
+    memset(d, 0, sizeof(*d));
+    while (!d->done) {
+        ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
+        size_t offset = 0;
+        if (n <= 0) return -1;
+        if (parse_datagram(buffer, (size_t)n) < 0) {
+            d->bad_parse = 1;
+            break;
+        }
+        while (offset < (size_t)n) {
+            struct nl_header h;
+            memcpy(&h, buffer + offset, sizeof(h));
+            if (h.seq != seq || h.pid != (uint32_t)port) d->bad_header = 1;
+            if (h.type == NLMSG_DONE) {
+                int32_t value = -1;
+                if (h.len >= 20) memcpy(&value, buffer + offset + 16, 4);
+                d->done = value == 0 ? 1 : -1;
+            } else if (h.type != RTM_NEWROUTE ||
+                    (h.flags & NLM_F_MULTI) == 0 || h.len < 16 + 12 ||
+                    d->count == 8) {
+                d->bad_header = 1;
+                d->done = -1;
+            } else {
+                describe_route(&d->e[d->count++], buffer + offset, h.len);
+            }
+            offset += NLA4(h.len);
+        }
+    }
+    return 0;
+}
+
+static int dump_routes(int fd, uint32_t seq, uint8_t family,
+    struct route_dump *d)
+{
+    if (send_route_request(fd, NLM_F_REQUEST | NLM_F_DUMP, seq, family) != 0)
+        return -1;
+    return read_route_dump(fd, seq, port_of(fd), d);
+}
+
+static void print_route_line(const struct route_entry *e, const char *name)
+{
+    char x[64];
+    printf("route family=%d gateway=%s ifname=%s\n",
+        e->family == AF_INET ? 4 : 6,
+        e->has_gateway ? inet_ntop(e->family, e->gateway, x, sizeof(x)) : "-",
+        name);
+}
+
+/* The checks 60-63.  Returns 0 or the failing check. */
+static int route_check(int fd, struct dump *links)
+{
+    static struct route_dump all, v4, v6, other;
+    int i;
+    if (dump_routes(fd, 400, 0, &all) != 0 || dump_routes(fd, 401, 2, &v4) != 0 ||
+            dump_routes(fd, 402, 10, &v6) != 0 ||
+            dump_routes(fd, 403, 1, &other) != 0)
+        return 60;
+    if (all.done != 1 || v4.done != 1 || v6.done != 1 || other.done != 1 ||
+            all.bad_header || v4.bad_header || v6.bad_header ||
+            other.bad_header || all.bad_parse || v4.bad_parse ||
+            v6.bad_parse || other.bad_parse || other.count != 0)
+        return 60;
+    for (i = 0; i < v4.count; ++i) if (v4.e[i].family != AF_INET) return 60;
+    for (i = 0; i < v6.count; ++i) if (v6.e[i].family != AF_INET6) return 60;
+    if (all.count != v4.count + v6.count) return 62;
+    for (i = 0; i < all.count; ++i) {
+        const struct route_entry *e = &all.e[i];
+        const struct route_entry *w = i < v4.count ? &v4.e[i] : &v6.e[i - v4.count];
+        if (e->dst_len != 0 || e->table != 254 || e->protocol != 3 ||
+                e->scope != 0 || e->type != 1)
+            return 61;
+        if (!e->order_ok) return 61;
+        if (e->family != w->family || e->oif != w->oif ||
+                e->has_gateway != w->has_gateway ||
+                memcmp(e->gateway, w->gateway, 16) != 0)
+            return 62;
+    }
+    if (v4.count > 1 || v6.count > 1) return 62;
+    for (i = 0; i < all.count; ++i) {
+        char name[32];
+        if (link_name(links, all.e[i].oif, name, sizeof(name)) == 0) return 62;
+        print_route_line(&all.e[i], name);
+    }
+    {
+        int32_t error;
+        struct nl_header echo, outer;
+        if (send_route_request(fd, NLM_F_REQUEST, 404, 0) != 0 ||
+                read_error(fd, &error, &echo, &outer) != 0 ||
+                error != -EOPNOTSUPP || outer.seq != 404)
+            return 63;
+    }
+    return 0;
+}
+
 static int same_shape(const struct dump *a, const struct dump *b)
 {
     return a->count == b->count &&
@@ -1018,6 +1219,13 @@ int main(void)
         int check = addr_check(fd, &d[0]);
         if (check != 0) return fail(check);
         if (pending(fd) != 0) return fail(54);
+    }
+
+    /* RTM_GETROUTE */
+    {
+        int check = route_check(fd, &d[0]);
+        if (check != 0) return fail(check);
+        if (pending(fd) != 0) return fail(63);
     }
 
     close(second);

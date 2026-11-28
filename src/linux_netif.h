@@ -34,6 +34,18 @@ struct netif { char name[16]; int index; uint32_t flags; uint16_t type;
 int netif_snapshot(struct netif **list, size_t *count);
 void netif_snapshot_free(struct netif *list, size_t count);
 
+/* One default route (0.0.0.0/0 or ::/0) from QNX's routing socket: family
+   is Linux's (2 or 10), the gateway 4 or 16 bytes in network order (absent
+   when the route is direct), index the QNX interface index (the one
+   netif_snapshot gives that interface). */
+struct netif_route { int family; unsigned char gateway[16]; int has_gateway;
+                     int index; };
+
+/* PF_ROUTE RTM_GET for 0.0.0.0/0 and ::/0 inside a transient window.  A
+   family with no default route (ESRCH) contributes nothing, so *count may
+   be 0.  0 / -errno; free with free(). */
+int netif_default_routes(struct netif_route **list, size_t *count);
+
 /* The SIOCGIF and SIOCSIF requests (linux_netif_ioctl.c): owns() says whether
    linux_ioctl routes request there; the call returns 0 or -errno. */
 int linux_netif_ioctl_owns(uint32_t request);
