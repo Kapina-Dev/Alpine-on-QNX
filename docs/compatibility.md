@@ -403,11 +403,6 @@ descriptors never appear.
 - The terminal names are tested on a pty the test opens itself, not on a
   real login terminal.
 
-Not yet present:
-
-- `/proc/net` (part 4). fastfetch's Local IP line still fails, in
-  `getifaddrs`.
-
 Calls and descriptors:
 
 - **Only the devuser view is verified.** The behaviour when Linuxemu runs
@@ -618,6 +613,81 @@ files, read at run time.
   `Terminal: Term49`. Over ssh it is `Terminal: sshd`, followed by
   `Terminal Font: Unknown terminal: sshd`, as on Linux for a shell whose
   parent is sshd (there is no terminal emulator to ask for a font).
+  The Local IP line is `Local IP (bcm0): <addr>/24`, the Wi-Fi interface
+  and its IPv4 address with the prefix length.
+
+### Network interfaces (part 4)
+
+`getifaddrs`, `if_nameindex`, the `SIOCGIF*` ioctls, `/proc/net` and a
+read-only `NETLINK_ROUTE` socket answer from one snapshot of the QNX
+interfaces, taken per request. Verified on the Passport against
+`native-probes/phase5-net-probe`; Linuxemu also runs on devices with other
+interfaces, where the snapshot follows whatever QNX reports.
+
+- **Interface names are QNX's own, verbatim** (`lo0`, `bcm0`, `msm0`,
+  `pflog0`, `lo2`, `bptp0`, and so on). Nothing is renamed to `lo` or
+  `wlan0`. Tools that look for `lo` or `eth0` by name find neither. Each
+  interface keeps its QNX index.
+- **Zero or unmeasured fields:** `SIOCGIFTXQLEN` is 0, `SIOCGIFMAP` is all
+  zeros, `SIOCGIFMETRIC` is 0 (`ifconfig` prints `Metric:1`, its own
+  default, and `txqueuelen:0`), and the `if_data` counters QNX does not
+  keep (fifo, frame, compressed, carrier, and the rest) are 0 in
+  `/proc/net/dev` and in the link messages. Byte, packet, error, drop and
+  multicast counters, and collisions, are QNX's.
+- **`SIOCGIFDSTADDR` and `SIOCGIFBRDADDR`:** on an interface that is not
+  point-to-point, `SIOCGIFDSTADDR` returns the local address; on a
+  non-broadcast one, `SIOCGIFBRDADDR` returns 0.0.0.0 (Linux gives
+  `EINVAL`). `SIOCGIFADDR` on an interface with no IPv4 address is
+  `EADDRNOTAVAIL`, as on Linux (`ifconfig` triggers it for every IPv4-less
+  interface).
+- **`SIOCSIF*` is `EPERM`.** Guests cannot change an interface, address,
+  route or flag.
+- **NETLINK_ROUTE is read-only.** `RTM_GETLINK` and `RTM_GETADDR` dumps are
+  answered, and `RTM_GETROUTE` returns only the IPv4 and IPv6 default
+  routes (`RTA_TABLE`, `RTA_PRIORITY` 0, `RTA_GATEWAY`, `RTA_OIF`). There
+  is no other route, no route writes, and `/proc/net/route` is `ENOENT`.
+  The Passport has no IPv6 default route, so the IPv6 route path is
+  unverified on hardware. A route dump ends with `NLMSG_DONE` in a
+  datagram of its own, as on Linux; link and address dumps put it in the
+  last datagram.
+- **No notifications and no groups.** Binding to groups, or
+  `NETLINK_ADD_MEMBERSHIP`, is `EOPNOTSUPP`, so nothing watches for a Wi-Fi
+  reconnect. Each dump is one snapshot: links and addresses are consistent
+  within a dump, but a `getifaddrs` that runs between musl's link and
+  address dumps may see changes.
+- **Dumps longer than 4096 bytes** split across datagrams on message
+  boundaries. That is unverified on the Passport, whose 14 links fit one
+  datagram; the fixture checks it on a device with more interfaces.
+- **The netlink fd:**
+  - Pending replies are lost across `exec`, and the descriptor is not
+    carried across `exec` or `SCM_RIGHTS`: it becomes a pipe, socket calls
+    on it give `ENOTSOCK`, and `fstat` shows a FIFO.
+  - After `fork` the child gets a fresh socket on the same fd number with
+    an empty queue (replies queued before the fork stay with the parent),
+    and an epoll registration of the inherited netlink fd is dropped in
+    the child.
+  - Replies beyond `SO_RCVBUF` are dropped and the next `recv` gives
+    `ENOBUFS` (Linux throttles the dump instead).
+- **`/proc/net` and `/proc/<pid>/net`** (`dev`, `if_inet6`, `/proc/net`
+  itself) show the same content for every pid, since the host network has
+  no per-process view. IPv6 scope ids are not leaked into guest addresses.
+- **Gate tools** (Passport, installed rootfs):
+  - fastfetch `Local IP (bcm0): <addr>/24`: the Wi-Fi interface and its
+    address, as the probe reports them.
+  - BusyBox `ip addr` and `ip link` list all 14 interfaces with index,
+    flags, MTU and MAC, and every address with its prefix. Wrong or
+    missing: the link type of the non-Ethernet QNX interfaces prints as
+    `link/[65534]`, and the loopbacks print an empty `link/loopback`.
+    `state UNKNOWN` for loopback is as on Linux.
+  - BusyBox `ifconfig` lists the UP interfaces and `ifconfig -a` all of
+    them, with the probe's addresses, masks, MACs and byte counts; the
+    IPv6 lines come from `if_inet6`. Wrong or missing: `txqueuelen:0`,
+    `Metric:1`, zero `frame`/`carrier`/`overruns`, and QNX's non-Ethernet
+    interfaces print `Link encap:UNSPEC` with a 16-byte zero-padded
+    `HWaddr`.
+  - BusyBox `hostname -i` prints `Host not found`: it resolves the
+    hostname with musl `getaddrinfo`, and the rootfs `/etc/hosts` lists only
+    `localhost`.
 
 ## Deliberate limits
 

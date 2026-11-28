@@ -2427,3 +2427,104 @@ or file shows up.
 
 **Result for the plan:** the pinned mapping holds for all 14 interfaces
 and no listed call is missing. Nothing found yet that the plan lacks.
+
+## 2026-11-28 — Phase 5 part 4 gate: fastfetch Local IP, BusyBox ip and ifconfig (Passport, devuser)
+
+Run by hand on the device with the dev core (built warning-free from
+11af423), `--linuxemu-exec` and the installed rootfs, over ssh. Battery
+84%, charging. Addresses, MACs, the gateway and the hostname are redacted
+below (`<ipv4>`, `<mac>`, `<hostname>`, `<ula>`, `<ll6>`); interface names
+are real. The probe (`native-probes/phase5-net-probe --list`, `--counters`)
+was read in the same run: 14 interfaces (`lo0`, `bcm0`, `bcm1`, `pflog0`,
+`msm0`-`msm7`, `lo2`, `bptp0`).
+
+**fastfetch** (`fastfetch --pipe --show-errors -l none`):
+
+```
+Local IP (bcm0): <ipv4>/24
+```
+
+It names the Wi-Fi interface and the address and prefix the probe reports
+for `bcm0` (part 3 printed `Local IP: getifaddrs(&ifAddrStruct) failed`).
+Against the part 3 output the other lines are the same with current values
+(Host, Kernel, CPU, Memory, Swap, Disk, Battery, Power Adapter). Terminal
+read `Couldn't detect terminal` here, most likely because the gate ran
+fastfetch from a backgrounded subshell of the ssh command (not
+re-checked in a foreground login); part 3's `Terminal: Term49` and `Terminal: sshd` came
+from the Term49 app and a foreground ssh login. That is the way the test
+was run, not a regression of Local IP or of `/proc/<pid>/stat`.
+
+**`busybox ip addr`** (exit 0, no error output): all 14 interfaces with
+index, flags, MTU, MAC where QNX has one, and every address with its prefix
+(abridged; the eight `msm` entries are the same shape):
+
+```
+1: lo0: <LOOPBACK,MULTICAST,UP,LOWER_UP> mtu 33192 state UNKNOWN
+    link/loopback
+    inet 127.0.0.1/8 scope host lo0
+    inet6 ::1/128 scope host
+    inet6 fe80::1/64 scope link
+17: bcm0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP
+    link/ether <mac> brd ff:ff:ff:ff:ff:ff
+    inet <ipv4>/24 brd <ipv4-bcast> scope global bcm0
+    inet6 <ll6>/64 scope link
+18: bcm1: <BROADCAST,MULTICAST> mtu 1500 state DOWN
+    link/ether <mac> brd ff:ff:ff:ff:ff:ff
+19: pflog0: <> mtu 33192 state DOWN
+    link/[65534]
+35: msm0: <POINTOPOINT,MULTICAST,NOARP> mtu 1514 state DOWN
+    link/[65534] <mac> peer 00:00:00:00:00:00
+...
+43: lo2: <LOOPBACK,MULTICAST,LOWER_UP> mtu 33192 state UNKNOWN
+    link/loopback
+59: bptp0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1356 state UP
+    link/[65534]
+    inet6 <ll6>/64 scope link
+    inet6 <ula>/8 scope global
+```
+
+The indexes, flags, MTUs, MACs and addresses match the probe's `--list`
+line for line. `busybox ip link` prints the same links, exit 0.
+
+**`busybox ifconfig`** (exit 0) lists the UP interfaces `bcm0`, `bptp0`
+and `lo0`; `ifconfig -a` (exit 0) lists all 14, in name order. `bcm0`:
+
+```
+bcm0      Link encap:Ethernet  HWaddr <mac>
+          inet addr:<ipv4>  Bcast:<ipv4-bcast>  Mask:255.255.255.0
+          inet6 addr: <ll6>/64 Scope:Link
+          UP BROADCAST RUNNING MULTICAST  MTU:1500  Metric:1
+          RX packets:428899 errors:0 dropped:0 overruns:0 frame:0
+          TX packets:290000 errors:0 dropped:0 overruns:0 carrier:0
+          collisions:0 txqueuelen:0
+          RX bytes:517569143 (493.5 MiB)  TX bytes:34809345 (33.1 MiB)
+```
+
+The probe read `rx_bytes=517554373 tx_bytes=34787153` a moment earlier, so
+the counters agree. Static counters match exactly (`lo0` 1326474060 both
+ways, `bptp0` rx 92973 / tx 189070). `lo0`'s IPv6 `::1/128 Scope:Host` and
+`fe80::1/64 Scope:Link` and `bptp0`'s link-local and global lines come from
+`if_inet6`. The non-Ethernet interfaces print `Link encap:UNSPEC` with a
+16-byte zero-padded `HWaddr` (the `msm` ones `02-00-00-00-00-0N-...`).
+`Metric:1` and `txqueuelen:0` are the unmeasured fields.
+
+**`busybox hostname -i`:** `hostname: <hostname>: Host not found`, exit 1.
+BusyBox resolves the hostname with musl `getaddrinfo`, and the rootfs
+`/etc/hosts` has only `localhost`, so there is nothing to find. `busybox
+hostname` prints `<hostname>`.
+
+**Regression** on the same core, `ssh -tt` (the script refuses to run
+unless stdout is a terminal, so the log goes through the ssh output, not a
+file redirect on the device): all 18 suites ok (native probes, smoke,
+loader negative, dynamic, filesystem, procfs, process, terminal/time,
+network, package, thread, signal, event, libuv, jit, loader process
+stress, python, git), `linuxemu_full_regression_failures=0`, the world and
+resolver restored. The network smoke ran `netlink-route`,
+`net-getifaddrs`, `net-ioctl` and the procfs smoke `procfs-net`, each
+compared with the native probe (14 links). The corpus scored 9 of 11 in the first run: Node (start-up, as in
+parts 2 and 3) and Python, whose `basic` step failed in the ssl check with
+`socket.gaierror: [Errno -3] Try again` for `dl-cdn.alpinelinux.org` (a
+resolver timeout; the procfs smoke's Python gate and the python smoke in
+the same regression passed). A rerun of `run-corpus.sh python` passed all
+five steps, so the corpus stands at 10 of 11, the same apps as part 3. The
+failure was not re-run on the pre-phase core.
