@@ -34,6 +34,11 @@ struct netif { char name[16]; int index; uint32_t flags; uint16_t type;
 int netif_snapshot(struct netif **list, size_t *count);
 void netif_snapshot_free(struct netif *list, size_t count);
 
+/* The SIOCGIF and SIOCSIF requests (linux_netif_ioctl.c): owns() says whether
+   linux_ioctl routes request there; the call returns 0 or -errno. */
+int linux_netif_ioctl_owns(uint32_t request);
+int32_t linux_netif_ioctl(int fd, uint32_t request, void *guest_argument);
+
 /* Linux values the readers share. */
 #define NETIF_IFF_UP 0x1u
 #define NETIF_IFF_BROADCAST 0x2u

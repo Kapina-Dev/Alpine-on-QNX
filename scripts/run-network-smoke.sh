@@ -207,11 +207,56 @@ run_getifaddrs()
     done
 }
 
+# The SIOCGIF* ioctls through the guest against the probe's view: the
+# SIOCGIFCONF entries, the per-interface "if" lines (flags are the low 16
+# bits, as ifr_flags) and the first IPv4 address of each interface.
+run_net_ioctl()
+{
+    guest_log="$output_dir/net-ioctl-guest.out"
+    probe_log="$output_dir/net-ioctl-probe.out"
+    LINUXEMU_ROOT="$alpine_root" "$linuxemu" \
+        "$project_dir/guest-tests/fixtures/net-ioctl-armhf" >"$guest_log"
+    status=$?
+    "$project_dir/build/native-probes/phase5-net-probe" --list >"$probe_log"
+    cat "$guest_log"
+    echo "net-ioctl exit=$status expected=0"
+    if [ "$status" -ne 0 ]; then
+        failures=$((failures + 1))
+        return
+    fi
+    for kind in conf if ifaddr; do
+        guest_lines=$(grep "^$kind " "$guest_log")
+        case $kind in
+        conf) probe_lines=$(grep '^addr .* family=4 ' "$probe_log" |
+            sed 's/^addr \(name=[^ ]*\) family=4 \(addr=[^ ]*\) .*/conf \1 \2/') ;;
+        if) probe_lines=$(grep '^if ' "$probe_log" |
+            sed 's/ flags=1\([0-9a-f]\{4\}\) / flags=\1 /;
+                s/ flags=0*\([0-9a-f]\)/ flags=\1/') ;;
+        ifaddr) probe_lines=$(grep '^addr .* family=4 ' "$probe_log" |
+            awk '{ if (!($2 in seen)) { seen[$2] = 1; print } }' |
+            sed 's/^addr \(name=[^ ]*\) family=4 \(addr=[^ ]*\) \(prefix=[^ ]*\) scope=[^ ]* \(peer=[^ ]*\) \(brd=[^ ]*\)$/ifaddr \1 \2 \3 \4 \5/') ;;
+        esac
+        if [ "$guest_lines" != "$probe_lines" ]; then
+            echo "net-ioctl: $kind lines differ from phase5-net-probe --list:"
+            echo "$guest_lines" >"$guest_log.$kind"
+            echo "$probe_lines" >"$probe_log.$kind"
+            diff "$guest_log.$kind" "$probe_log.$kind"
+            failures=$((failures + 1))
+        else
+            echo "net-ioctl $kind lines match phase5-net-probe --list" \
+                "($(echo "$probe_lines" | grep -c .) lines)"
+        fi
+    done
+}
+
 echo "=== network guest: netlink-route ==="
 run_netlink_route
 
 echo "=== network guest: net-getifaddrs ==="
 run_getifaddrs
+
+echo "=== network guest: net-ioctl ==="
+run_net_ioctl
 
 run_connect_probe
 run_http numeric-host 127.0.0.1 4

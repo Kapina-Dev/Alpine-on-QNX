@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "linux_netif.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -251,6 +252,9 @@ int32_t linux_ioctl(int fd, uint32_t request, void *guest_argument)
         memcpy(&value, guest_argument, sizeof(value));
         return tcsetpgrp(fd, value) == 0 ? 0 :
             -(int32_t)linux_errno_number(errno);
-    default: return -ENOTTY;
+    default:
+        if (linux_netif_ioctl_owns(request))
+            return linux_netif_ioctl(fd, request, guest_argument);
+        return -ENOTTY;
     }
 }
