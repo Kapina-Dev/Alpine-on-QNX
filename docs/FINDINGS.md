@@ -2448,11 +2448,15 @@ It names the Wi-Fi interface and the address and prefix the probe reports
 for `bcm0` (part 3 printed `Local IP: getifaddrs(&ifAddrStruct) failed`).
 Against the part 3 output the other lines are the same with current values
 (Host, Kernel, CPU, Memory, Swap, Disk, Battery, Power Adapter). Terminal
-read `Couldn't detect terminal` here, most likely because the gate ran
-fastfetch from a backgrounded subshell of the ssh command (not
-re-checked in a foreground login); part 3's `Terminal: Term49` and `Terminal: sshd` came
-from the Term49 app and a foreground ssh login. That is the way the test
-was run, not a regression of Local IP or of `/proc/<pid>/stat`.
+read `Couldn't detect terminal` in the gate's first run (fastfetch started
+from a backgrounded subshell). Rechecked from a foreground ssh login with
+`-s Terminal:TerminalFont:LocalIp`: a plain `ssh host '<cmd>'` prints
+`Terminal: sshd` and `Terminal Font: Unknown terminal: sshd`, as in part 3,
+with `Local IP (bcm0)` in the same run. Under `ssh -tt` it prints
+`Terminal: /dev/pts/1` (the tty path), and the pre-phase core
+(`linuxemu-pre-phase5d`) prints exactly the same, so the Terminal line did
+not change with this phase. The backgrounded case was not run on the
+pre-phase core.
 
 **`busybox ip addr`** (exit 0, no error output): all 14 interfaces with
 index, flags, MTU, MAC where QNX has one, and every address with its prefix
