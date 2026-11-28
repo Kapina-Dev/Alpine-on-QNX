@@ -2319,3 +2319,111 @@ same apps as in part 2; Node still fails at start-up.
 - `procfs_python_maps_anonymous` failed once in Task 7 (the anonymous
   mapping reused a range freed just before; the rerun passed). It passed
   in this task's regression run.
+
+## 2026-11-28 — Phase 5 part 4 probe: QNX interfaces and the gate tools' network calls (Passport, devuser)
+
+Probe: `native-probes/phase5-net-probe.c` (`--list` prints the pinned
+Linux mapping, `--facts` the raw QNX values). The traces ran the dev core
+(8e2ef00 source) plus one uncommitted trace line that prints the path
+argument of the path syscalls, against the installed rootfs. Addresses,
+MACs and the hostname are left out here on purpose.
+
+**Interfaces** (ascending index; 14 on the Passport): `lo0`(1), `bcm0`(17),
+`bcm1`(18), `pflog0`(19), `msm0`–`msm7`(35–42), `lo2`(43), `bptp0`(59).
+Mapped with the pinned tables:
+
+| name | QNX flags | Linux flags | `sdl_type` → ARPHRD | mac | mtu |
+|---|---|---|---|---|---|
+| `lo0` | 0x8049 | 0x11049 | 24 → 772 | none | 33192 |
+| `bcm0` | 0x8843 | 0x11043 | 6 → 1 | 6 bytes | 1500 |
+| `bcm1` | 0x8802 | 0x1002 | 6 → 1 | 6 bytes | 1500 |
+| `pflog0` | 0x0 | 0x0 | 245 → 0xFFFE | none | 33192 |
+| `msm0`–`msm7` | 0x8890 | 0x1090 | 131 → 0xFFFE | 6 bytes (`02:00:00:00:00:NN`) | 1514 |
+| `lo2` | 0x8048 | 0x11048 | 24 → 772 | none | 33192 |
+| `bptp0` | 0x8043 | 0x11043 | 131 → 0xFFFE | `sdl_alen` 0 | 1356 |
+
+- **`AF_LINK` types seen:** 6 (Ethernet), 24 (loopback), 131, 245. The
+  last two both map to `ARPHRD_NONE`. `bptp0` is type 131 with no MAC.
+- **Addresses seen:** `lo0` 127.0.0.1/8 (scope 254), `::1`/128 (254),
+  `fe80::1`/64 (253). `bcm0` an IPv4 /24 with a broadcast address, and one
+  link-local /64. `bptp0` the same link-local /64 as `bcm0`, plus a ULA
+  (`fd..`) with prefix length **8**. The QNX netmask really is `ff00::`,
+  not a probe bug. `bcm1`, `pflog0`, `msm*` and `lo2` have no address.
+- **Netmasks are trimmed sockaddrs:** `sa_len` is 5 for `255.0.0.0`, 7 for
+  a /24 and 28 for every IPv6 mask (full length). A reader of the IPv4 mask
+  must not trust bytes past `sa_len`. `getifaddrs` zeroes them, which is
+  what the probe relied on.
+- **KAME scope id:** every `fe80::` address carries the interface index in
+  bytes 2–3 (`fe80:1::1`, `fe80:11::…`, `fe80:3b::…`), and
+  `sin6_scope_id` is 0. They must be cleared before the address is handed
+  out, as pinned.
+- **`getifaddrs` quirks:** every interface appears twice as `AF_LINK` (the
+  first carries `ifa_data`, the second does not); QNX `AF_INET6` is 24 and
+  `AF_LINK` is 18.
+- **`if_data`:** `ifi_type`, `ifi_mtu`, packets, bytes, errors, multicast,
+  `iqdrops` and `collisions` are filled for real (`lo0` and `bcm0` had
+  traffic; the others read 0). `ifi_oerrors` and `ifi_collisions` were 0
+  everywhere in this run.
+- **`SIOCGIFMTU`** on an `AF_INET` datagram socket equals `if_data`'s MTU
+  for all 14 interfaces.
+- **`PF_ROUTE` `RTM_GET`:** `0.0.0.0/0` works for devuser: flags 0x43,
+  `rtm_addrs` 0x7, a gateway and `rtm_index` that `if_indextoname` maps to
+  `bcm0`. `::/0` fails at `write` with errno 3 (`ESRCH`): there is no IPv6
+  default route on this device.
+
+**Per-tool call record** (before this part: nothing works; each tool dies
+on its first network call). Only the calls the tool reached are listed.
+
+| tool | what it does today | socket / ioctl / paths |
+|---|---|---|
+| `fastfetch --pipe --show-errors -l none -s LocalIp` | prints `Local IP: getifaddrs(&ifAddrStruct) failed` | `socket(AF_NETLINK, SOCK_RAW\|SOCK_CLOEXEC, 0)` → EINVAL, retried by musl as `socket(AF_NETLINK, SOCK_RAW, 0)` → EINVAL. Nothing else network-related. |
+| `busybox ip addr` | `ip: socket(AF_NETLINK,3,0): Invalid argument`, rc 1 | `socket(16, SOCK_RAW, 0)` → EINVAL |
+| `busybox ip link` | same message, rc 2 | same |
+| `busybox ifconfig` | `ifconfig: ioctl 0x8912 failed: Not a tty`, rc 1 | `open("/proc/net/dev")` → ENOENT (tolerated), `socket(AF_INET, SOCK_DGRAM, 0)`, `ioctl(fd, SIOCGIFCONF 0x8912)` → ENOTTY |
+| `busybox ifconfig -a` | identical to `ifconfig` | identical |
+| `busybox hostname -i` | `hostname: <host>: Host not found`, rc 1 | `uname`, `open("/etc/hosts")`, `open("/etc/resolv.conf")`, `socket(AF_INET, SOCK_DGRAM\|SOCK_CLOEXEC\|SOCK_NONBLOCK, 0)`, `bind` (16 bytes), `sendto` of a 33-byte DNS query |
+
+- `hostname -i` is musl's `getaddrinfo` on the node name: the rootfs's
+  `/etc/hosts` lists only `localhost`, so it falls through to DNS. No
+  netlink, no ioctl, no `/proc` read. It will print an address only if
+  the name resolves, which this part does not change.
+- The first thing `fastfetch` does is `socket(AF_UNIX, SOCK_STREAM|
+  SOCK_CLOEXEC, 0)` + `connect` (ENOENT) for the user-name lookup. It is
+  not part of LocalIp.
+
+**fastfetch's default-route mechanism.** The 2.64.2 binary has no
+`/proc/net/route` or `ipv6_route` string and imports `send`/`recv`/
+`recvfrom`/`sendto`/`bind`/`getsockname`, `if_nameindex`/`if_indextoname`
+and `getifaddrs`. The run above never reached it (it stops at
+`getifaddrs`), so this comes from the disassembly of the two functions
+that call `socket(16, …)` directly (`0xe94ec` and `0xe9914`), one per
+family:
+- `socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC?, NETLINK_ROUTE)`;
+- `bind` of a 12-byte `sockaddr_nl` with `pid` 0 and `groups` 0, then
+  `getsockname` to read the port id back;
+- one `sendto` of 36 bytes to `sockaddr_nl{16, 0, 0, 0}`: `nlmsghdr`
+  `{len 36, type RTM_GETROUTE (26), flags 0x301 (`NLM_F_REQUEST|NLM_F_DUMP`),
+  seq 1, pid = the port id}`, `rtmsg` all zero except `rtm_family` =
+  `AF_INET` (2; the second function uses 10), then one attribute
+  `RTA_TABLE` (15, len 8) = 254 (`RT_TABLE_MAIN`);
+- `recvfrom` into a 16 KiB buffer, loop until `NLMSG_DONE` (3);
+- it only keeps replies with `seq` 1, `pid` = its port id, type
+  `RTM_NEWROUTE` (24), `rtm_family` equal to the request's, `rtm_dst_len`
+  0, `rtm_scope` ≠ `RT_SCOPE_HOST`, `rtm_type` ≠ `RTN_LOCAL`, then reads
+  the attributes `RTA_OIF` (4) and `RTA_PRIORITY` (6) (others are skipped).
+It is not known from this run whether fastfetch asks for the route in the
+default `-s LocalIp` run or only with the default-route options; Task 6's
+smoke will show that.
+
+It also reads `/proc/net/if_inet6` (string in the binary), after
+`getifaddrs` succeeds.
+
+**Unverified until the calls become reachable:** busybox `ifconfig` after
+`SIOCGIFCONF` works will issue the other `SIOCGIF*` requests and read
+`/proc/net/if_inet6` (string present); busybox also carries
+`/sys/class/net` and `/proc/net/arp`, which the current traces never
+reached. Task 3–5 smoke runs must re-trace to check that no other call
+or file shows up.
+
+**Result for the plan:** the pinned mapping holds for all 14 interfaces
+and no listed call is missing. Nothing found yet that the plan lacks.
