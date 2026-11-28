@@ -28,7 +28,8 @@ enum guest_fd_type {
     GUEST_FD_INOTIFY,
     GUEST_FD_ASHMEM,
     GUEST_FD_BINDER,
-    GUEST_FD_PROCFS
+    GUEST_FD_PROCFS,
+    GUEST_FD_NETLINK
 };
 
 struct guest_fd_object;

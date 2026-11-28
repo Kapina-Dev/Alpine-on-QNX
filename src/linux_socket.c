@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "linux_netlink.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -40,6 +41,7 @@
 #define LINUX_AF_UNIX 1
 #define LINUX_AF_INET 2
 #define LINUX_AF_INET6 10
+#define LINUX_AF_NETLINK 16
 #define LINUX_SOCK_TYPE_MASK 0x0fu
 #define LINUX_SOCK_NONBLOCK 0x00000800u
 #define LINUX_SOCK_CLOEXEC 0x00080000u
@@ -702,6 +704,8 @@ static int32_t make_socket(uint32_t *arguments)
     int domain = host_domain((int)arguments[0]);
     int type, status_flags, descriptor_flags;
     int fd;
+    if ((int)arguments[0] == LINUX_AF_NETLINK)
+        return linux_netlink_socket((int)arguments[1], (int)arguments[2]);
     if (domain < 0 || socket_type(arguments[1], &type, &status_flags,
             &descriptor_flags) != 0) return -EINVAL;
     fd = guest_fd_admit(socket(domain, type, (int)arguments[2]));
@@ -726,11 +730,31 @@ static int unix_path_exists(const struct sockaddr_un *address)
     return exists;
 }
 
+/* bind, connect, getsockname, getpeername on a netlink fd. */
+static int32_t netlink_address_call(struct guest_fd_object *object,
+    uint32_t number, uint32_t *arguments)
+{
+    if (number == LINUX_NR_BIND)
+        return linux_netlink_bind(object, (const void *)arguments[1],
+            arguments[2]);
+    if (number == LINUX_NR_CONNECT)
+        return linux_netlink_connect(object, (const void *)arguments[1],
+            arguments[2]);
+    return linux_netlink_getname(object, number == LINUX_NR_GETPEERNAME,
+        (void *)arguments[1], (uint32_t *)arguments[2]);
+}
+
 static int32_t address_call(uint32_t number, uint32_t *arguments)
 {
     struct sockaddr_storage address;
     socklen_t length;
     int converted;
+    struct guest_fd_object *netlink = linux_netlink_acquire((int)arguments[0]);
+    if (netlink != 0) {
+        int32_t result = netlink_address_call(netlink, number, arguments);
+        guest_fd_put(netlink);
+        return result;
+    }
     if (number == LINUX_NR_BIND || number == LINUX_NR_CONNECT) {
         converted = guest_address((void *)arguments[1], arguments[2],
             number == LINUX_NR_BIND, &address, &length);
@@ -780,6 +804,11 @@ static int32_t accept_socket(uint32_t *arguments, int with_flags)
     int status_flags = 0, descriptor_flags = 0, ignored_type;
     int fd;
     int converted;
+    struct guest_fd_object *netlink = linux_netlink_acquire((int)arguments[0]);
+    if (netlink != 0) {
+        guest_fd_put(netlink);
+        return linux_netlink_unsupported();
+    }
     /* The flags share bits with the socket type, so they are checked on
        their own: accept4(..., 1) must not pass as SOCK_STREAM. */
     if (with_flags && ((arguments[3] & ~(LINUX_SOCK_NONBLOCK |
@@ -808,6 +837,8 @@ static int32_t socket_pair(uint32_t *arguments)
     int type, status_flags, descriptor_flags;
     int descriptors[2];
     if (arguments[3] == 0) return -EFAULT;
+    if ((int)arguments[0] == LINUX_AF_NETLINK)
+        return linux_netlink_socketpair();
     if (domain < 0 || socket_type(arguments[1], &type, &status_flags,
             &descriptor_flags) != 0) return -EINVAL;
     if (socketpair(domain, type, (int)arguments[2], descriptors) != 0)
@@ -831,6 +862,25 @@ static int32_t socket_pair(uint32_t *arguments)
     return 0;
 }
 
+/* send, sendto, recv, recvfrom on a netlink fd. */
+static int32_t netlink_transfer(struct guest_fd_object *object,
+    uint32_t number, uint32_t *arguments)
+{
+    struct iovec vector;
+    vector.iov_base = (void *)arguments[1];
+    vector.iov_len = arguments[2];
+    if (number == LINUX_NR_SEND || number == LINUX_NR_SENDTO)
+        return linux_netlink_sendmsg(object, (int)arguments[0], &vector, 1,
+            number == LINUX_NR_SENDTO ? (const void *)arguments[4] : 0,
+            number == LINUX_NR_SENDTO ? arguments[5] : 0, arguments[3]);
+    if (number == LINUX_NR_RECVFROM && arguments[4] != 0 && arguments[5] == 0)
+        return -EFAULT;
+    return linux_netlink_recvmsg(object, (int)arguments[0], &vector, 1,
+        arguments[3], 0,
+        number == LINUX_NR_RECVFROM ? (void *)arguments[4] : 0,
+        number == LINUX_NR_RECVFROM ? (uint32_t *)arguments[5] : 0);
+}
+
 static int32_t transfer(uint32_t number, uint32_t *arguments)
 {
     int flags;
@@ -838,6 +888,12 @@ static int32_t transfer(uint32_t number, uint32_t *arguments)
     socklen_t length;
     int converted;
     ssize_t result;
+    struct guest_fd_object *netlink = linux_netlink_acquire((int)arguments[0]);
+    if (netlink != 0) {
+        int32_t routed = netlink_transfer(netlink, number, arguments);
+        guest_fd_put(netlink);
+        return routed;
+    }
     if (message_flags(arguments[3], &flags) != 0) return -EINVAL;
     if (number == LINUX_NR_SEND)
         result = send((int)arguments[0], (void *)arguments[1], arguments[2],
@@ -875,6 +931,17 @@ static int32_t socket_option_call(uint32_t number, uint32_t *arguments)
     int level, option;
     socklen_t length;
     int result;
+    struct guest_fd_object *netlink = linux_netlink_acquire((int)arguments[0]);
+    if (netlink != 0) {
+        int32_t routed = number == LINUX_NR_SETSOCKOPT ?
+            linux_netlink_setsockopt(netlink, (int)arguments[1],
+                (int)arguments[2], (const void *)arguments[3], arguments[4]) :
+            linux_netlink_getsockopt(netlink, (int)arguments[1],
+                (int)arguments[2], (void *)arguments[3],
+                (uint32_t *)arguments[4]);
+        guest_fd_put(netlink);
+        return routed;
+    }
     if (number == LINUX_NR_GETSOCKOPT &&
         (int)arguments[1] == LINUX_SOL_SOCKET &&
         (int)arguments[2] == LINUX_SO_PEERCRED) {
@@ -946,6 +1013,29 @@ static int32_t message_one(int fd, int receiving, struct linux_msghdr *header,
     int converted;
     ssize_t result;
     uint32_t iov_index;
+    struct guest_fd_object *netlink = linux_netlink_acquire(fd);
+    if (netlink != 0) {
+        /* No control messages: a received header reports none. */
+        if (!receiving)
+            result = linux_netlink_sendmsg(netlink, fd,
+                (const struct iovec *)guest.iov, guest.iov_count,
+                (const void *)guest.name, guest.name_length, linux_flags);
+        else {
+            uint32_t name_length = guest.name_length;
+            result = linux_netlink_recvmsg(netlink, fd,
+                (const struct iovec *)guest.iov, guest.iov_count,
+                linux_flags, &guest.flags,
+                guest.name != 0 ? (void *)guest.name : 0,
+                guest.name != 0 ? &name_length : 0);
+            if (result >= 0) {
+                guest.name_length = guest.name != 0 ? name_length : 0;
+                guest.control_length = 0;
+                *header = guest;
+            }
+        }
+        guest_fd_put(netlink);
+        return (int32_t)result;
+    }
     if (message_flags(linux_flags, &flags) != 0) return -EINVAL;
     memset(&host, 0, sizeof(host));
     host.msg_iov = (struct iovec *)guest.iov;
@@ -1189,9 +1279,13 @@ int32_t linux_socket_syscall(uint32_t number, uint32_t arguments[6])
     case LINUX_NR_GETSOCKNAME:
     case LINUX_NR_GETPEERNAME: return address_call(number, arguments);
     case LINUX_NR_LISTEN:
+        if (linux_netlink_is_netlink_fd((int)arguments[0]))
+            return linux_netlink_unsupported();
         return socket_result(listen((int)arguments[0], (int)arguments[1]));
     case LINUX_NR_SOCKETPAIR: return socket_pair(arguments);
     case LINUX_NR_SHUTDOWN:
+        if (linux_netlink_is_netlink_fd((int)arguments[0]))
+            return linux_netlink_unsupported();
         return socket_result(shutdown((int)arguments[0], (int)arguments[1]));
     case LINUX_NR_SETSOCKOPT:
     case LINUX_NR_GETSOCKOPT: return socket_option_call(number, arguments);

@@ -127,6 +127,34 @@ status=$?
 echo "fd-rights-adopt exit=$status expected=0"
 if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
 
+# The guest's netlink link dump and QNX's own view (phase5-net-probe
+# --list), taken back to back: their "if" lines must match.
+run_netlink_route()
+{
+    guest_log="$output_dir/netlink-route-guest.out"
+    probe_log="$output_dir/netlink-route-probe.out"
+    LINUXEMU_ROOT="$alpine_root" "$linuxemu" \
+        "$project_dir/guest-tests/fixtures/netlink-route-armhf" >"$guest_log"
+    status=$?
+    "$project_dir/build/native-probes/phase5-net-probe" --list |
+        grep '^if ' >"$probe_log"
+    cat "$guest_log"
+    echo "netlink-route exit=$status expected=0"
+    if [ "$status" -ne 0 ]; then
+        failures=$((failures + 1))
+    elif ! grep '^if ' "$guest_log" | cmp -s - "$probe_log"; then
+        echo "netlink-route: if lines differ from phase5-net-probe --list:"
+        grep '^if ' "$guest_log" | diff - "$probe_log"
+        failures=$((failures + 1))
+    else
+        echo "netlink-route if lines match phase5-net-probe --list" \
+            "($(wc -l <"$probe_log" | tr -d ' ') links)"
+    fi
+}
+
+echo "=== network guest: netlink-route ==="
+run_netlink_route
+
 run_connect_probe
 run_http numeric-host 127.0.0.1 4
 run_http hosts-name localhost 6

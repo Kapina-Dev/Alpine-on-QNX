@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "linux_netlink.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -460,6 +461,7 @@ void guest_thread_after_fork(void)
     linux_signalfd_after_fork();
     linux_resource_after_fork();
     linux_procfs_process_after_fork();
+    linux_netlink_after_fork();
 }
 
 /* Wakes the thread's interruptible waits (futex semaphore, signal-wait

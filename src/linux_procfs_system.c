@@ -805,6 +805,10 @@ static int generate_link_fd(struct procfs_buffer *b)
         return procfs_printf(b, "anon_inode:[signalfd]");
     case GUEST_FD_INOTIFY:
         return procfs_printf(b, "anon_inode:inotify");
+    case GUEST_FD_NETLINK:
+        if (fstat64(fd, &status) != 0) return -ENOENT;
+        return procfs_printf(b, "socket:[%llu]",
+            (unsigned long long)status.st_ino);
     case 0:
         break;
     default:
