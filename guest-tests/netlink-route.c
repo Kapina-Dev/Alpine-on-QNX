@@ -40,10 +40,21 @@
  *      isn't ENOPROTOOPT
  *   37 write() of a request and read() of the reply don't work
  *   40 a fork child couldn't dump on the inherited socket
- *   41 dumps read with 4096-, 8192- and 32768-byte buffers differ, or a
- *      message straddles two datagrams
+ *   41 dumps read with 4096-, 8192- and 32768-byte buffers differ, a
+ *      message straddles two datagrams, a recv returns more than 4096
+ *      bytes, or a dump whose aligned messages pass 4096 bytes came in
+ *      fewer than ceil(total / 4096) datagrams.  (The Passport's 14 links
+ *      fit one datagram, so the split itself only runs on a device with
+ *      more interfaces.)
  *   42 two threads sharing a socket, 50 dumps each: a datagram didn't
  *      parse, or the NLMSG_DONE total isn't 100
+ *   43 replies queued before a fork: the child's dump on the inherited
+ *      socket fails or sees the parent's replies, or afterwards the parent
+ *      doesn't see POLLIN or doesn't receive its own dump exactly once;
+ *      in the child a dup'd number doesn't share the child's socket
+ *   44 readv across three iovecs doesn't return the whole datagram
+ *   45 writev of two requests (64 bytes over two iovecs) doesn't return 64
+ *      or both requests aren't answered, in order
  */
 #include <errno.h>
 #include <poll.h>
@@ -212,6 +223,9 @@ struct dump {
     uint32_t shape[MAX_LINKS + 1][4];
     int bad_header;
     int bad_parse;
+    int datagrams;
+    size_t total_bytes;
+    int oversize;
 };
 
 static void describe(struct link_line *line, const unsigned char *message,
@@ -261,6 +275,9 @@ static int read_dump(int fd, uint32_t seq, int32_t port, size_t size,
         ssize_t n = recv(fd, buffer, size, 0);
         size_t offset = 0;
         if (n <= 0) { free(buffer); return -1; }
+        d->datagrams++;
+        d->total_bytes += (size_t)n;
+        if (n > 4096) d->oversize = 1;
         if (parse_datagram(buffer, (size_t)n) < 0) {
             d->bad_parse = 1;
             break;
@@ -607,7 +624,8 @@ int main(void)
         static const size_t sizes[3] = { 4096, 8192, 32768 };
         for (i = 0; i < 3; ++i)
             if (dump_links(fd, 90, sizes[i], &d[i]) != 0 || d[i].done != 1 ||
-                    d[i].bad_parse || d[i].bad_header)
+                    d[i].bad_parse || d[i].bad_header || d[i].oversize ||
+                    (size_t)d[i].datagrams < (d[i].total_bytes + 4095) / 4096)
                 return fail(41);
         if (!same_shape(&d[0], &d[1]) || !same_shape(&d[0], &d[2]))
             return fail(41);
@@ -624,6 +642,90 @@ int main(void)
         pthread_join(b, 0);
         if (run.bad || run.done_total != 100 || pending(fd) != 0)
             return fail(42);
+    }
+
+    /* replies queued across a fork */
+    {
+        pid_t child;
+        int status, twin = dup(fd);
+        unsigned char spare[8192];
+        if (twin < 0 ||
+                send_request(fd, RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 100, 0)
+                != 0 || pending(fd) != 1 || pending(twin) != 1)
+            return fail(43);
+        child = fork();
+        if (child < 0) return fail(43);
+        if (child == 0) {
+            struct dump *c = &d[2];
+            if (pending(fd) != 0 || dump_links(fd, 101, 8192, c) != 0 ||
+                    c->done != 1 || c->bad_parse || c->bad_header ||
+                    c->count != d[0].count || pending(fd) != 0)
+                _exit(1);
+            /* A dup'd number shares the child's socket. */
+            if (send_request(twin, RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP,
+                    103, 0) != 0 || pending(fd) != 1 ||
+                    read_dump(fd, 103, port, 8192, c) != 0 || c->done != 1 ||
+                    pending(twin) != 0)
+                _exit(2);
+            _exit(0);
+        }
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+                WEXITSTATUS(status) != 0)
+            return fail(43);
+        if (pending(fd) != 1 || read_dump(fd, 100, port, 8192, &d[1]) != 0 ||
+                d[1].done != 1 || d[1].bad_header || d[1].bad_parse ||
+                d[1].count != d[0].count || pending(fd) != 0 ||
+                recv(fd, spare, sizeof(spare), MSG_DONTWAIT) != -1 ||
+                errno != EAGAIN)
+            return fail(43);
+        close(twin);
+        /* The channel still works after the fork. */
+        if (send_request(fd, RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 102, 0)
+                != 0 || pending(fd) != 1 || drain(fd) != 0 || pending(fd) != 0)
+            return fail(43);
+    }
+
+    /* readv */
+    {
+        unsigned char peek[8192], a[100], b[100], c[8000];
+        struct iovec v[3] = { { a, sizeof(a) }, { b, sizeof(b) },
+            { c, sizeof(c) } };
+        ssize_t whole, n;
+        if (send_request(fd, RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 110, 0)
+                != 0)
+            return fail(44);
+        whole = recv(fd, peek, sizeof(peek), MSG_PEEK);
+        n = readv(fd, v, 3);
+        if (whole <= 200 || n != whole || memcmp(peek, a, 100) != 0 ||
+                memcmp(peek + 100, b, 100) != 0 ||
+                memcmp(peek + 200, c, (size_t)whole - 200) != 0)
+            return fail(44);
+        if (drain(fd) != 0) return fail(44);
+    }
+
+    /* writev */
+    {
+        struct request r[2];
+        struct iovec v[2];
+        memset(r, 0, sizeof(r));
+        for (i = 0; i < 2; ++i) {
+            r[i].h.len = sizeof(r[i]);
+            r[i].h.type = RTM_GETLINK;
+            r[i].h.flags = NLM_F_REQUEST | NLM_F_DUMP;
+            r[i].h.seq = 120 + i;
+        }
+        v[0].iov_base = r;
+        v[0].iov_len = 20;
+        v[1].iov_base = (unsigned char *)r + 20;
+        v[1].iov_len = sizeof(r) - 20;
+        if (writev(fd, v, 2) != (ssize_t)sizeof(r)) return fail(45);
+        if (read_dump(fd, 120, port, 8192, &d[1]) != 0 || d[1].done != 1 ||
+                d[1].bad_header || d[1].count != d[0].count)
+            return fail(45);
+        if (read_dump(fd, 121, port, 8192, &d[1]) != 0 || d[1].done != 1 ||
+                d[1].bad_header || d[1].count != d[0].count ||
+                pending(fd) != 0)
+            return fail(45);
     }
 
     close(second);

@@ -1,6 +1,7 @@
 #include "linuxemu.h"
 #include "linux_diagnostics.h"
 #include "guest_fd.h"
+#include "linux_netlink.h"
 #include "linux_procfs.h"
 
 #include <errno.h>
@@ -402,6 +403,21 @@ static int typed_vector_io(int fd, const struct iovec *vectors, int count,
     if (!guest_fd_is_typed(fd)) return 0;
     if (!writing && linux_inotify_readv(fd, vectors, count, result))
         return 1;
+    {
+        /* A netlink datagram or request is never cut to the buffer. */
+        struct guest_fd_object *netlink = linux_netlink_acquire(fd);
+        if (netlink != 0) {
+            if (count < 0) *result = -EINVAL;
+            else if (writing)
+                *result = linux_netlink_sendmsg(netlink, fd, vectors,
+                    (uint32_t)count, 0, 0, 0);
+            else
+                *result = linux_netlink_recvmsg(netlink, fd, vectors,
+                    (uint32_t)count, 0, 0, 0, 0);
+            guest_fd_put(netlink);
+            return 1;
+        }
+    }
     if (count < 0 || count > 1024) { *result = -EINVAL; return 1; }
     for (index = 0; index != count && length != sizeof(buffer); ++index) {
         part = vectors[index].iov_len;

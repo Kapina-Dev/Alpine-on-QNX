@@ -20,7 +20,8 @@
  * later ones count down from -4096, as Linux.  Notifications (groups) are
  * out of scope.  Known limits: the object isn't carried over exec or
  * SCM_RIGHTS (the number then is a plain pipe), fstat shows a FIFO, and a
- * fork child has its own copy of the queue.
+ * fork child gets its own channel and an empty queue: replies queued
+ * before the fork stay the parent's (linux_netlink_after_fork).
  */
 #include "linuxemu.h"
 #include "guest_fd.h"
@@ -928,19 +929,112 @@ fail:
     return -(int32_t)linux_errno_number(saved_errno);
 }
 
+/* A fork child's own copy of an inherited socket: a fresh channel pipe
+   whose read end replaces guest number fd, a new hidden write end, the
+   same port id and settings, and an empty queue.  The parent keeps its
+   channel and its queued replies to itself (Linux delivers each reply
+   once; the child's copies of replies queued before the fork are dropped,
+   a documented limit).  The new object (one reference, not attached),
+   or 0 when no channel could be made. */
+static struct guest_fd_object *fork_copy(struct guest_fd_object *old, int fd)
+{
+    struct netlink_data *from = guest_fd_object_data(old), *data;
+    struct guest_fd_object *object;
+    int channel[2], hidden, descriptor_flags = fcntl(fd, F_GETFD);
+    if (descriptor_flags < 0 || pipe(channel) != 0) return 0;
+    hidden = guest_fd_hide(channel[1]);
+    if (hidden < 0) {
+        close(channel[0]);
+        close(channel[1]);
+        return 0;
+    }
+    if (set_nonblocking(channel[0]) != 0 || set_nonblocking(hidden) != 0)
+        goto fail;
+    guest_fd_retire(fd);
+    if (dup2(channel[0], fd) != fd) goto fail;
+    close(channel[0]);
+    channel[0] = -1;
+    (void)fcntl(fd, F_SETFD, descriptor_flags);
+    object = guest_fd_object_new(GUEST_FD_NETLINK, &netlink_ops, fd,
+        sizeof(struct netlink_data));
+    if (object == 0) goto fail;
+    data = guest_fd_object_data(object);
+    pthread_mutex_init(&data->lock, 0);
+    data->write_fd = hidden;
+    data->port = from->port;
+    data->nonblock = from->nonblock;
+    data->send_buffer = from->send_buffer;
+    data->receive_buffer = from->receive_buffer;
+    data->ext_ack = from->ext_ack;
+    data->strict_check = from->strict_check;
+    return object;
+fail:
+    if (channel[0] >= 0) close(channel[0]);
+    close(hidden);
+    return 0;
+}
+
 /* The child is single-threaded: an object lock a parent thread held at
    fork has no owner here (a fresh copy, never pthread_mutex_init, as
-   position_lock).  The child's getpid() port is free. */
+   position_lock).  The child's getpid() port is free.  Each inherited
+   socket becomes the child's own (fork_copy); every guest number that
+   shared one object shares the new one. */
 void linux_netlink_after_fork(void)
 {
     pthread_mutex_t fresh_mutex = PTHREAD_MUTEX_INITIALIZER;
+    struct { struct guest_fd_object *old, *copy; int fd; } *done = 0;
+    size_t done_count = 0, i;
     int fd;
     pid_port_taken = 0;
     for (fd = 0; fd < GUEST_FD_SLOTS; ++fd) {
-        struct guest_fd_object *object = linux_netlink_acquire(fd);
+        struct guest_fd_object *object = linux_netlink_acquire(fd), *copy = 0;
+        struct netlink_data *data;
         if (object == 0) continue;
-        ((struct netlink_data *)guest_fd_object_data(object))->lock =
-            fresh_mutex;
+        data = guest_fd_object_data(object);
+        data->lock = fresh_mutex;
+        for (i = 0; i != done_count; ++i)
+            if (done[i].old == object) break;
+        if (i != done_count) {
+            /* Another number of the same socket: same new channel. */
+            if (done[i].copy != 0) {
+                int descriptor_flags = fcntl(fd, F_GETFD);
+                guest_fd_retire(fd);
+                if (dup2(done[i].fd, fd) == fd) {
+                    if (descriptor_flags >= 0)
+                        (void)fcntl(fd, F_SETFD, descriptor_flags);
+                    (void)guest_fd_attach(fd, done[i].copy);
+                }
+            }
+            guest_fd_put(object);
+            continue;
+        }
+        copy = fork_copy(object, fd);
+        if (copy != 0) {
+            (void)guest_fd_attach(fd, copy);
+        } else {
+            /* No new channel: keep the shared one, but never deliver the
+               parent's replies here. */
+            datagrams_free(data->head);
+            data->head = data->tail = 0;
+            data->queued = 0;
+            data->channel_full = 0;
+        }
+        {
+            void *grown = realloc(done, (done_count + 1) * sizeof(*done));
+            if (grown != 0) {
+                done = grown;
+                done[done_count].old = object;
+                done[done_count].copy = copy;
+                done[done_count].fd = fd;
+                ++done_count;
+            } else {
+                guest_fd_put(copy);
+            }
+        }
         guest_fd_put(object);
     }
+    /* The map's references: the copies stay attached to their numbers;
+       the old objects are released once no number holds them. */
+    for (i = 0; i != done_count; ++i) guest_fd_put(done[i].copy);
+    free(done);
 }
