@@ -310,6 +310,46 @@ run_procfs_net()
     done
 }
 
+# fastfetch's Local IP module reads the route dump until NLMSG_DONE and
+# blocks forever if it never comes, so it runs under its own watchdog
+# (BerryCore timeout never fires): background it, wait with a bounded loop,
+# kill it on expiry and count a failure.  FASTFETCH_WATCHDOG overrides the
+# limit in seconds and FASTFETCH_BIN the program (to test the watchdog).
+run_fastfetch_localip()
+{
+    fastfetch=${FASTFETCH_BIN:-"$alpine_root/usr/bin/fastfetch"}
+    guest_log="$output_dir/fastfetch-localip-guest.out"
+    limit=${FASTFETCH_WATCHDOG:-20}
+    if [ ! -x "$fastfetch" ]; then
+        echo "fastfetch-localip: SKIPPED (no fastfetch in $alpine_root)"
+        return
+    fi
+    LINUXEMU_ROOT="$alpine_root" "$linuxemu" "$fastfetch" --pipe -l none \
+        -s LocalIp >"$guest_log" 2>&1 &
+    ff_pid=$!
+    waited=0
+    while kill -0 "$ff_pid" 2>/dev/null && [ "$waited" -lt "$limit" ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if kill -0 "$ff_pid" 2>/dev/null; then
+        kill -9 "$ff_pid" 2>/dev/null || true
+        wait "$ff_pid" 2>/dev/null || true
+        cat "$guest_log"
+        echo "fastfetch-localip: WATCHDOG expired after ${limit}s (hung)"
+        failures=$((failures + 1))
+        return
+    fi
+    wait "$ff_pid"
+    status=$?
+    cat "$guest_log"
+    echo "fastfetch-localip exit=$status expected=0"
+    if [ "$status" -ne 0 ] || ! grep -q '^Local IP (' "$guest_log"; then
+        echo "fastfetch-localip: no 'Local IP (' line"
+        failures=$((failures + 1))
+    fi
+}
+
 echo "=== network guest: netlink-route ==="
 run_netlink_route
 
@@ -321,6 +361,9 @@ run_net_ioctl
 
 echo "=== network guest: procfs-net ==="
 run_procfs_net
+
+echo "=== network guest: fastfetch Local IP ==="
+run_fastfetch_localip
 
 run_connect_probe
 run_http numeric-host 127.0.0.1 4

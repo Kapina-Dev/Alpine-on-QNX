@@ -674,7 +674,7 @@ static int addr_check(int fd, struct dump *links)
     return 0;
 }
 
-/* ---- RTM_GETROUTE (checks 60-63) ---- */
+/* ---- RTM_GETROUTE (checks 60-64) ---- */
 
 struct route_entry {
     uint8_t family, dst_len, table, protocol, scope, type;
@@ -685,6 +685,9 @@ struct route_entry {
 
 struct route_dump {
     int count, done, bad_header, bad_parse;
+    /* A NLMSG_DONE that is not the lone 20-byte message of the last
+       datagram (Ruling 7: fastfetch reads again after the routes). */
+    int bad_done;
     struct route_entry e[8];
 };
 
@@ -779,6 +782,7 @@ static int read_route_dump(int fd, uint32_t seq, int32_t port,
             if (h.seq != seq || h.pid != (uint32_t)port) d->bad_header = 1;
             if (h.type == NLMSG_DONE) {
                 int32_t value = -1;
+                if (n != 20 || offset != 0 || h.len != 20) d->bad_done = 1;
                 if (h.len >= 20) memcpy(&value, buffer + offset + 16, 4);
                 d->done = value == 0 ? 1 : -1;
             } else if (h.type != RTM_NEWROUTE ||
@@ -812,7 +816,7 @@ static void print_route_line(const struct route_entry *e, const char *name)
         name);
 }
 
-/* The checks 60-63.  Returns 0 or the failing check. */
+/* The checks 60-64.  Returns 0 or the failing check. */
 static int route_check(int fd, struct dump *links)
 {
     static struct route_dump all, v4, v6, other;
@@ -826,6 +830,8 @@ static int route_check(int fd, struct dump *links)
             other.bad_header || all.bad_parse || v4.bad_parse ||
             v6.bad_parse || other.bad_parse || other.count != 0)
         return 60;
+    if (all.bad_done || v4.bad_done || v6.bad_done || other.bad_done)
+        return 64;
     for (i = 0; i < v4.count; ++i) if (v4.e[i].family != AF_INET) return 60;
     for (i = 0; i < v6.count; ++i) if (v6.e[i].family != AF_INET6) return 60;
     if (all.count != v4.count + v6.count) return 62;

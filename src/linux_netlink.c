@@ -122,7 +122,8 @@
 /* Linux's default net.core.[rw]mem_default. */
 #define NETLINK_DEFAULT_BUFFER 212992
 /* A blocked recv re-checks the queue this often even without a wakeup
-   (a fork child sharing the channel may have taken the byte). */
+   (a safety net; each fork child has its own channel, so no sharer takes
+   the byte). */
 #define NETLINK_WAIT_SLICE_MS 1000
 
 struct netlink_datagram {
@@ -278,13 +279,15 @@ static void reply_error(struct reply *r, const unsigned char *request,
     reply_close(r);
 }
 
-static void reply_done(struct reply *r, uint32_t seq, uint32_t port)
+/* NLMSG_DONE carrying status (0, or -errno when a dump callback failed, as
+   Linux's netlink_dump), in a datagram of its own. */
+static void reply_done(struct reply *r, uint32_t seq, uint32_t port,
+    int32_t status)
 {
-    static const int32_t zero = 0;
     unsigned char *at = reply_message(r, NLMSG_HEADER + 4);
     if (at == 0) return;
     put_header(at, NLMSG_HEADER + 4, NLMSG_DONE_TYPE, NLM_F_MULTI, seq, port);
-    memcpy(at + 16, &zero, 4);
+    memcpy(at + 16, &status, 4);
     reply_close(r);
 }
 
@@ -533,10 +536,10 @@ static void answer(struct reply *r, const struct request *q,
             error = -LINUX_EOPNOTSUPP;
         } else {
             error = dump(r, q, port);
-            if (error == 0) {
-                reply_done(r, q->seq, port);
-                return;
-            }
+            /* A failed dump ends with NLMSG_DONE carrying -errno (Linux's
+               netlink_dump), not NLMSG_ERROR: readers wait for DONE. */
+            reply_done(r, q->seq, port, error);
+            return;
         }
     }
     if (error != 0 || (q->flags & NLM_F_ACK) != 0)

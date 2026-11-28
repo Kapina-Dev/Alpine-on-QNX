@@ -175,6 +175,7 @@ static void collect(struct ifaddrs *all)
         e->qflags = p->ifa_flags;
         if (p->ifa_addr && p->ifa_addr->sa_family == AF_LINK) {
             struct sockaddr_dl *dl = (struct sockaddr_dl *)p->ifa_addr;
+            if (e->have_link) continue; /* first AF_LINK entry only */
             e->have_link = 1;
             e->sdl_type = dl->sdl_type;
             e->maclen = dl->sdl_alen;

@@ -20,12 +20,14 @@
 #include <net/if_dl.h>
 #include <net/if_types.h>
 #include <net/route.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 static uint32_t map_flags(unsigned q)
@@ -117,6 +119,10 @@ static struct netif *find_or_add(struct netif **list, size_t *count,
 static void take_link(struct netif *entry, const struct ifaddrs *p)
 {
     const struct sockaddr_dl *dl = (const struct sockaddr_dl *)p->ifa_addr;
+    /* The first AF_LINK entry is the one with ifa_data; a later one must
+       not overwrite it. */
+    if (entry->seen_link) return;
+    entry->seen_link = 1;
     entry->type = map_arphrd(dl->sdl_type);
     entry->has_mac = dl->sdl_alen == 6;
     if (entry->has_mac) memcpy(entry->mac, LLADDR(dl), 6);
@@ -251,7 +257,8 @@ void netif_snapshot_free(struct netif *list, size_t count)
 
 /* One RTM_GET for the default route of host_family on socket rs.  Returns
    1 with *out filled, 0 when there is none (ESRCH), or -(host errno). */
-static int route_get(int rs, int host_family, struct netif_route *out)
+static int route_get(int rs, int host_family, struct netif_route *out,
+    const struct timespec *deadline)
 {
     struct {
         struct rt_msghdr h;
@@ -296,8 +303,30 @@ static int route_get(int rs, int host_family, struct netif_route *out)
         const struct rt_msghdr *h = (const struct rt_msghdr *)reply;
         const char *q = reply + sizeof(*h);
         const char *end;
-        int n = (int)read(rs, reply, sizeof(reply));
-        if (n < (int)sizeof(*h)) return -(errno != 0 ? errno : EIO);
+        struct timespec now;
+        struct pollfd waiting;
+        long left;
+        int n;
+        /* One absolute deadline for the whole query, however many
+           unrelated routing messages arrive meanwhile. */
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        left = (deadline->tv_sec - now.tv_sec) * 1000L +
+            (deadline->tv_nsec - now.tv_nsec) / 1000000L;
+        if (left <= 0) return -ETIMEDOUT;
+        waiting.fd = rs;
+        waiting.events = POLLIN;
+        waiting.revents = 0;
+        if (poll(&waiting, 1, (int)left) < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if ((waiting.revents & POLLIN) == 0) continue;
+        n = (int)read(rs, reply, sizeof(reply));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (n < (int)sizeof(*h)) return -EIO;
         if (h->rtm_pid != me || h->rtm_seq != m.h.rtm_seq) continue;
         if (h->rtm_errno != 0) return h->rtm_errno == ESRCH ? 0 : -h->rtm_errno;
         end = reply + n;
@@ -324,21 +353,35 @@ int netif_default_routes(struct netif_route **list, size_t *count)
     int failure = 0, rs;
 
     if (result == 0) return -(int)linux_errno_number(ENOMEM);
+    /* The socket is opened and moved to the hidden range inside the
+       transient window; the blocking reads run outside it, so no other
+       thread's fork waits on them. */
     guest_fd_transient_begin();
     rs = socket(PF_ROUTE, SOCK_RAW, 0);
-    if (rs < 0) {
-        failure = -errno;
+    if (rs >= 0) {
+        int hidden = guest_fd_hide(rs);
+        if (hidden < 0) {
+            failure = -errno;
+            close(rs);
+            rs = -1;
+        } else {
+            rs = hidden;
+        }
     } else {
-        struct timeval wait = { 5, 0 };
-        (void)setsockopt(rs, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+        failure = -errno;
+    }
+    guest_fd_transient_end();
+    if (rs >= 0) {
+        struct timespec deadline;
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_sec += 2;
         for (i = 0; i != 2 && failure == 0; ++i) {
-            int got = route_get(rs, families[i], &result[used]);
+            int got = route_get(rs, families[i], &result[used], &deadline);
             if (got < 0) failure = got;
             else if (got > 0) ++used;
         }
         close(rs);
     }
-    guest_fd_transient_end();
     if (failure != 0) {
         free(result);
         return -(int)linux_errno_number(-failure);

@@ -24,7 +24,7 @@ struct netif_addr { int family; unsigned char addr[16], peer[16], brd[16];
    counters of the AF_LINK if_data.  addrs lists IPv4 before IPv6, each
    family in getifaddrs order. */
 struct netif { char name[16]; int index; uint32_t flags; uint16_t type;
-               unsigned char mac[6]; int has_mac; uint32_t mtu;
+               unsigned char mac[6]; int has_mac; int seen_link; uint32_t mtu;
                uint64_t rx_bytes, rx_packets, rx_errs, rx_drop, rx_multicast,
                         tx_bytes, tx_packets, tx_errs, collisions;
                struct netif_addr *addrs; size_t addr_count; };

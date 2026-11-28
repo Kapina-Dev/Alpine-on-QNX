@@ -636,8 +636,10 @@ interfaces, where the snapshot follows whatever QNX reports.
   multicast counters, and collisions, are QNX's.
 - **`SIOCGIFDSTADDR` and `SIOCGIFBRDADDR`:** on an interface that is not
   point-to-point, `SIOCGIFDSTADDR` returns the local address; on a
-  non-broadcast one, `SIOCGIFBRDADDR` returns 0.0.0.0 (Linux gives
-  `EINVAL`). `SIOCGIFADDR` on an interface with no IPv4 address is
+  non-broadcast one, `SIOCGIFBRDADDR` returns 0.0.0.0 (as Linux 5.15's
+  `devinet_ioctl`, which returns `ifa_address` or `ifa_broadcast` with
+  success; only an interface with no IPv4 address gives `EADDRNOTAVAIL`).
+  `SIOCGIFADDR` on an interface with no IPv4 address is
   `EADDRNOTAVAIL`, as on Linux (`ifconfig` triggers it for every IPv4-less
   interface).
 - **`SIOCSIF*` is `EPERM`.** Guests cannot change an interface, address,
