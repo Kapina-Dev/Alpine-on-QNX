@@ -661,6 +661,20 @@ int procfs_visible_pids(int32_t **pids, size_t *count, int fresh)
     return 0;
 }
 
+/* A fork child has one thread: visible_lock may be held by a thread that
+   is gone, and the inherited set describes the parent's scan.  A fresh
+   copy of the initializer, not pthread_mutex_init (the object may be in
+   use), as guest_fd_after_fork does. */
+void linux_procfs_process_after_fork(void)
+{
+    pthread_mutex_t fresh_mutex = PTHREAD_MUTEX_INITIALIZER;
+    visible_lock = fresh_mutex;
+    free(visible_set);
+    visible_set = 0;
+    visible_count = 0;
+    visible_valid = 0;
+}
+
 /* ---- thread counts (loadavg, /proc/stat) ---- */
 
 /* One visible process's threads, helpers skipped: *total gets them all,

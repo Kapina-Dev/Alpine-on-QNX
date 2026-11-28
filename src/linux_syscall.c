@@ -354,7 +354,8 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack)
         guest_thread_after_fork();
         linux_diag_after_fork();
         /* another thread may have held it at fork; its owner is gone here */
-        pthread_mutex_init(&fd_replace_lock, 0);
+        pthread_mutex_t fresh_mutex = PTHREAD_MUTEX_INITIALIZER;
+        fd_replace_lock = fresh_mutex;
         if (child_stack != 0)
             context->uc_mcontext.cpu.gpr[13] = child_stack;
     }

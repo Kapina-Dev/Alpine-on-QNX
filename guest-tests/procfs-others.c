@@ -94,6 +94,9 @@
  *      its argv
  *   60 a read of stat, status or task/ of a child exiting meanwhile (50
  *      forks) gave something else than a whole file, ENOENT or ESRCH
+ *   61 a child forked while another thread loops on /proc/loadavg and a
+ *      /proc listing didn't list /proc, read loadavg and exit 0 within 10 s
+ *      (a lock held by that thread at fork must not deadlock the child)
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -987,6 +990,67 @@ static void check_exiting(void)
     }
 }
 
+static volatile int fork_readers_stop;
+
+static void *fork_reader_main(void *argument)
+{
+    char text[256];
+    (void)argument;
+    while (!fork_readers_stop) {
+        DIR *directory = opendir("/proc");
+        int descriptor;
+        if (directory != 0) {
+            while (readdir(directory) != 0 && !fork_readers_stop) {}
+            closedir(directory);
+        }
+        descriptor = open("/proc/loadavg", O_RDONLY);
+        if (descriptor >= 0) {
+            (void)read(descriptor, text, sizeof(text));
+            close(descriptor);
+        }
+    }
+    return 0;
+}
+
+/* Forks while a thread is inside procfs generation; the child must not
+   inherit a held lock (visible-pid cache). */
+static void check_fork_during_reads(void)
+{
+    pthread_t thread;
+    int round;
+    fork_readers_stop = 0;
+    if (pthread_create(&thread, 0, fork_reader_main, 0) != 0) fail(61);
+    for (round = 0; round != 20; ++round) {
+        int status;
+        pid_t child = fork();
+        if (child < 0) fail(61);
+        if (child == 0) {
+            char text[256];
+            DIR *directory;
+            ssize_t length;
+            int descriptor, listed_any = 0;
+            alarm(10);
+            directory = opendir("/proc");
+            if (directory == 0) child_fail(61);
+            while (readdir(directory) != 0) listed_any = 1;
+            closedir(directory);
+            descriptor = open("/proc/loadavg", O_RDONLY);
+            if (descriptor < 0) child_fail(61);
+            length = read(descriptor, text, sizeof(text));
+            close(descriptor);
+            if (!listed_any || length <= 0) child_fail(61);
+            _exit(0);
+        }
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+                WEXITSTATUS(status) != 0) {
+            errno = 0;
+            fail(61);
+        }
+    }
+    fork_readers_stop = 1;
+    pthread_join(thread, 0);
+}
+
 static int default_mode(void)
 {
     pid_t child = start_exec_child();
@@ -1004,6 +1068,8 @@ static int default_mode(void)
     check_long_argv();
     alarm(20);
     check_exiting();
+    alarm(60);
+    check_fork_during_reads();
     return 0;
 }
 

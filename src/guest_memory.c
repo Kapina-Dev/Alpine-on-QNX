@@ -888,14 +888,19 @@ static int snapshot_add_locked(struct view_snapshot **views, size_t *count,
         size_t guest_length = strlen(text);
         size_t size = guest_length + strlen(text + guest_length + 1) + 2;
         entry->text = malloc(size);
-        if (entry->text != 0) memcpy(entry->text, text, size);
+        if (entry->text == 0) {
+            --*count;
+            return -1;
+        }
+        memcpy(entry->text, text, size);
     }
     return 0;
 }
 
-void guest_memory_for_each_mapping(
+int guest_memory_for_each_mapping(
     void (*visit)(const struct guest_mapping_view *, void *), void *context)
 {
+    int failed = 0;
     uintptr_t arg_start, arg_end, env_start, env_end, start_stack;
     size_t runtime_index = 0;
     size_t load_index = 0;
@@ -928,22 +933,25 @@ void guest_memory_for_each_mapping(
             snapshot_add_locked(&views, &view_count, &view_capacity,
                 &current) != 0) {
             have_current = 0;
+            failed = 1;
             break;
         }
         current = *next;
         have_current = 1;
     }
-    if (have_current)
-        (void)snapshot_add_locked(&views, &view_count, &view_capacity,
-            &current);
+    if (have_current && snapshot_add_locked(&views, &view_count,
+            &view_capacity, &current) != 0)
+        failed = 1;
     pthread_mutex_unlock(&runtime_mapping_lock);
     for (i = 0; i != view_count; ++i) {
-        emit_view(&views[i], start_stack, &answers, &answer_count,
-            &answer_capacity, visit, context);
+        if (!failed)
+            emit_view(&views[i], start_stack, &answers, &answer_count,
+                &answer_capacity, visit, context);
         free(views[i].text);
     }
     free(views);
     free(answers);
+    return failed ? -1 : 0;
 }
 
 int guest_brk_initialize(uintptr_t initial_break)

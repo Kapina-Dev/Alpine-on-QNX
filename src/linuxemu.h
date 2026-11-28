@@ -82,8 +82,9 @@ struct guest_mapping_view {
 };
 /* Calls visit for each guest mapping in address order, merged as Linux
    merges them; holds runtime_mapping_lock throughout (visit must take no
-   lock that is held around a registry call). */
-void guest_memory_for_each_mapping(
+   lock that is held around a registry call).  0, or -1 when memory ran out
+   (visit was not called). */
+int guest_memory_for_each_mapping(
     void (*visit)(const struct guest_mapping_view *, void *), void *context);
 
 int guest_memory_initialize(long page_size);
@@ -417,6 +418,9 @@ int guest_thread_signal_words(int32_t tid, uint32_t pending[2],
 int32_t guest_thread_set_tid_address(uint32_t *address);
 int guest_thread_defer_active_stack_unmap(uintptr_t address, size_t length);
 void guest_thread_after_fork(void);
+/* Resets the visible-pid cache in a fork child (called from
+   guest_thread_after_fork). */
+void linux_procfs_process_after_fork(void);
 void guest_thread_exit(int status) __attribute__((noreturn));
 void guest_thread_signal_pending(int linux_signal, const siginfo_t *information);
 int guest_thread_take_pending(siginfo_t *information, int *has_information);

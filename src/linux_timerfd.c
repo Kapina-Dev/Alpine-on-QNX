@@ -528,6 +528,9 @@ static int manager_start(void)
         (void *)(intptr_t)channel);
     pthread_sigmask(SIG_SETMASK, &old, 0);
     pthread_attr_destroy(&attributes);
+    if (error == 0)
+        (void)pthread_setname_np(thread,
+            LINUXEMU_INTERNAL_THREAD_PREFIX "timerfd");
     if (error != 0) {
         ConnectDetach(connection);
         ChannelDestroy(channel);

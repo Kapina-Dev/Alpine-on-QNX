@@ -1441,7 +1441,8 @@ static int generate_maps(struct procfs_buffer *b)
     struct maps_context context;
     context.b = b;
     context.result = 0;
-    guest_memory_for_each_mapping(maps_line, &context);
+    if (guest_memory_for_each_mapping(maps_line, &context) != 0)
+        return -ENOMEM;
     return context.result;
 }
 

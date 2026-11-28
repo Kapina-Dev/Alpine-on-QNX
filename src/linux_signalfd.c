@@ -291,6 +291,10 @@ static int collector_start(void)
         errno = error;
         return -1;
     }
+    /* named here too: the thread's own call leaves a short unnamed window
+       in which readers would count it */
+    (void)pthread_setname_np(collector_thread,
+        LINUXEMU_INTERNAL_THREAD_PREFIX "signalfd");
     __sync_synchronize();
     collector_started = 1;
     return 0;

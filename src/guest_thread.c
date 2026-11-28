@@ -441,6 +441,10 @@ void guest_thread_after_fork(void)
     memcpy(main_thread.name, name, sizeof(main_thread.name));
     main_thread.tid = initial_guest_tid();
     main_thread.host_thread = pthread_self();
+    /* the QNX thread name is per-thread state the fork kept, but re-apply
+       it so other readers see this child's comm */
+    if (main_thread.name[0] != '\0')
+        (void)pthread_setname_np(pthread_self(), main_thread.name);
     next_tid = (uint32_t)main_thread.tid + 1u;
     thread_registry_lock = fresh_lock;
     thread_registry = &main_thread;
@@ -455,6 +459,7 @@ void guest_thread_after_fork(void)
     process_queue_reset();
     linux_signalfd_after_fork();
     linux_resource_after_fork();
+    linux_procfs_process_after_fork();
 }
 
 /* Wakes the thread's interruptible waits (futex semaphore, signal-wait

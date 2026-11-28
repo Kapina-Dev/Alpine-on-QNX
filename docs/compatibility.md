@@ -478,7 +478,10 @@ files, read at run time.
 - **Linuxemu or native.** A process is a Linuxemu guest when its QNX
   executable carries the `.linuxemu.core` marker. Guests show their Linux
   names, argv and guest `exe`. Linuxemu cores built before part 3 have no
-  marker and show as native processes (the core's own path and argv).
+  marker: a `--linuxemu-exec` process without it is not shown as a guest.
+  Only its `comm`, `stat` and `status` are served, under the core's
+  basename; its `cmdline` and `exe` give `ESRCH`. Guests started by the
+  installed v0.1.7 core are such processes.
   A guest started in the launcher form (not `--linuxemu-exec`) has no
   guest path, so its `exe` is `ENOENT`.
 
@@ -556,12 +559,18 @@ files, read at run time.
 
 **Descriptors.**
 
-- Reading another process uses at most one hidden descriptor per thread
-  (the cached `/proc/<pid>/as`, at or above the hidden base) plus short
-  windows that open, read and close QNX files below it. A `fork` from
-  another thread during such a read may inherit that one hidden
-  descriptor (close-on-exec) until its `exec`; it never appears in the
-  child's `fd/`.
+- Procfs holds short-lived hidden descriptors (at or above the hidden
+  base): the cached `/proc/<pid>/as` of a read of another process (one per
+  thread, and one per pid while counting threads), and the temporary
+  descriptors of the self files (`/proc/self` opens, `pps` reads, uuid,
+  mounts), plus short windows that open, read and close QNX files below
+  the base. A `fork` from another thread during one of these may inherit
+  such a hidden descriptor (close-on-exec) until its `exec`; it never
+  appears in the child's `fd/`.
+- Some of those windows span QNX reads (cmdline, vmstat, ELF headers and
+  the visible-pid scan, which takes about 100 ms) that can stall on a
+  fork image. A concurrent `fork` waits for the window to close. That is
+  latency, not a deadlock.
 - A guest `open` in another thread during one of those windows may get a
   higher fd number than Linux would give, because the window holds the
   lowest free numbers for a moment.
