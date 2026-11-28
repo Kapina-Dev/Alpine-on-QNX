@@ -53,8 +53,8 @@
  *      doesn't see POLLIN or doesn't receive its own dump exactly once;
  *      in the child a dup'd number doesn't share the child's socket
  *   44 readv across three iovecs doesn't return the whole datagram
- *   45 writev of two requests (64 bytes over two iovecs) doesn't return 64
- *      or both requests aren't answered, in order
+ *   45 writev of three requests (96 bytes over two iovecs) doesn't return
+ *      96, or the three aren't all answered, in order
  */
 #include <errno.h>
 #include <poll.h>
@@ -705,10 +705,10 @@ int main(void)
 
     /* writev */
     {
-        struct request r[2];
+        struct request r[3];
         struct iovec v[2];
         memset(r, 0, sizeof(r));
-        for (i = 0; i < 2; ++i) {
+        for (i = 0; i < 3; ++i) {
             r[i].h.len = sizeof(r[i]);
             r[i].h.type = RTM_GETLINK;
             r[i].h.flags = NLM_F_REQUEST | NLM_F_DUMP;
@@ -723,7 +723,10 @@ int main(void)
                 d[1].bad_header || d[1].count != d[0].count)
             return fail(45);
         if (read_dump(fd, 121, port, 8192, &d[1]) != 0 || d[1].done != 1 ||
-                d[1].bad_header || d[1].count != d[0].count ||
+                d[1].bad_header || d[1].count != d[0].count)
+            return fail(45);
+        if (pending(fd) != 1 || read_dump(fd, 122, port, 8192, &d[1]) != 0 ||
+                d[1].done != 1 || d[1].bad_header || d[1].count != d[0].count ||
                 pending(fd) != 0)
             return fail(45);
     }

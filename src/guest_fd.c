@@ -87,6 +87,17 @@ void guest_fd_object_position_unlock(struct guest_fd_object *object)
     pthread_mutex_unlock(&object->position_lock);
 }
 
+int guest_fd_object_rebind(struct guest_fd_object *object, int backing_fd)
+{
+    struct stat64 status;
+    if (fstat64(backing_fd, &status) != 0) return -1;
+    pthread_mutex_lock(&table_lock);
+    object->device = status.st_dev;
+    object->inode = status.st_ino;
+    pthread_mutex_unlock(&table_lock);
+    return 0;
+}
+
 void *guest_fd_object_data(struct guest_fd_object *object)
 {
     return object->data;

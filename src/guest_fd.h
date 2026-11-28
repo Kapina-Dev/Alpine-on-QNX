@@ -59,6 +59,10 @@ struct guest_fd_ops {
 struct guest_fd_object *guest_fd_object_new(enum guest_fd_type type,
     const struct guest_fd_ops *ops, int backing_fd, size_t extra_size);
 void *guest_fd_object_data(struct guest_fd_object *object);
+/* A fork child that replaced an object's backing (dup2 of a fresh native
+   fd onto every number holding the object) takes the new identity from
+   fstat64(backing_fd).  0, or -1 with errno.  No allocation. */
+int guest_fd_object_rebind(struct guest_fd_object *object, int backing_fd);
 enum guest_fd_type guest_fd_object_type(const struct guest_fd_object *object);
 /* Drop one reference; the last one runs ops->release and frees. */
 void guest_fd_put(struct guest_fd_object *object);
