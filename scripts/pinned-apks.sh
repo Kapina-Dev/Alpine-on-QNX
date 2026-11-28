@@ -138,7 +138,11 @@ pinned_install()
         rm -f "$pinned_packages_before"
         return 1
     fi
-    cp "$pinned_root/etc/apk/world" "$pinned_world_before" || return 1
+    if ! cp "$pinned_root/etc/apk/world" "$pinned_world_before"; then
+        echo "$pinned_label: FAILED: could not copy the world file" >&2
+        rm -f "$pinned_world_before" "$pinned_packages_before"
+        return 1
+    fi
     pinned_installed=1
     (
         cd "$pinned_root" &&

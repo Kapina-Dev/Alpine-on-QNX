@@ -81,12 +81,18 @@ pinned_label=htop-gate
 pinned_setup
 
 # procps-ng's commands (this list is its file list) replace busybox links
-# of the same names; apk del does not put those back (no busybox trigger
-# runs here), so they are recorded before and recreated after.
+# of the same names.  apk del runs busybox's trigger, which normally puts
+# them back; the gate does not rely on that: they are recorded before,
+# any missing one is recreated after, and the result must match.  The
+# record lives in the rootfs's /tmp next to the world copy, so a gate
+# killed hard (kill -9, power loss) leaves it behind: the next run then
+# refuses, as for the world copy, and prints the commands that put the
+# links back.
 shadowed="bin/hugetop bin/pidof bin/pidwait bin/ps bin/slabtop bin/tload
 bin/vmstat bin/w bin/watch sbin/sysctl usr/bin/free usr/bin/pgrep
 usr/bin/pkill usr/bin/pmap usr/bin/pwdx usr/bin/top usr/bin/uptime"
-links_before="$scratch/links.before"
+links_before="$rootfs/tmp/$pinned_tag-links.before"
+links_recorded=0
 record_links()
 {
     for l in $shadowed; do
@@ -109,11 +115,33 @@ restore_links()
         fi
     done < "$links_before"
     record_links > "$scratch/links.after"
-    if ! cmp -s "$links_before" "$scratch/links.after"; then
+    if cmp -s "$links_before" "$scratch/links.after"; then
+        rm -f "$links_before"
+    else
+        # The record stays, so the next run refuses until it is fixed.
         echo "htop-gate: the shadowed busybox links differ" \
             "(< before, > after):" >&2
         diff "$links_before" "$scratch/links.after" >&2
         pinned_restore_failed=1
+    fi
+}
+
+# The pinned-apks help plus the links: run after the apk del.
+stale_help()
+{
+    pinned_stale_help
+    if [ -f "$links_before" ]; then
+        echo "  then put back any busybox link procps-ng replaced that" \
+            "busybox's trigger did not:" >&2
+        while read -r l target; do
+            if [ "$target" != none ] && [ "$target" != file ]; then
+                # -L too: the links point at the guest's /bin/busybox, so
+                # on the host they dangle and -e alone is false.
+                echo "  [ -L $rootfs/$l ] || [ -e $rootfs/$l ] ||" \
+                    "ln -s $target $rootfs/$l" >&2
+            fi
+        done < "$links_before"
+        echo "  rm -f $links_before" >&2
     fi
 }
 
@@ -131,7 +159,12 @@ cleanup()
     rm -rf "$rootfs$home" "$rootfs$pidfile" "$rootfs$sock" "$rootfs$trace"
     was_installed=$pinned_installed
     pinned_remove
-    if [ "$was_installed" -eq 1 ]; then restore_links; fi
+    if [ "$was_installed" -eq 1 ]; then
+        restore_links
+    elif [ "$links_recorded" -eq 1 ]; then
+        # The install failed before apk add: nothing was replaced.
+        rm -f "$links_before"
+    fi
 }
 on_exit()
 {
@@ -148,8 +181,8 @@ on_exit()
 trap on_exit EXIT
 trap 'exit 1' HUP INT TERM
 
-if pinned_stale; then
-    pinned_stale_help
+if pinned_stale || [ -e "$links_before" ]; then
+    stale_help
     exit 3
 fi
 if ! pinned_available; then
@@ -160,7 +193,8 @@ fi
 echo "=== fastfetch --pipe --show-errors -l none ==="
 guest "$rootfs/usr/bin/fastfetch" fastfetch --pipe --show-errors -l none
 
-record_links > "$links_before"
+links_recorded=1
+record_links > "$links_before" || exit 2
 if ! pinned_install; then
     echo "htop-gate: FAILED: procps-ng install" >&2
     exit 2
@@ -168,6 +202,10 @@ fi
 echo "htop-gate: procps-ng installed as $pinned_virtual"
 
 ncpu=$(pidin info 2>/dev/null | grep -c '^Processor')
+if [ -z "$ncpu" ] || [ "$ncpu" -lt 1 ]; then
+    fail "pidin info gave no Processor lines (ncpu='$ncpu')"
+    exit 1
+fi
 uid=$(id -u)
 user=$(id -un 2>/dev/null || echo "$uid")
 term49=0
@@ -210,12 +248,18 @@ sample()
     guest "$rootfs/usr/bin/free" free -m > "$scratch/free.$tag" 2>&1
     # htop holds a few /proc files open while it refreshes, so a single
     # pidin can land inside a refresh: keep the sample with the fewest fds
-    # of five, 0.3 s apart.
+    # of five, 0.3 s apart.  An attempt counts only with pidin's header
+    # and at least 3 more lines (the process line, fds, the final line), so
+    # an error message never wins.
     : > "$scratch/fds.$tag"
     for i in 1 2 3 4 5; do
         pidin -p "$htop_pid" fds > "$scratch/fds.try" 2>&1
-        if [ ! -s "$scratch/fds.$tag" ] || [ "$(grep -c . "$scratch/fds.try")" \
-                -lt "$(grep -c . "$scratch/fds.$tag")" ]; then
+        try_lines=$(grep -c . "$scratch/fds.try")
+        if head -n 1 "$scratch/fds.try" | grep -q 'pid name' &&
+                [ "$try_lines" -ge 4 ] &&
+                { [ ! -s "$scratch/fds.$tag" ] ||
+                  [ "$try_lines" -lt "$(grep -c . "$scratch/fds.$tag")" ]; }
+        then
             cp "$scratch/fds.try" "$scratch/fds.$tag"
         fi
         sleep 0.3
@@ -339,7 +383,9 @@ fds65=$(grep -c . "$scratch/fds.65")
 echo "--- pidin -p $htop_pid fds at 65s ---"
 cat "$scratch/fds.65"
 echo "htop-gate: htop fd lines 5s=$fds5 65s=$fds65"
-if [ "$fds5" -ne "$fds65" ]; then
+if [ "$fds5" -eq 0 ] || [ "$fds65" -eq 0 ]; then
+    fail "no usable pidin fds sample for htop"
+elif [ "$fds5" -ne "$fds65" ]; then
     fail "htop's QNX fd count changed ($fds5 -> $fds65)"
     diff "$scratch/fds.5" "$scratch/fds.65"
 fi

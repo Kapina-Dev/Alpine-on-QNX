@@ -2112,10 +2112,20 @@ pinned procps-ng 4.0.6-r0 with `libproc2`, `libintl`, `utmps-libs` and
 `.linuxemu-procps-gate`, through `scripts/pinned-apks.sh` (taken out of
 the procfs smoke's Python block, which now sources it), and removes it on
 exit. procps-ng replaces BusyBox links (`ps`, `top`, `free`, `uptime`,
-`pidof`, `watch`, `sysctl`, `pgrep`, `pkill`, `pmap`, `pwdx`) that
-`apk del` doesn't put back, so the gate records and recreates them. After
+`pidof`, `watch`, `sysctl`, `pgrep`, `pkill`, `pmap`, `pwdx`). `apk del`
+runs BusyBox's trigger, which put them back in every run; the gate still
+records them, recreates any that are missing and checks the result. After
 every run the world file, every installed name-version and those links
 were as before.
+
+The links record, like the world copy, is kept in the rootfs's `/tmp`, so
+a gate killed hard leaves it behind. Tested twice with `kill -9` of the
+gate (and its guests) 8 s after the install: the next run refused (exit
+3) and printed the `apk del`, the `rm -f` of the saved files and one
+guarded `ln -s` per recorded link. Running those lines as printed restored
+the package list (42), the world file and all 17 recorded entries (11
+links, 6 absent) exactly; BusyBox's
+trigger had already recreated the links, so the `ln -s` lines were no-ops.
 
 **htop 3.5.3**, in a detached 120×40 tmux session next to a guest busy
 loop (`sh -c 'while :; do :; done'`, pinned to CPU 3 with `on -C 3`).
