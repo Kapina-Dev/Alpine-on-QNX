@@ -87,7 +87,7 @@ set -x
 "$cc" $common_flags -std=gnu99 -o "$build_dir/phase5-net-probe" \
     "$project_dir/native-probes/phase5-net-probe.c" -lsocket
 "$cc" $common_flags -std=gnu99 -marm -I"$project_dir/src" \
-    -o "$project_dir/build/linuxemu""$project_dir"/src/*.c -lsocket
+    -o "$project_dir/build/linuxemu" "$project_dir"/src/*.c -lsocket
 "$cc" $common_flags -std=gnu99 -marm -DLINUXEMU_TESTING=1 \
     -I"$project_dir/src" -o "$project_dir/build/linuxemu-loader-test" \
     "$project_dir"/src/*.c -lsocket

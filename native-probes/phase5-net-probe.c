@@ -16,6 +16,7 @@
 #include <net/route.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,34 +79,59 @@ static int map_arphrd(int t)
     return 0xFFFE;
 }
 
-static int bits4(const struct sockaddr *m)
+/*
+ * QNX trims netmask sockaddrs to sa_len (5 for 255.0.0.0), so only the
+ * bytes inside sa_len are read; the rest of the address stays zero.
+ * Returns the number of mask bytes copied, 0 when the mask is missing
+ * or too short to hold any address byte.
+ */
+static size_t mask_bytes(const struct sockaddr *m, size_t off, unsigned char *dst,
+                         size_t dstlen)
 {
-    uint32_t v;
-    int n = 0;
-    if (!m)
-        return 32;
-    v = ntohl(((const struct sockaddr_in *)m)->sin_addr.s_addr);
-    if (!v)
-        return 32;
-    for (; v & 0x80000000u; v <<= 1)
-        n++;
+    size_t n;
+    if (!m || m->sa_len <= off)
+        return 0;
+    n = m->sa_len - off;
+    if (n > dstlen)
+        n = dstlen;
+    memcpy(dst, (const unsigned char *)m + off, n);
     return n;
 }
 
-static int bits6(const struct sockaddr *m)
+static int count_bits(const unsigned char *b, size_t len)
 {
-    const unsigned char *b;
-    int n = 0, i;
-    if (!m)
-        return 128;
-    b = ((const struct sockaddr_in6 *)m)->sin6_addr.s6_addr;
-    for (i = 0; i < 16; i++) {
+    int n = 0;
+    size_t i;
+    for (i = 0; i < len; i++) {
         int k;
         for (k = 7; k >= 0 && (b[i] >> k & 1); k--)
             n++;
         if (k >= 0)
             break;
     }
+    return n;
+}
+
+static int bits4(const struct sockaddr *m)
+{
+    struct in_addr a;
+    int n;
+    memset(&a, 0, sizeof(a));
+    if (!mask_bytes(m, offsetof(struct sockaddr_in, sin_addr), (unsigned char *)&a, sizeof(a)))
+        return 32;
+    n = count_bits((unsigned char *)&a, sizeof(a));
+    return n ? n : 32;
+}
+
+static int bits6(const struct sockaddr *m)
+{
+    struct in6_addr a;
+    int n;
+    memset(&a, 0, sizeof(a));
+    if (!mask_bytes(m, offsetof(struct sockaddr_in6, sin6_addr), (unsigned char *)&a,
+                    sizeof(a)))
+        return 128;
+    n = count_bits(a.s6_addr, sizeof(a));
     return n ? n : 128;
 }
 
