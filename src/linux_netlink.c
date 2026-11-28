@@ -83,10 +83,14 @@
 #define RTM_BASE 16
 #define RTM_NEWLINK 16
 #define RTM_GETLINK 18
+#define RTM_NEWADDR 20
+#define RTM_GETADDR 22
 /* Linux 5.15's last rtnetlink type (RTM_GETNEXTHOPBUCKET's group). */
 #define RTM_MAX 119
 #define LINUX_AF_UNSPEC 0
 #define LINUX_AF_PACKET 17
+#define LINUX_AF_INET 2
+#define LINUX_AF_INET6 10
 
 #define IFLA_ADDRESS 1
 #define IFLA_BROADCAST 2
@@ -97,6 +101,12 @@
 #define IF_OPER_UNKNOWN 0
 #define IF_OPER_DOWN 2
 #define IF_OPER_UP 6
+
+#define IFA_ADDRESS 1
+#define IFA_LOCAL 2
+#define IFA_LABEL 3
+#define IFA_BROADCAST 4
+#define IFA_F_PERMANENT 0x80
 
 #define NETLINK_DATAGRAM_MAX 4096u
 /* Linux's default net.core.[rw]mem_default. */
@@ -360,13 +370,83 @@ static int32_t dump_links(struct reply *r, const struct request *q,
     return 0;
 }
 
-/* The GET types that answer dumps.  RTM_GETADDR (task 3) and
-   RTM_GETROUTE (task 6) join here; any other GET is -EOPNOTSUPP. */
+/* ---- RTM_GETADDR ---- */
+
+static void addr_message(struct reply *r, const struct netif *n,
+    const struct netif_addr *a, const struct request *q, uint32_t port)
+{
+    size_t size = a->family == LINUX_AF_INET ? 4 : 16;
+    size_t label_length = strlen(n->name) + 1;
+    size_t length = NLMSG_HEADER + 8, attrs;
+    const unsigned char *address = a->addr, *local = 0;
+    unsigned char *at, *p;
+    int32_t index = n->index;
+
+    /* IFA_ADDRESS is the peer of a point-to-point address, else the
+       address itself; IFA_LOCAL is the address (IPv6: only with a peer). */
+    if (a->has_peer) {
+        address = a->peer;
+        local = a->addr;
+    } else if (a->family == LINUX_AF_INET) {
+        local = a->addr;
+    }
+    attrs = attr_size(size);
+    if (local != 0) attrs += attr_size(size);
+    if (a->family == LINUX_AF_INET) {
+        if (a->has_brd) attrs += attr_size(size);
+        attrs += attr_size(label_length);
+    }
+    at = reply_message(r, length + attrs);
+    if (at == 0) return;
+    put_header(at, (uint32_t)(length + attrs), RTM_NEWADDR, NLM_F_MULTI,
+        q->seq, port);
+    p = at + NLMSG_HEADER;
+    /* ifaddrmsg: family, prefixlen, flags (IFA_F_PERMANENT), scope, index */
+    p[0] = (uint8_t)a->family;
+    p[1] = (uint8_t)a->prefix;
+    p[2] = IFA_F_PERMANENT;
+    p[3] = (uint8_t)a->scope;
+    memcpy(p + 4, &index, 4);
+    p += 8;
+    p += put_attr(p, IFA_ADDRESS, address, size);
+    if (local != 0) p += put_attr(p, IFA_LOCAL, local, size);
+    if (a->family == LINUX_AF_INET) {
+        if (a->has_brd) p += put_attr(p, IFA_BROADCAST, a->brd, size);
+        p += put_attr(p, IFA_LABEL, n->name, label_length);
+    }
+}
+
+static int32_t dump_addrs(struct reply *r, const struct request *q,
+    uint32_t port)
+{
+    struct netif *list;
+    size_t count, i, j;
+    unsigned family = request_family(q);
+    int result;
+    if (family != LINUX_AF_UNSPEC && family != LINUX_AF_INET &&
+            family != LINUX_AF_INET6)
+        return 0;
+    result = netif_snapshot(&list, &count);
+    if (result != 0) return result;
+    /* Per link in index order, IPv4 before IPv6 (netif_snapshot's order). */
+    for (i = 0; i != count; ++i)
+        for (j = 0; j != list[i].addr_count; ++j) {
+            const struct netif_addr *a = &list[i].addrs[j];
+            if (family == LINUX_AF_UNSPEC || (unsigned)a->family == family)
+                addr_message(r, &list[i], a, q, port);
+        }
+    netif_snapshot_free(list, count);
+    return 0;
+}
+
+/* The GET types that answer dumps.  RTM_GETROUTE (task 6) joins here; any
+   other GET is -EOPNOTSUPP. */
 static const struct {
     uint16_t type;
     dump_handler dump;
 } dump_handlers[] = {
     { RTM_GETLINK, dump_links },
+    { RTM_GETADDR, dump_addrs },
 };
 
 static void answer(struct reply *r, const struct request *q,

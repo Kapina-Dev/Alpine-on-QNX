@@ -55,7 +55,24 @@
  *   44 readv across three iovecs doesn't return the whole datagram
  *   45 writev of three requests (96 bytes over two iovecs) doesn't return
  *      96, or the three aren't all answered, in order
+ *   50 an RTM_GETADDR dump (filter 0, 2 or 10) doesn't end in NLMSG_DONE,
+ *      has a message that isn't RTM_NEWADDR|NLM_F_MULTI with the request's
+ *      seq and pid, a family outside the filter (2 gives only family 2,
+ *      10 only family 10), indexes that descend, IPv6 before IPv4 on one
+ *      link, a family-0 dump that isn't the family-2 and family-10
+ *      messages, or differs between buffer sizes; or a filter of 17 isn't
+ *      NLMSG_DONE alone
+ *   51 attribute order and sizes: IPv4 IFA_ADDRESS, IFA_LOCAL,
+ *      [IFA_BROADCAST], IFA_LABEL; IPv6 IFA_ADDRESS, [IFA_LOCAL]; ifa_flags
+ *      has IFA_F_PERMANENT, prefix <= 32 / 128
+ *   52 an ifa_index matches no link of a link dump, or an IPv4 IFA_LABEL
+ *      isn't that link's name
+ *   53 a fe80::/10 address has non-zero bytes 2-3
+ *   54 a non-dump RTM_GETADDR isn't -EOPNOTSUPP, or replies are left over
+ * The "addr" lines on stdout (phase5-net-probe --list's format, with the
+ * kernel's scope) are compared by the smoke.
  */
+#include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
@@ -84,6 +101,13 @@
 #define NLMSG_DONE 3
 #define RTM_NEWLINK 16
 #define RTM_GETLINK 18
+#define RTM_NEWADDR 20
+#define RTM_GETADDR 22
+#define IFA_ADDRESS 1
+#define IFA_LOCAL 2
+#define IFA_LABEL 3
+#define IFA_BROADCAST 4
+#define IFA_F_PERMANENT 0x80
 #define NLM_F_REQUEST 1
 #define NLM_F_MULTI 2
 #define NLM_F_DUMP 0x300
@@ -371,6 +395,264 @@ static void *dump_thread(void *argument)
                 offset += NLA4(h.len);
             }
         }
+    }
+    return 0;
+}
+
+/* ---- RTM_GETADDR ---- */
+
+struct addr_entry {
+    uint8_t family, prefix, flags, scope;
+    int32_t index;
+    int order[6], orders;
+    unsigned char address[16], local[16], broadcast[16];
+    int has_local, has_broadcast, has_label, bad;
+    char label[32];
+};
+
+#define MAX_ADDRS 256
+
+struct adump {
+    struct addr_entry e[MAX_ADDRS];
+    int count, done, bad_header, bad_parse;
+};
+
+static void describe_addr(struct addr_entry *a, const unsigned char *message,
+    uint32_t length)
+{
+    uint32_t offset = sizeof(struct nl_header) + 8;
+    memset(a, 0, sizeof(*a));
+    a->family = message[16];
+    a->prefix = message[17];
+    a->flags = message[18];
+    a->scope = message[19];
+    memcpy(&a->index, message + 20, 4);
+    while (offset + sizeof(struct rt_attr) <= length) {
+        struct rt_attr r;
+        const unsigned char *data = message + offset + sizeof(r);
+        size_t n;
+        memcpy(&r, message + offset, sizeof(r));
+        if (r.len < sizeof(r) || r.len > length - offset) {
+            a->bad = 1;
+            break;
+        }
+        n = r.len - sizeof(r);
+        if (a->orders < 6) a->order[a->orders++] = r.type;
+        if (r.type == IFA_LABEL) {
+            if (n == 0 || n >= sizeof(a->label)) {
+                a->bad = 1;
+            } else {
+                memcpy(a->label, data, n);
+                a->label[n] = '\0';
+                a->has_label = 1;
+            }
+        } else if (r.type == IFA_ADDRESS || r.type == IFA_LOCAL ||
+                r.type == IFA_BROADCAST) {
+            unsigned char *to = r.type == IFA_ADDRESS ? a->address :
+                r.type == IFA_LOCAL ? a->local : a->broadcast;
+            if (n != (a->family == AF_INET ? 4u : 16u)) a->bad = 1;
+            else memcpy(to, data, n);
+            if (r.type == IFA_LOCAL) a->has_local = 1;
+            if (r.type == IFA_BROADCAST) a->has_broadcast = 1;
+        } else {
+            a->bad = 1;
+        }
+        offset += NLA4(r.len);
+    }
+}
+
+static int read_addr_dump(int fd, uint32_t seq, int32_t port, size_t size,
+    struct adump *d)
+{
+    unsigned char *buffer = malloc(size);
+    memset(d, 0, sizeof(*d));
+    if (buffer == 0) return -1;
+    while (!d->done) {
+        ssize_t n = recv(fd, buffer, size, 0);
+        size_t offset = 0;
+        if (n <= 0) {
+            free(buffer);
+            return -1;
+        }
+        if (parse_datagram(buffer, (size_t)n) < 0) {
+            d->bad_parse = 1;
+            break;
+        }
+        while (offset < (size_t)n) {
+            struct nl_header h;
+            memcpy(&h, buffer + offset, sizeof(h));
+            if (h.seq != seq || h.pid != (uint32_t)port) d->bad_header = 1;
+            if (h.type == NLMSG_DONE) {
+                int32_t value = -1;
+                if (h.len >= 20) memcpy(&value, buffer + offset + 16, 4);
+                d->done = value == 0 ? 1 : -1;
+            } else if (h.type == NLMSG_ERROR) {
+                d->bad_header = 1;
+                d->done = -1;
+            } else if (h.type != RTM_NEWADDR ||
+                    (h.flags & NLM_F_MULTI) == 0 ||
+                    h.len < sizeof(h) + 8 || d->count == MAX_ADDRS) {
+                d->bad_header = 1;
+            } else {
+                describe_addr(&d->e[d->count++], buffer + offset, h.len);
+            }
+            offset += NLA4(h.len);
+        }
+    }
+    free(buffer);
+    return 0;
+}
+
+static int dump_addrs(int fd, uint32_t seq, uint8_t family, size_t size,
+    struct adump *d)
+{
+    if (send_request(fd, RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP, seq, family)
+            != 0)
+        return -1;
+    return read_addr_dump(fd, seq, port_of(fd), size, d);
+}
+
+/* One probe-format "addr" line. */
+static void print_addr_line(const struct addr_entry *a, const char *name)
+{
+    char x[64], y[64], z[64];
+    int v4 = a->family == AF_INET;
+    const unsigned char *local = a->has_local ? a->local : a->address;
+    const char *peer = "-", *brd = "-";
+    if (a->has_local && memcmp(a->local, a->address, v4 ? 4 : 16) != 0)
+        peer = inet_ntop(a->family, a->address, y, sizeof(y));
+    if (a->has_broadcast) brd = inet_ntop(a->family, a->broadcast, z, sizeof(z));
+    printf("addr name=%s family=%d addr=%s prefix=%d scope=%d peer=%s "
+        "brd=%s\n", name, v4 ? 4 : 6,
+        inet_ntop(a->family, local, x, sizeof(x)), (int)a->prefix,
+        (int)a->scope, peer, brd);
+}
+
+/* The name of the link with this index in a link dump, or 0. */
+static const char *link_name(const struct dump *links, int32_t index,
+    char *copy, size_t size)
+{
+    int k;
+    for (k = 0; k < links->count; ++k)
+        if (links->links[k].index == index) {
+            const char *name = strstr(links->links[k].text, "name=") + 5;
+            size_t n = strcspn(name, " ");
+            if (n >= size) n = size - 1;
+            memcpy(copy, name, n);
+            copy[n] = '\0';
+            return copy;
+        }
+    return 0;
+}
+
+static int is_link_local(const unsigned char *x)
+{
+    return x[0] == 0xfe && (x[1] & 0xc0) == 0x80;
+}
+
+/* The checks 50-54.  Returns 0 or the failing check. */
+static int addr_check(int fd, struct dump *links)
+{
+    static struct adump all, v4, v6, other, again;
+    int i, k, v4_next = 0, v6_next = 0, v6_seen = 0, last_index = 0;
+    static const unsigned buffer_sizes[3] = { 4096, 8192, 32768 };
+    const uint32_t seq = 200;
+
+    /* the three filters */
+    if (dump_addrs(fd, seq, 0, 8192, &all) != 0 ||
+            dump_addrs(fd, seq + 1, 2, 8192, &v4) != 0 ||
+            dump_addrs(fd, seq + 2, 10, 8192, &v6) != 0)
+        return 50;
+    if (all.done != 1 || v4.done != 1 || v6.done != 1 || all.bad_header ||
+            v4.bad_header || v6.bad_header || all.bad_parse || v4.bad_parse ||
+            v6.bad_parse || all.count != v4.count + v6.count)
+        return 50;
+    for (i = 0; i < v4.count; ++i)
+        if (v4.e[i].family != AF_INET) return 50;
+    for (i = 0; i < v6.count; ++i)
+        if (v6.e[i].family != AF_INET6) return 50;
+    for (i = 0; i < all.count; ++i) {
+        const struct addr_entry *a = &all.e[i];
+        if (a->index < last_index) return 50;
+        if (a->index != last_index) {
+            v6_seen = 0;
+            last_index = a->index;
+        }
+        if (a->family == AF_INET6) {
+            v6_seen = 1;
+            if (v6_next >= v6.count ||
+                    memcmp(a, &v6.e[v6_next++], sizeof(*a)) != 0)
+                return 50;
+        } else if (a->family == AF_INET && !v6_seen) {
+            if (v4_next >= v4.count ||
+                    memcmp(a, &v4.e[v4_next++], sizeof(*a)) != 0)
+                return 50;
+        } else {
+            return 50;
+        }
+    }
+    /* the same dump with each buffer size */
+    for (k = 0; k < 3; ++k) {
+        if (dump_addrs(fd, seq + 3 + k, 0, buffer_sizes[k], &again) != 0 ||
+                again.done != 1 || again.bad_header || again.bad_parse ||
+                again.count != all.count)
+            return 50;
+        for (i = 0; i < all.count; ++i)
+            if (memcmp(&again.e[i], &all.e[i], sizeof(again.e[i])) != 0)
+                return 50;
+    }
+    if (dump_addrs(fd, seq + 8, 17, 8192, &other) != 0 || other.done != 1 ||
+            other.count != 0 || other.bad_header)
+        return 50;
+
+    /* attribute order and sizes */
+    for (i = 0; i < all.count; ++i) {
+        const struct addr_entry *a = &all.e[i];
+        if (a->bad || (a->flags & IFA_F_PERMANENT) == 0) return 51;
+        if (a->family == AF_INET) {
+            int want[4] = { IFA_ADDRESS, IFA_LOCAL, 0, 0 }, n = 2;
+            if (a->has_broadcast) want[n++] = IFA_BROADCAST;
+            want[n++] = IFA_LABEL;
+            if (!a->has_local || !a->has_label || a->orders != n ||
+                    memcmp(a->order, want, n * sizeof(int)) != 0 ||
+                    a->prefix > 32)
+                return 51;
+        } else {
+            int want[2] = { IFA_ADDRESS, IFA_LOCAL };
+            int n = a->has_local ? 2 : 1;
+            if (a->orders != n || memcmp(a->order, want, n * sizeof(int)) != 0 ||
+                    a->has_broadcast || a->has_label || a->prefix > 128)
+                return 51;
+        }
+    }
+    /* indexes, labels, scope ids */
+    for (i = 0; i < all.count; ++i) {
+        const struct addr_entry *a = &all.e[i];
+        char name[32];
+        if (link_name(links, a->index, name, sizeof(name)) == 0) return 52;
+        if (a->family == AF_INET && strcmp(a->label, name) != 0) return 52;
+        if (a->family == AF_INET6) {
+            if (is_link_local(a->address) &&
+                    (a->address[2] != 0 || a->address[3] != 0))
+                return 53;
+            if (a->has_local && is_link_local(a->local) &&
+                    (a->local[2] != 0 || a->local[3] != 0))
+                return 53;
+        }
+    }
+    /* a non-dump request */
+    {
+        int32_t error;
+        struct nl_header echo, outer;
+        if (send_request(fd, RTM_GETADDR, NLM_F_REQUEST, 300, 0) != 0 ||
+                read_error(fd, &error, &echo, &outer) != 0 ||
+                error != -EOPNOTSUPP || outer.seq != 300)
+            return 54;
+    }
+    for (i = 0; i < all.count; ++i) {
+        char name[32];
+        if (link_name(links, all.e[i].index, name, sizeof(name)) != 0)
+            print_addr_line(&all.e[i], name);
     }
     return 0;
 }
@@ -729,6 +1011,13 @@ int main(void)
                 d[1].done != 1 || d[1].bad_header || d[1].count != d[0].count ||
                 pending(fd) != 0)
             return fail(45);
+    }
+
+    /* RTM_GETADDR */
+    {
+        int check = addr_check(fd, &d[0]);
+        if (check != 0) return fail(check);
+        if (pending(fd) != 0) return fail(54);
     }
 
     close(second);

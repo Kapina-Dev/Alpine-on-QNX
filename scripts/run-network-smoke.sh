@@ -136,8 +136,10 @@ run_netlink_route()
     LINUXEMU_ROOT="$alpine_root" "$linuxemu" \
         "$project_dir/guest-tests/fixtures/netlink-route-armhf" >"$guest_log"
     status=$?
-    "$project_dir/build/native-probes/phase5-net-probe" --list |
-        grep '^if ' >"$probe_log"
+    "$project_dir/build/native-probes/phase5-net-probe" --list \
+        >"$probe_log.all"
+    grep '^if ' "$probe_log.all" >"$probe_log"
+    grep '^addr ' "$probe_log.all" >"$probe_log.addr"
     cat "$guest_log"
     echo "netlink-route exit=$status expected=0"
     if [ "$status" -ne 0 ]; then
@@ -150,10 +152,66 @@ run_netlink_route()
         echo "netlink-route if lines match phase5-net-probe --list" \
             "($(wc -l <"$probe_log" | tr -d ' ') links)"
     fi
+    # The address dump, with the kernel's scope: the "addr" lines must be
+    # the probe's, in the same order.
+    if [ "$status" -eq 0 ]; then
+        if ! grep '^addr ' "$guest_log" | cmp -s - "$probe_log.addr"; then
+            echo "netlink-route: addr lines differ from phase5-net-probe --list:"
+            grep '^addr ' "$guest_log" | diff - "$probe_log.addr"
+            failures=$((failures + 1))
+        else
+            echo "netlink-route addr lines match phase5-net-probe --list" \
+                "($(wc -l <"$probe_log.addr" | tr -d ' ') addresses)"
+        fi
+    fi
+}
+
+# musl's getifaddrs and if_nameindex through the guest's public API against
+# the probe's view: addr lines ignoring scope (getifaddrs has none), the
+# AF_PACKET MACs, and the if_nameindex names and indexes.
+run_getifaddrs()
+{
+    guest_log="$output_dir/net-getifaddrs-guest.out"
+    probe_log="$output_dir/net-getifaddrs-probe.out"
+    LINUXEMU_ROOT="$alpine_root" "$linuxemu" \
+        "$project_dir/guest-tests/fixtures/net-getifaddrs-armhf" >"$guest_log"
+    status=$?
+    "$project_dir/build/native-probes/phase5-net-probe" --list >"$probe_log"
+    cat "$guest_log"
+    echo "net-getifaddrs exit=$status expected=0"
+    if [ "$status" -ne 0 ]; then
+        failures=$((failures + 1))
+        return
+    fi
+    for kind in addr pkt if; do
+        guest_lines=$(grep "^$kind " "$guest_log")
+        case $kind in
+        addr) probe_lines=$(grep '^addr ' "$probe_log" |
+            sed 's/ scope=[^ ]*/ scope=-/') ;;
+        pkt) # musl has an AF_PACKET entry only for a link with a MAC
+            probe_lines=$(grep '^if ' "$probe_log" | grep -v ' mac=- ' |
+            sed 's/^if name=\([^ ]*\) .* mac=\([^ ]*\) mtu=.*/pkt name=\1 mac=\2/') ;;
+        if) probe_lines=$(grep '^if ' "$probe_log" |
+            sed 's/^\(if name=[^ ]* index=[0-9]*\) .*/\1/') ;;
+        esac
+        if [ "$guest_lines" != "$probe_lines" ]; then
+            echo "net-getifaddrs: $kind lines differ from phase5-net-probe --list:"
+            echo "$guest_lines" >"$guest_log.$kind"
+            echo "$probe_lines" >"$probe_log.$kind"
+            diff "$guest_log.$kind" "$probe_log.$kind"
+            failures=$((failures + 1))
+        else
+            echo "net-getifaddrs $kind lines match phase5-net-probe --list" \
+                "($(echo "$probe_lines" | grep -c .) lines)"
+        fi
+    done
 }
 
 echo "=== network guest: netlink-route ==="
 run_netlink_route
+
+echo "=== network guest: net-getifaddrs ==="
+run_getifaddrs
 
 run_connect_probe
 run_http numeric-host 127.0.0.1 4
