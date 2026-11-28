@@ -249,6 +249,54 @@ run_net_ioctl()
     done
 }
 
+# /proc/net/dev and /proc/net/if_inet6 through the guest against the probe's
+# view: the interface names in index order, the IPv6 addresses (name, text,
+# prefix, route scope), and the counters (never below the probe's values
+# taken just before the guest runs).
+run_procfs_net()
+{
+    guest_log="$output_dir/procfs-net-guest.out"
+    probe_log="$output_dir/procfs-net-probe.out"
+    counters="$output_dir/procfs-net-counters.out"
+    "$project_dir/build/native-probes/phase5-net-probe" --counters >"$counters"
+    cp "$project_dir/guest-tests/fixtures/procfs-net-armhf" \
+        "$alpine_root/tmp/linuxemu-fixture-procfs-net"
+    cp "$counters" "$alpine_root/tmp/linuxemu-procfs-net-counters"
+    "$linuxemu" --linuxemu-exec "$alpine_root" / \
+        "$alpine_root/tmp/linuxemu-fixture-procfs-net" \
+        /tmp/linuxemu-fixture-procfs-net /tmp/linuxemu-procfs-net-counters \
+        >"$guest_log"
+    status=$?
+    rm -f "$alpine_root/tmp/linuxemu-fixture-procfs-net" \
+        "$alpine_root/tmp/linuxemu-procfs-net-counters"
+    "$project_dir/build/native-probes/phase5-net-probe" --list >"$probe_log"
+    cat "$guest_log"
+    echo "procfs-net exit=$status expected=0"
+    if [ "$status" -ne 0 ]; then
+        failures=$((failures + 1))
+        return
+    fi
+    for kind in dev inet6; do
+        guest_lines=$(grep "^$kind " "$guest_log")
+        case $kind in
+        dev) probe_lines=$(grep '^if ' "$probe_log" |
+            sed 's/^if \(name=[^ ]*\) .*/dev \1/') ;;
+        inet6) probe_lines=$(grep '^addr .* family=6 ' "$probe_log" |
+            sed 's/^addr \(name=[^ ]*\) family=6 \(addr=[^ ]*\) \(prefix=[^ ]*\) \(scope=[^ ]*\) .*/inet6 \1 \2 \3 \4/') ;;
+        esac
+        if [ "$guest_lines" != "$probe_lines" ]; then
+            echo "procfs-net: $kind lines differ from phase5-net-probe --list:"
+            echo "$guest_lines" >"$guest_log.$kind"
+            echo "$probe_lines" >"$probe_log.$kind"
+            diff "$guest_log.$kind" "$probe_log.$kind"
+            failures=$((failures + 1))
+        else
+            echo "procfs-net $kind lines match phase5-net-probe --list" \
+                "($(echo "$probe_lines" | grep -c .) lines)"
+        fi
+    done
+}
+
 echo "=== network guest: netlink-route ==="
 run_netlink_route
 
@@ -257,6 +305,9 @@ run_getifaddrs
 
 echo "=== network guest: net-ioctl ==="
 run_net_ioctl
+
+echo "=== network guest: procfs-net ==="
+run_procfs_net
 
 run_connect_probe
 run_http numeric-host 127.0.0.1 4

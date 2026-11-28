@@ -41,6 +41,9 @@ run_rootfs_fixture()
 
 run_rootfs_fixture procfs-basic
 run_rootfs_fixture procfs-system
+# /proc/net (Phase 5 part 4): structure only here; run-network-smoke.sh
+# compares it with the native probe.
+run_rootfs_fixture procfs-net
 run_rootfs_fixture procfs-sysfs
 run_rootfs_fixture procfs-self
 run_rootfs_fixture procfs-maps

@@ -39,7 +39,7 @@
  *   28 statvfs("/proc").f_flag has ST_RELATIME (0x1000), not ST_NOATIME
  *      (0x400)
  *   30 getdents64 of /proc holds exactly the table of names (".", "..",
- *      cpuinfo, loadavg, meminfo, mounts, stat, sys, uptime, version) and,
+ *      cpuinfo, loadavg, meminfo, mounts, net, stat, sys, uptime, version) and,
  *      since Phase 5 part 2, self, thread-self and the caller's pid; since
  *      part 3 any other entry is another visible pid (a number)
  *   31 /proc/sys lists ".", "..", kernel and vm once
@@ -158,7 +158,7 @@ static int uptime_format(const char *text)
 static char pid_name[16];
 static const char *const proc_names[] = { ".", "..", "cpuinfo", "loadavg",
     "meminfo", "mounts", "stat", "sys", "uptime", "version", "self",
-    "thread-self", pid_name };
+    "thread-self", "net", pid_name };
 static const char *const sys_names[] = { ".", "..", "kernel", "vm" };
 
 /* A name made of decimal digits only. */

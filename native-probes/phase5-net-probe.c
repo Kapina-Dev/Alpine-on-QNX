@@ -2,6 +2,10 @@
  * Phase 5 part 4 probe: QNX's view of its interfaces, mapped to Linux terms
  * with the pinned tables, plus raw facts the mapping rests on.
  *   phase5-net-probe --list    if/addr lines (Linux terms)
+ *   phase5-net-probe --counters  one "counters name=<n> rx_bytes=.. rx_packets=..
+ *                              rx_errs=.. rx_drop=.. rx_multicast=.. tx_bytes=..
+ *                              tx_packets=.. tx_errs=.. collisions=.." line per
+ *                              interface (the AF_LINK if_data), index order
  *   phase5-net-probe --facts   raw QNX facts (AF_LINK types, scope ids,
  *                              if_data, SIOCGIFMTU, PF_ROUTE RTM_GET)
  *   phase5-net-probe           both
@@ -234,6 +238,22 @@ static void list_all(struct ifaddrs *all)
     }
 }
 
+static void counters_all(void)
+{
+    int i;
+    for (i = 0; i < nifs; i++) {
+        const struct if_data *d = &ifs[i].data;
+        printf("counters name=%s rx_bytes=%llu rx_packets=%llu rx_errs=%llu "
+               "rx_drop=%llu rx_multicast=%llu tx_bytes=%llu tx_packets=%llu "
+               "tx_errs=%llu collisions=%llu\n", ifs[i].name,
+               (unsigned long long)d->ifi_ibytes, (unsigned long long)d->ifi_ipackets,
+               (unsigned long long)d->ifi_ierrors, (unsigned long long)d->ifi_iqdrops,
+               (unsigned long long)d->ifi_imcasts, (unsigned long long)d->ifi_obytes,
+               (unsigned long long)d->ifi_opackets, (unsigned long long)d->ifi_oerrors,
+               (unsigned long long)d->ifi_collisions);
+    }
+}
+
 static void route_get(int i)
 {
     struct {
@@ -383,10 +403,13 @@ static void facts(struct ifaddrs *all)
 int main(int argc, char **argv)
 {
     struct ifaddrs *all;
-    int do_list = 1, do_facts = 1;
+    int do_list = 1, do_facts = 1, do_counters = 0;
 
     alarm(30);
-    if (argc > 1 && !strcmp(argv[1], "--list"))
+    if (argc > 1 && !strcmp(argv[1], "--counters")) {
+        do_list = do_facts = 0;
+        do_counters = 1;
+    } else if (argc > 1 && !strcmp(argv[1], "--list"))
         do_facts = 0;
     else if (argc > 1 && !strcmp(argv[1], "--facts"))
         do_list = 0;
@@ -395,6 +418,8 @@ int main(int argc, char **argv)
         return 1;
     }
     collect(all);
+    if (do_counters)
+        counters_all();
     if (do_list)
         list_all(all);
     if (do_facts)

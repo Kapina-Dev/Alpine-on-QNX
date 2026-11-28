@@ -10,6 +10,7 @@
 #include "linux_procfs.h"
 #include "linux_procfs_process.h"
 #include "guest_fd.h"
+#include "linux_netif.h"
 
 #include <devctl.h>
 #include <errno.h>
@@ -1450,6 +1451,77 @@ static int generate_maps(struct procfs_buffer *b)
     return context.result;
 }
 
+/* ---- /proc/net (Phase 5 part 4) ---- */
+
+/* /proc/net is a link to self/net, as on Linux.  The host's network has
+   no per-process view, so /proc/<pid>/net/ reads the same for every pid. */
+static int generate_link_net(struct procfs_buffer *b)
+{
+    return procfs_printf(b, "self/net");
+}
+
+/* One interface per line in index order from one snapshot.  The columns
+   QNX has no value for (fifo, frame, compressed, carrier, tx drops) are
+   0. */
+static int generate_net_dev(struct procfs_buffer *b)
+{
+    struct netif *list;
+    size_t count, i;
+    int result = netif_snapshot(&list, &count);
+
+    if (result != 0) return result;
+    result = procfs_printf(b,
+        "Inter-|   Receive                                                "
+        "|  Transmit\n"
+        " face |bytes    packets errs drop fifo frame compressed multicast"
+        "|bytes    packets errs drop fifo colls carrier compressed\n");
+    for (i = 0; result == 0 && i != count; ++i) {
+        const struct netif *n = &list[i];
+        result = procfs_printf(b,
+            "%6s:%8llu %7llu %4llu %4llu %4llu %5llu %10llu %9llu "
+            "%8llu %7llu %4llu %4llu %4llu %5llu %7llu %10llu\n",
+            n->name, (unsigned long long)n->rx_bytes,
+            (unsigned long long)n->rx_packets,
+            (unsigned long long)n->rx_errs, (unsigned long long)n->rx_drop,
+            0ull, 0ull, 0ull, (unsigned long long)n->rx_multicast,
+            (unsigned long long)n->tx_bytes,
+            (unsigned long long)n->tx_packets,
+            (unsigned long long)n->tx_errs, 0ull, 0ull,
+            (unsigned long long)n->collisions, 0ull, 0ull);
+    }
+    netif_snapshot_free(list, count);
+    return result;
+}
+
+/* One line per IPv6 address: 32 hex digits, index, prefix length, scope
+   (global 0x00, host 0x10, link 0x20), flags (permanent 0x80), name. */
+static int generate_net_if_inet6(struct procfs_buffer *b)
+{
+    struct netif *list;
+    size_t count, i, k;
+    int result = netif_snapshot(&list, &count);
+
+    if (result != 0) return result;
+    for (i = 0; result == 0 && i != count; ++i) {
+        for (k = 0; result == 0 && k != list[i].addr_count; ++k) {
+            const struct netif_addr *a = &list[i].addrs[k];
+            unsigned scope6 = a->scope == 254 ? 0x10u :
+                a->scope == 253 ? 0x20u : 0u;
+            char hex[33];
+            int j;
+
+            if (a->family != 10) continue;
+            for (j = 0; j != 16; ++j)
+                snprintf(hex + 2 * j, 3, "%02x", a->addr[j]);
+            result = procfs_printf(b, "%s %02x %02x %02x %02x %8s\n", hex,
+                (unsigned)list[i].index, a->prefix, scope6, 0x80u,
+                list[i].name);
+        }
+    }
+    netif_snapshot_free(list, count);
+    return result;
+}
+
 const struct procfs_file procfs_files[] = {
     { "/proc/cpuinfo", generate_cpuinfo, 0, PROCFS_FILE, 0, 0 },
     { "/proc/loadavg", generate_loadavg, 0, PROCFS_FILE, 0, 0 },
@@ -1462,6 +1534,7 @@ const struct procfs_file procfs_files[] = {
         PROCFS_FILE, 0, 0 },
     { "/proc/uptime", generate_uptime, 0, PROCFS_FILE, 0, 0 },
     { "/proc/version", generate_version, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/net", generate_link_net, 0, PROCFS_SYMLINK, 0, 0 },
     { "/proc/self", generate_link_self, 0, PROCFS_SYMLINK, 0, 0 },
     { "/proc/thread-self", generate_link_thread_self, 0,
         PROCFS_SYMLINK, 0, 0 },
@@ -1472,6 +1545,8 @@ const struct procfs_file procfs_files[] = {
     { "/proc/%p/exe", generate_link_exe, 0, PROCFS_SYMLINK, 0, 0 },
     { "/proc/%p/fd/%d", generate_link_fd, 0, PROCFS_SYMLINK, 0, 0 },
     { "/proc/%p/maps", generate_maps, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/%p/net/dev", generate_net_dev, 0, PROCFS_FILE, 0, 0 },
+    { "/proc/%p/net/if_inet6", generate_net_if_inet6, 0, PROCFS_FILE, 0, 0 },
     { "/proc/%p/oom_score_adj", generate_oom_score_adj, 0, PROCFS_FILE, 0644,
         write_oom_score_adj },
     { "/proc/%p/stat", generate_stat_process, 0, PROCFS_FILE, 0, 0 },
