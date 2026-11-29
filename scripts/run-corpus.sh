@@ -9,6 +9,8 @@ set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=corpus
+. "$script_dir/guest-pid-table.sh"
 . "$project_dir/scripts/corpus/lib.sh"
 
 if [ "$corpus_fake" != 1 ] &&
@@ -40,6 +42,7 @@ corpus_interrupt()
     exit 130
 }
 trap 'corpus_interrupt' INT TERM
+trap guest_pid_table_cleanup EXIT
 
 for app in ${1+"$@"}; do
     definition="$corpus_apps_dir/$app.sh"

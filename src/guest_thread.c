@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "guest_pid.h"
 #include "linux_netlink.h"
 
 #include <errno.h>
@@ -76,29 +77,15 @@ struct guest_thread_state {
 
 static pthread_key_t thread_state_key;
 static struct guest_thread_state main_thread;
-static volatile uint32_t next_tid;
 static pthread_mutex_t thread_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct guest_thread_state *thread_registry;
 
 /*
- * Linux reserves the top two bits of a TID stored in a robust futex word.
- * QNX process IDs can use those bits, so they cannot be exposed directly as
- * guest TIDs.  Keep synthetic guest thread IDs in the Linux 30-bit range.
+ * Guest tids come from the device-wide pid table (guest_pid.h), 2..32767
+ * like Linux's (well inside the 30 bits a robust futex word leaves for a
+ * tid).  The main thread's tid is the pid; another thread's is the table
+ * id of (QNX pid, QNX tid), released when the thread ends.
  */
-static int32_t initial_guest_tid(void)
-{
-    uint32_t tid = (uint32_t)getpid() & 0x3fffffffu;
-    return (int32_t)(tid == 0 ? 1 : tid);
-}
-
-static int32_t allocate_guest_tid(void)
-{
-    uint32_t tid;
-    do {
-        tid = __sync_fetch_and_add(&next_tid, 1u) & 0x3fffffffu;
-    } while (tid == 0);
-    return (int32_t)tid;
-}
 
 __asm__(
     ".text\n"
@@ -168,6 +155,8 @@ static void finish_guest_thread(struct guest_thread_state *state)
         }
     }
     pthread_mutex_unlock(&thread_registry_lock);
+    /* Out of the registry, so nothing here names the id any more. */
+    guest_pid_release(state->tid);
     if (clear_child_tid != 0) {
         __sync_lock_test_and_set(clear_child_tid, 0);
         linux_futex_wake(clear_child_tid, INT_MAX, 0xffffffffu);
@@ -200,6 +189,12 @@ static void *guest_thread_start(void *argument)
     }
     while (!state->start) sched_yield();
     __sync_synchronize();
+    if (state->start < 0) {
+        /* The clone failed after all (no tid): never run the guest. */
+        pthread_setspecific(thread_state_key, 0);
+        free(state);
+        return 0;
+    }
     if (state->child_tid != 0)
         __sync_lock_test_and_set(state->child_tid, (uint32_t)state->tid);
     linuxemu_resume_guest(state->registers);
@@ -236,11 +231,10 @@ int guest_thread_initialize(void)
     memset(&main_thread, 0, sizeof(main_thread));
     main_thread.signal_wait_read_fd = -1;
     main_thread.signal_wait_write_fd = -1;
-    main_thread.tid = initial_guest_tid();
+    main_thread.tid = guest_pid_self();
     main_thread.host_thread = pthread_self();
     seed_signal_mask(&main_thread);
     thread_registry = &main_thread;
-    next_tid = (uint32_t)main_thread.tid + 1u;
     error = pthread_setspecific(thread_state_key, &main_thread);
     if (error != 0) { errno = error; return -1; }
     return 0;
@@ -278,8 +272,6 @@ int32_t guest_thread_clone(ucontext_t *context)
     memcpy(state->signal_mask, parent->signal_mask,
         sizeof(state->signal_mask));
     memcpy(state->name, parent->name, sizeof(state->name));
-    state->tid = allocate_guest_tid();
-    tid = state->tid;
     if ((flags & LINUX_CLONE_CHILD_CLEARTID) != 0)
         state->clear_child_tid = child_tid;
     if ((flags & LINUX_CLONE_CHILD_SETTID) != 0)
@@ -297,6 +289,15 @@ int32_t guest_thread_clone(ucontext_t *context)
         free(state);
         return -(int32_t)linux_errno_number(error);
     }
+    /* The id names the QNX thread, which exists only now; the thread waits
+       for start before it reads its tid. */
+    tid = guest_pid_id(getpid(), (int)thread);
+    if (tid < 0) {
+        __sync_synchronize();
+        state->start = -1;            /* it frees state and ends */
+        return tid;                   /* -EAGAIN: the table is full */
+    }
+    state->tid = tid;
     state->host_thread = thread;
     pthread_mutex_lock(&thread_registry_lock);
     state->next = thread_registry;
@@ -312,12 +313,12 @@ int32_t guest_thread_clone(ucontext_t *context)
 int32_t guest_thread_tid(void)
 {
     struct guest_thread_state *state = current_thread();
-    return state == 0 ? initial_guest_tid() : state->tid;
+    return state == 0 ? guest_pid_self() : state->tid;
 }
 
 int32_t guest_thread_main_tid(void)
 {
-    return initial_guest_tid();
+    return guest_pid_self();
 }
 
 int guest_thread_exists(int32_t tid)
@@ -327,6 +328,18 @@ int guest_thread_exists(int32_t tid)
     pthread_mutex_lock(&thread_registry_lock);
     for (state = thread_registry; state != 0 && !found; state = state->next)
         found = state->tid == tid;
+    pthread_mutex_unlock(&thread_registry_lock);
+    return found;
+}
+
+int guest_thread_others(void)
+{
+    struct guest_thread_state *self = current_thread();
+    struct guest_thread_state *state;
+    int found = 0;
+    pthread_mutex_lock(&thread_registry_lock);
+    for (state = thread_registry; state != 0 && !found; state = state->next)
+        found = state != self;
     pthread_mutex_unlock(&thread_registry_lock);
     return found;
 }
@@ -440,13 +453,11 @@ void guest_thread_after_fork(void)
     main_thread.altstack_pointer = altstack_pointer;
     main_thread.altstack_size = altstack_size;
     memcpy(main_thread.name, name, sizeof(main_thread.name));
-    main_thread.tid = initial_guest_tid();
     main_thread.host_thread = pthread_self();
     /* the QNX thread name is per-thread state the fork kept, but re-apply
        it so other readers see this child's comm */
     if (main_thread.name[0] != '\0')
         (void)pthread_setname_np(pthread_self(), main_thread.name);
-    next_tid = (uint32_t)main_thread.tid + 1u;
     thread_registry_lock = fresh_lock;
     thread_registry = &main_thread;
     pthread_setspecific(thread_state_key, &main_thread);
@@ -462,6 +473,13 @@ void guest_thread_after_fork(void)
     linux_resource_after_fork();
     linux_procfs_process_after_fork();
     linux_netlink_after_fork();
+    /* The child's own pid, last: the table's start-time read opens a
+       hidden fd through the transient lock and procfs state reset above.
+       The child finds it by itself, so its getpid() is right even before
+       the parent's fork returns.  A full table: no child, as on Linux (the
+       parent sees EAGAIN and reaps us). */
+    if (guest_pid_after_fork() != 0) _exit(1);
+    main_thread.tid = guest_pid_self();
 }
 
 /* Wakes the thread's interruptible waits (futex semaphore, signal-wait

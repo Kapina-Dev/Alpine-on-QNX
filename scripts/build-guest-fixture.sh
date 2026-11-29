@@ -8,6 +8,8 @@ set -eu
 name=$1
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=build-guest-fixture
+. "$script_dir/guest-pid-table.sh"
 alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
 linuxemu="$project_dir/build/linuxemu"
 gcc="$alpine_root/usr/bin/gcc"
@@ -23,7 +25,8 @@ if [ ! -x "$gcc" ] || [ ! -x "$strip" ]; then
     exit 2
 fi
 cp "$project_dir/guest-tests/$name.c" "$alpine_root$guest_source"
-trap 'rm -f "$alpine_root$guest_source" "$alpine_root$guest_binary"' EXIT
+trap 'rm -f "$alpine_root$guest_source" "$alpine_root$guest_binary"; \
+    guest_pid_table_cleanup' EXIT
 
 attempt=1
 while :; do

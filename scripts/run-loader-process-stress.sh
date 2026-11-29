@@ -3,6 +3,8 @@ set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=loader-process-stress
+. "$script_dir/guest-pid-table.sh"
 alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
 linuxemu="$project_dir/build/linuxemu"
 fixture_dir="$project_dir/guest-tests/fixtures"
@@ -31,7 +33,7 @@ for fixture in stripped-mixed-armhf.so stripped-mixed-armhf.stripped.so \
     cp "$fixture_dir/$fixture" "$alpine_root$stripped_dir/$fixture" || exit 2
 done
 trap 'rm -f "$alpine_root$module" "$alpine_root$thumb_module"; \
-    rm -rf "$alpine_root$stripped_dir"' EXIT
+    rm -rf "$alpine_root$stripped_dir"; guest_pid_table_cleanup' EXIT
 
 echo "=== dlopen executable mapping stress ==="
 "$timeout_command" 30 "$linuxemu" --linuxemu-exec "$alpine_root" / \

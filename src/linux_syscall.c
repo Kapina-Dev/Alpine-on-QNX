@@ -1,6 +1,7 @@
 #include "linuxemu.h"
 #include "linux_diagnostics.h"
 #include "guest_fd.h"
+#include "guest_pid.h"
 #include "linux_netlink.h"
 #include "linux_procfs.h"
 
@@ -351,6 +352,20 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack)
     while (process < 0 && errno == EBADF && ++attempts < FORK_EBADF_RETRIES);
     if (process != 0) guest_fd_transient_exclusive_end();
     if (process < 0) return -(int32_t)linux_errno_number(errno);
+    if (process > 0) {
+        /* The child's guest pid: the child registers itself too
+           (guest_thread_after_fork), and the table gives both one id. */
+        int32_t id = guest_pid_id(process, 0);
+        if (id < 0) {
+            /* A full table: Linux creates no child.  Ours exits on its
+               own if it found no id either; make sure, and reap it. */
+            int status;
+            kill(process, SIGKILL);
+            while (waitpid(process, &status, 0) < 0 && errno == EINTR)
+                ;
+        }
+        return id;
+    }
     if (process == 0) {
         guest_thread_after_fork();
         linux_diag_after_fork();
@@ -360,7 +375,7 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack)
         if (child_stack != 0)
             context->uc_mcontext.cpu.gpr[13] = child_stack;
     }
-    return (int32_t)process;
+    return 0;
 }
 
 int32_t linux_writev_compat(int descriptor, const struct iovec *vectors,
@@ -1379,7 +1394,8 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
     struct rusage usage;
     int host_options = 0;
     int host_status;
-    pid_t result;
+    pid_t result, target = (pid_t)pid;
+    int32_t id = 0;
 
     if ((linux_options &
             ~(LINUX_WNOHANG | LINUX_WUNTRACED | LINUX_WCONTINUED)) != 0)
@@ -1391,10 +1407,31 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
 #else
     if ((linux_options & LINUX_WCONTINUED) != 0) return -EINVAL;
 #endif
-    result = waitpid((pid_t)pid, &host_status, host_options);
+    if (pid > 0) {
+        /* A guest pid: only a process the table knows can be a child. */
+        enum guest_pid_kind kind;
+        int qnx_tid;
+        if (guest_pid_resolve(pid, &target, &qnx_tid, &kind) != 0 ||
+                kind != GUEST_PID_PROCESS)
+            return -ECHILD;
+        id = pid;
+    }
+    /* 0 and -pgrp stay QNX process groups until those are translated. */
+    result = waitpid(target, &host_status, host_options);
     if (result < 0) return -(int32_t)linux_errno_number(errno);
-    if (result != 0 && (WIFEXITED(host_status) || WIFSIGNALED(host_status)))
+    if (result != 0 && id == 0) {
+        /* Reaped already, so its slot may look stale: peek, don't
+           reclaim.  A slot someone reclaimed in between leaves only a
+           fresh id to report (released below with the rest). */
+        id = guest_pid_peek(result, 0);
+        if (id < 0) id = guest_pid_id(result, 0);
+        if (id < 0) id = 0;
+    }
+    if (result != 0 && (WIFEXITED(host_status) || WIFSIGNALED(host_status))) {
         wait_until_reaped(result);
+        /* Gone, as on Linux once wait returns: the id may be reused. */
+        guest_pid_release(id);
+    }
     if (result != 0 && guest_status != 0)
         *guest_status = linux_wait_status(host_status);
     if (result != 0 && guest_usage != 0) {
@@ -1402,7 +1439,7 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
             return -(int32_t)linux_errno_number(errno);
         linux_rusage_store(guest_usage, &usage);
     }
-    return (int32_t)result;
+    return result == 0 ? 0 : id;
 }
 
 static int32_t linux_uname(void *guest_buffer)
@@ -2337,7 +2374,7 @@ void linux_syscall_dispatch(ucontext_t *context)
         result = linux_pipe((void *)context->uc_mcontext.cpu.gpr[0], 0);
         break;
     case LINUX_NR_GETPPID:
-        result = (int32_t)getppid();
+        result = guest_pid_parent();
         break;
     case LINUX_NR_GETPGRP:
         result = (int32_t)getpgrp();
@@ -2656,7 +2693,7 @@ void linux_syscall_dispatch(ucontext_t *context)
         result = linux_poll_syscall(number, context->uc_mcontext.cpu.gpr);
         break;
     case LINUX_NR_GETPID:
-        result = (int32_t)getpid();
+        result = guest_pid_self();
         break;
     case LINUX_NR_GETTID:
         result = guest_thread_tid();

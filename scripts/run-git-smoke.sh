@@ -3,6 +3,8 @@ set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=git-smoke
+. "$script_dir/guest-pid-table.sh"
 alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
 archive_dir=${GIT_APK_ARCHIVE:-"$project_dir/artifacts/git-2.54.0-alpine-3.24-armhf"}
 manifest="$project_dir/docs/git-runtime-apks.sha256"
@@ -30,6 +32,7 @@ cleanup()
     if [ "$installed" -eq 1 ]; then
         run_apk del "$virtual" || status=1
     fi
+    guest_pid_table_cleanup
     rm -rf "$staging" "$alpine_root/tmp/linuxemu-git-smoke"
     rm -f "$alpine_root$guest_test"
     if [ "$resolver_existed" -eq 1 ]; then

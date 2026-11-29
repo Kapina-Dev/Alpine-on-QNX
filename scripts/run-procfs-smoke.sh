@@ -15,6 +15,8 @@ set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=procfs-smoke
+. "$script_dir/guest-pid-table.sh"
 alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
 linuxemu=${LINUXEMU:-"$project_dir/build/linuxemu"}
 failures=0
@@ -159,6 +161,7 @@ on_exit()
     status=$?
     trap - EXIT HUP INT TERM
     remove_python
+    guest_pid_table_cleanup
     if [ "$pinned_restore_failed" -eq 1 ] && [ "$status" -eq 0 ]; then
         status=1
     fi

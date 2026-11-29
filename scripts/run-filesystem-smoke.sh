@@ -3,6 +3,8 @@ set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=filesystem-smoke
+. "$script_dir/guest-pid-table.sh"
 alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
 linuxemu="$project_dir/build/linuxemu"
 busybox="$alpine_root/bin/busybox"
@@ -20,6 +22,7 @@ cleanup()
 {
     rm -f "$absolute_link" "$relative_link" "$escape_link" \
         "$redirect_file" "$host_secret"
+    guest_pid_table_cleanup
 }
 trap cleanup 0 1 2 15
 

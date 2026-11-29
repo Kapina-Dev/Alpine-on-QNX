@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "guest_pid.h"
 #include "linux_procfs.h"
 #include "linux_procfs_process.h"
 
@@ -119,11 +120,11 @@ int procfs_fd_number(void)
     return current.fd;
 }
 
-/* The pid /proc shows for the caller: the number getpid gives guests.
-   Phase 6 pid virtualisation changes it here only. */
+/* The pid /proc shows for the caller: the number getpid gives guests,
+   its guest pid (guest_pid.h). */
 int32_t procfs_self_pid(void)
 {
-    return (int32_t)getpid();
+    return guest_pid_self();
 }
 
 int procfs_is_other(void)

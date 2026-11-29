@@ -33,6 +33,11 @@ int32_t guest_pid_lookup(pid_t qnx_pid, int qnx_tid);
 int guest_pid_resolve(int32_t id, pid_t *qnx_pid, int *qnx_tid,
                       enum guest_pid_kind *kind);
 
+/* Like lookup, but never reclaims a slot whose subject is gone: the id
+   of a child waitpid has just reaped (kill may already say ESRCH), or
+   -ESRCH. */
+int32_t guest_pid_peek(pid_t qnx_pid, int qnx_tid);
+
 /* Free an id now (thread exit, child reaped).  Idempotent. */
 void guest_pid_release(int32_t id);
 
@@ -48,5 +53,28 @@ int32_t guest_pid_exec_adopt(int32_t id, pid_t qnx_pid);
    process, or gone).  The core passes procfs_process_start_time; without
    a callback only kill(pid, 0) liveness applies. */
 void guest_pid_set_identity(uint64_t (*identity)(pid_t));
+
+/*
+ * The calling process's own ids (Phase 6 part 1, Task 3).
+ *
+ * guest_pid_start runs once at core start-up, while the image is still
+ * single-threaded (before any guest or helper thread): it maps the table
+ * and, given the id an execve carried (LINUXEMU_GUEST_PID, 0 if none),
+ * adopts that slot; otherwise, or if the slot isn't this process's, it
+ * gets the process's own id.  threaded: the old image had other threads
+ * that may have died mid-claim, so the adoption sweeps (exec_adopt).
+ * guest_pid_after_fork does the same in a fork child (single-threaded
+ * too) and remembers the parent's id.  Both: 0 / -errno (-EAGAIN when the
+ * table is full).
+ */
+int guest_pid_start(int32_t carried, int threaded);
+int guest_pid_after_fork(void);
+
+/* The cached own pid (no table access; the main thread's tid too). */
+int32_t guest_pid_self(void);
+
+/* The parent's id: QNX getppid() translated, 1 for an orphan (reparented
+   to QNX pid 1) or if the table is full.  A native parent gets an id. */
+int32_t guest_pid_parent(void);
 
 #endif

@@ -29,6 +29,8 @@ set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=htop-gate
+. "$script_dir/guest-pid-table.sh"
 rootfs=${LINUXEMU_ROOTFS:-/accounts/1000/shared/misc/linuxemu/rootfs}
 core=${LINUXEMU:-"$project_dir/build/linuxemu"}
 self_probe="$project_dir/build/native-probes/phase5-self-probe"
@@ -176,6 +178,7 @@ on_exit()
         status=1
     fi
     rm -rf "$scratch"
+    guest_pid_table_cleanup
     exit "$status"
 }
 trap on_exit EXIT

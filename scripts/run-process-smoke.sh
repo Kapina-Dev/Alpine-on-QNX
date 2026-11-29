@@ -3,6 +3,8 @@ set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=process-smoke
+. "$script_dir/guest-pid-table.sh"
 alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
 linuxemu="$project_dir/build/linuxemu"
 busybox="$alpine_root/bin/busybox"
@@ -21,7 +23,8 @@ printf '%s\n' '#!/bin/sh' 'echo phase6_shebang_ok' >"$host_shebang"
 chmod 755 "$host_shebang"
 # The native pid-table test makes its own tables under this prefix.
 pid_table_prefix=/linuxemu-pids-test-process-smoke-$$
-trap 'rm -f "$host_shebang" /dev/shmem$pid_table_prefix-*' EXIT HUP INT TERM
+trap 'rm -f "$host_shebang" /dev/shmem$pid_table_prefix-*; \
+    guest_pid_table_cleanup' EXIT HUP INT TERM
 
 run_shell()
 {
@@ -97,6 +100,26 @@ run_rootfs_fixture fd-exec-carry
 run_rootfs_fixture fd-stress
 run_rootfs_fixture dup3-race
 run_rootfs_fixture prctl-exec
+
+# Guest pids from the device-wide table (Phase 6 part 1).  Check 15 has a
+# host side: the guest's /dev/shmem is inside the rootfs, so only here can
+# we see that the user's real table was left alone, even by the image that
+# "env -i" started with an empty environment.
+real_pid_table=/dev/shmem/linuxemu-pids-$(id -u)-v1
+pid_table_state()
+{
+    if [ -e "$real_pid_table" ]; then ls -ln "$real_pid_table"
+    else echo absent; fi
+}
+real_table_before=$(pid_table_state)
+run_rootfs_fixture pid-virtual
+real_table_after=$(pid_table_state)
+if [ "$real_table_before" != "$real_table_after" ]; then
+    echo "pid-virtual: the real pid table changed:" >&2
+    echo "  before: $real_table_before" >&2
+    echo "  after:  $real_table_after" >&2
+    failures=$((failures + 1))
+fi
 
 # pipe2, dup3 and accept4 flag cases.  pipe2(O_DIRECT) must also leave a
 # pipe2-packet line in the diagnostics report.

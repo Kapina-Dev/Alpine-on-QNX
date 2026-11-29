@@ -410,8 +410,10 @@ static long now_ms(void)
 }
 
 /* Scan the key's window for its LIVE/EXEC id, clearing garbage and
-   reclaiming stale slots on the way.  With create, wait (bounded) for a
-   rival's PENDING entry of the key, then kill it.  The id, or -ESRCH. */
+   reclaiming stale slots on the way.  With create (1), wait (bounded) for
+   a rival's PENDING entry of the key, then kill it.  With FIND_PEEK, take
+   a LIVE/EXEC slot as it is (no reclaim).  The id, or -ESRCH. */
+#define FIND_PEEK (-1)
 static int32_t find(pid_t pid, int tid, uint64_t now, int create)
 {
     uint32_t window = window_of(pid, tid);
@@ -434,12 +436,12 @@ static int32_t find(pid_t pid, int tid, uint64_t now, int create)
             }
             if (s.pid != pid || s.tid != tid) continue;
             if (ctl_state(s.ctl) == ST_PENDING) {
-                if (!create) continue;
+                if (create <= 0) continue;
                 if (expired || !alive(s.claimant)) begin_free(id, &s);
                 else pending = 1;
                 continue;
             }
-            if (reclaim(id, &s, now)) continue;
+            if (create != FIND_PEEK && reclaim(id, &s, now)) continue;
             return id;
         }
         if (!pending) return -ESRCH;
@@ -569,6 +571,14 @@ int32_t guest_pid_lookup(pid_t qnx_pid, int qnx_tid)
     return find(qnx_pid, qnx_tid, IDENTITY_UNREAD, 0);
 }
 
+int32_t guest_pid_peek(pid_t qnx_pid, int qnx_tid)
+{
+    if (!valid_key(qnx_pid, qnx_tid)) return -ESRCH;
+    if (qnx_pid == 1 && qnx_tid == 0) return 1;
+    if (guest_pid_open() != 0) return -ESRCH;
+    return find(qnx_pid, qnx_tid, IDENTITY_UNREAD, FIND_PEEK);
+}
+
 static int valid_id(int32_t id)
 {
     return id >= 2 && id < GUEST_PID_MAX;
@@ -663,7 +673,7 @@ static void sweep_own_claims(pid_t me)
     }
 }
 
-int32_t guest_pid_exec_adopt(int32_t id, pid_t qnx_pid)
+static int32_t exec_adopt(int32_t id, pid_t qnx_pid, int sweep)
 {
     struct slot *slot;
     struct snap s;
@@ -671,7 +681,7 @@ int32_t guest_pid_exec_adopt(int32_t id, pid_t qnx_pid)
     uint64_t now;
     if (!valid_id(id) || guest_pid_open() != 0) return -ESRCH;
     if (qnx_pid != getpid()) return -ESRCH;     /* own slot only */
-    sweep_own_claims(qnx_pid);
+    if (sweep) sweep_own_claims(qnx_pid);
     slot = &table->slots[id];
     read_slot(id, &s);
     if (ctl_state(s.ctl) != ST_LIVE && ctl_state(s.ctl) != ST_EXEC)
@@ -689,4 +699,66 @@ int32_t guest_pid_exec_adopt(int32_t id, pid_t qnx_pid)
             make_ctl(ST_LIVE, new_seq())) != exec)
         return -ESRCH;
     return id;
+}
+
+int32_t guest_pid_exec_adopt(int32_t id, pid_t qnx_pid)
+{
+    return exec_adopt(id, qnx_pid, 1);
+}
+
+/* ---- the calling process's own ids ----
+ *
+ * Written only while the process is single-threaded (core start-up, a
+ * fork child before it returns to the guest), read freely afterwards. */
+
+static int32_t self_id;
+static pid_t parent_qnx;
+static int32_t parent_id;
+
+int guest_pid_start(int32_t carried, int threaded)
+{
+    pid_t me = getpid();
+    int32_t id = -ESRCH;
+    int error = guest_pid_open();
+    if (error != 0) return error;
+    /* Adopting also sweeps claims the old image's other threads may have
+       left half-done.  Without other threads there are none, and the
+       sweep (a pass over every slot, a megabyte of fresh mapping to fault
+       in) would be most of an execve's table cost. */
+    if (carried > 0) id = exec_adopt(carried, me, threaded);
+    if (id < 0) id = guest_pid_id(me, 0);
+    if (id < 0) return (int)id;
+    self_id = id;
+    parent_qnx = 0;
+    parent_id = 0;
+    return 0;
+}
+
+int guest_pid_after_fork(void)
+{
+    int32_t parent = self_id;
+    int32_t id = guest_pid_id(getpid(), 0);
+    if (id < 0) return (int)id;
+    self_id = id;
+    parent_id = parent;
+    parent_qnx = getppid();          /* 1 already if the parent has gone */
+    return 0;
+}
+
+int32_t guest_pid_self(void)
+{
+    return self_id;
+}
+
+int32_t guest_pid_parent(void)
+{
+    pid_t qnx = getppid();
+    int32_t id;
+    if (qnx <= 1) return 1;
+    /* Still the parent we forked from: a pid isn't reused while its
+       child lives (the child is reparented to 1 first). */
+    if (qnx == parent_qnx && parent_id > 0) return parent_id;
+    id = guest_pid_lookup(qnx, 0);
+    if (id < 0) id = guest_pid_id(qnx, 0);
+    return id > 0 ? id : 1;
 }

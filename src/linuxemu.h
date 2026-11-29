@@ -216,6 +216,9 @@ const char *guest_path_root(void);
 const char *guest_path_cwd(void);
 
 int guest_process_initialize(const char *emulator);
+/* The guest pid (guest_pid.h) at start-up, before any thread exists:
+   0, or -1 with errno. */
+int guest_process_pid_initialize(void);
 uint32_t guest_process_personality(uint32_t persona);
 int guest_process_no_new_privs(void);
 void guest_process_set_no_new_privs(void);
@@ -396,10 +399,12 @@ void linux_futex_after_fork(void);
 int guest_thread_initialize(void);
 int32_t guest_thread_clone(ucontext_t *context);
 int32_t guest_thread_tid(void);
-/* The main thread's guest tid (pid & 0x3fffffff, or 1). */
+/* The main thread's guest tid: the guest pid. */
 int32_t guest_thread_main_tid(void);
 /* 1 when tid is one of this process's live guest threads. */
 int guest_thread_exists(int32_t tid);
+/* 1 when a guest thread other than the caller is live. */
+int guest_thread_others(void);
 /* Calls visit for each live guest thread, oldest first, with a copy of its
    tid, name (15 characters at most) and host thread.  The registry lock is
    held only while copying, so visit may take any lock.  A thread that

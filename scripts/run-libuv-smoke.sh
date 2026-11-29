@@ -24,6 +24,8 @@ set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=libuv-smoke
+. "$script_dir/guest-pid-table.sh"
 alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
 linuxemu=${LINUXEMU:-"$project_dir/build/linuxemu"}
 libuv_dir=${LIBUV_BUILD_DIR:-"$project_dir/build/libuv"}
@@ -55,7 +57,7 @@ rm -rf "$output_dir" "$host_dir"
 mkdir -p "$output_dir" "$host_dir/test" || exit 2
 cp "$libuv_dir/uv_run_tests" "$host_dir/uv_run_tests" &&
     cp -R "$libuv_dir/fixtures" "$host_dir/test/fixtures" || exit 2
-trap 'rm -rf "$host_dir"' EXIT
+trap 'rm -rf "$host_dir"; guest_pid_table_cleanup' EXIT
 trap 'exit 130' HUP INT TERM
 
 # timed <seconds> <command> [args...]: like corpus_timeout, but a run that

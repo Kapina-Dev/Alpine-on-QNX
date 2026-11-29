@@ -21,6 +21,10 @@ set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=android-gate
+. "$script_dir/guest-pid-table.sh"
+trap guest_pid_table_cleanup EXIT
+trap 'exit 130' HUP INT TERM
 linuxemu=${LINUXEMU:-"$project_dir/build/linuxemu"}
 tarball=${ANDROID_GATE_TAR:-"$project_dir/build/android-gate.tar"}
 root="$project_dir/build/android-gate-rootfs"

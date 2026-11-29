@@ -1,5 +1,7 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "guest_pid.h"
+#include "linux_procfs_process.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -14,7 +16,7 @@
 
 static char emulator_path[PATH_MAX];
 static char *host_arguments[MAX_EXEC_VECTOR + 6];
-static char *host_environment[MAX_EXEC_VECTOR + 14];
+static char *host_environment[MAX_EXEC_VECTOR + 16];
 /* Fd records carried into the new image (guest_fd_exec_records). */
 static char fd_records_variable[32768];
 static char personality_variable[48];
@@ -26,6 +28,9 @@ static char pending_variable[80];
 static char exec_close_variable[32 + GUEST_EXEC_CLOSE_MAX * 5];
 static char diagnostics_variable[PATH_MAX + 32];
 static char executable_variable[PATH_MAX + 32];
+/* The guest pid and the pid table's name, carried into the new image. */
+static char pid_variable[48];
+static char pid_table_variable[PATH_MAX + 32];
 static char guest_executable_path[PATH_MAX];
 static char guest_image_path[PATH_MAX];
 static uint32_t guest_personality;
@@ -78,6 +83,68 @@ int guest_process_initialize(const char *emulator)
         long parsed = strtol(value, &end, 10);
         if (*end == '\0' && parsed >= -1000 && parsed <= 1000)
             guest_oom_adj = (int)parsed;
+    }
+    return 0;
+}
+
+/* The identity the pid table tells a reused QNX pid by: the process's
+   start time.  Our own changes only at execve, which starts a fresh image
+   (and fresh statics), so it is read once per process.  The cache is
+   keyed by pid and written start first, so a fork child never takes its
+   parent's value for its own; racing writers write the same value. */
+static volatile pid_t identity_pid;
+static volatile uint64_t identity_start;
+
+static uint64_t pid_identity(pid_t pid)
+{
+    uint64_t start;
+    int self = pid == getpid();
+    if (self && identity_pid == pid) {
+        __sync_synchronize();
+        return identity_start;
+    }
+    /* Its own scope: a hidden fd, closed again unless an outer procfs
+       scope holds the cache. */
+    procfs_scope_enter();
+    start = procfs_process_start_time((int32_t)pid);
+    procfs_scope_leave();
+    if (self && start != 0) {
+        identity_start = start;
+        __sync_synchronize();
+        identity_pid = pid;
+    }
+    return start;
+}
+
+/* The guest pid, at start-up: adopt the slot an execve carried in
+   LINUXEMU_GUEST_PID, else get this process's id.  It must run while the
+   image is single-threaded, before any guest or helper thread exists
+   (guest_pid_exec_adopt sweeps the old image's half-done claims).  The
+   variable stays set until the image has loaded: a load retry re-execs
+   with it.  A guest can't plant one: the exec path drops every
+   LINUXEMU_GUEST_ variable from the guest's environment, and adopting a
+   slot that isn't this QNX process's fails. */
+int guest_process_pid_initialize(void)
+{
+    const char *value = getenv("LINUXEMU_GUEST_PID");
+    int32_t carried = 0;
+    int threaded = 0, error;
+    guest_pid_set_identity(pid_identity);
+    if (value != 0 && value[0] != '\0') {
+        /* "<id>", or "<id>+" when the old image had other threads. */
+        char *end;
+        long parsed = strtol(value, &end, 10);
+        if (*end == '+') {
+            threaded = 1;
+            ++end;
+        }
+        if (*end == '\0' && parsed > 1 && parsed < GUEST_PID_MAX)
+            carried = (int32_t)parsed;
+    }
+    error = guest_pid_start(carried, threaded);
+    if (error != 0) {
+        errno = -error;
+        return -1;
     }
     return 0;
 }
@@ -162,15 +229,21 @@ int guest_process_retry_load(char *const arguments[])
     char retry_value[16];
     char *end = 0;
     unsigned long attempt = value == 0 ? 0 : strtoul(value, &end, 10);
-    int saved_errno;
+    int saved_errno, marked;
     if ((value != 0 && (end == value || *end != '\0')) || attempt >= 31) {
         errno = EEXIST;
         return -1;
     }
     snprintf(retry_value, sizeof(retry_value), "%lu", attempt + 1);
     if (setenv("LINUXEMU_LOAD_RETRY", retry_value, 1) != 0) return -1;
+    /* The retry is an execve too: the pid goes with it, re-stamped. */
+    snprintf(pid_variable, sizeof(pid_variable), "%d",
+        (int)guest_pid_self());
+    if (setenv("LINUXEMU_GUEST_PID", pid_variable, 1) != 0) return -1;
+    marked = guest_pid_exec_begin(guest_pid_self()) == 0;
     execve(emulator_path, arguments, environ);
     saved_errno = errno;
+    if (marked) guest_pid_exec_abort(guest_pid_self());
     unsetenv("LINUXEMU_LOAD_RETRY");
     errno = saved_errno;
     return -1;
@@ -229,12 +302,16 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
     size_t environment_count = 0;
     size_t i;
     size_t host_index;
-    int shebang;
+    int shebang, pid_marked;
     sigset_t trap_signals;
     sigset_t old_mask;
 
+    /* Linux takes a NULL envp as an empty one (musl's clearenv leaves
+       environ NULL, so "env -i prog" passes it). */
+    static char *const no_environment[] = { 0 };
+    if (guest_envp == 0) guest_envp = no_environment;
     if (host_executable == 0 || guest_executable == 0 || guest_argv == 0 ||
-        guest_argv[0] == 0 || guest_envp == 0 || root[0] == '\0') {
+        guest_argv[0] == 0 || root[0] == '\0') {
         errno = EINVAL;
         return -1;
     }
@@ -304,6 +381,19 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
     snprintf(executable_variable, sizeof(executable_variable),
         "LINUXEMU_GUEST_EXE=%s", guest_executable);
     host_environment[environment_count++] = executable_variable;
+    /* Linux keeps the pid across execve: the new image adopts our slot.
+       Both are the core's own values; the guest's were dropped above. */
+    snprintf(pid_variable, sizeof(pid_variable), "LINUXEMU_GUEST_PID=%d%s",
+        (int)guest_pid_self(), guest_thread_others() ? "+" : "");
+    host_environment[environment_count++] = pid_variable;
+    {
+        const char *table = getenv("LINUXEMU_GUEST_PID_TABLE");
+        if (table != 0 && table[0] != '\0') {
+            snprintf(pid_table_variable, sizeof(pid_table_variable),
+                "LINUXEMU_GUEST_PID_TABLE=%s", table);
+            host_environment[environment_count++] = pid_table_variable;
+        }
+    }
     /* Records that do not fit are dropped: the fds still survive exec,
        they just start native in the new image. */
     if (guest_fd_exec_records(fd_records_variable,
@@ -346,9 +436,13 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
         host_environment[environment_count++] = exec_close_variable;
         host_environment[environment_count] = 0;
     }
+    /* Marked, our slot is never judged by the start time the execve is
+       about to change; the new image re-stamps it (guest_pid_exec_adopt). */
+    pid_marked = guest_pid_exec_begin(guest_pid_self()) == 0;
     execve(emulator_path, host_arguments, host_environment);
     {
         int saved_errno = errno;
+        if (pid_marked) guest_pid_exec_abort(guest_pid_self());
         guest_fd_exec_defer_undo();
         sigprocmask(SIG_SETMASK, &old_mask, 0);
         errno = saved_errno;

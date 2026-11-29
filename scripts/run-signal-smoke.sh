@@ -3,6 +3,10 @@ set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=signal-smoke
+. "$script_dir/guest-pid-table.sh"
+trap guest_pid_table_cleanup EXIT
+trap 'exit 130' HUP INT TERM
 linuxemu="$project_dir/build/linuxemu"
 guest="$project_dir/build/guest-tests/signal-frame-syscalls"
 queue_guest="$project_dir/build/guest-tests/signal-queue-wait-syscalls"

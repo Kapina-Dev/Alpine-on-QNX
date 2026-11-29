@@ -3,6 +3,8 @@ set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=network-smoke
+. "$script_dir/guest-pid-table.sh"
 alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
 linuxemu="$project_dir/build/linuxemu"
 busybox="$alpine_root/bin/busybox"
@@ -24,7 +26,7 @@ stop_server()
         server_pid=
     fi
 }
-trap stop_server EXIT HUP INT TERM
+trap 'stop_server; guest_pid_table_cleanup' EXIT HUP INT TERM
 
 run_http()
 {

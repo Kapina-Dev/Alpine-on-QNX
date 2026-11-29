@@ -8,6 +8,10 @@ set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=jit-smoke
+. "$script_dir/guest-pid-table.sh"
+trap guest_pid_table_cleanup EXIT
+trap 'exit 130' HUP INT TERM
 out="$project_dir/build/jit-smoke"
 failures=0
 

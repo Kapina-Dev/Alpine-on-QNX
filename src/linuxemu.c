@@ -70,6 +70,14 @@ int main(int argc, char **argv)
         perror("linuxemu executable");
         return 1;
     }
+    /* First thing after reading the carried state, while this image is
+       single-threaded: no guest thread, and no helper thread (signalfd
+       collector, timerfd manager, which guest_fd_restore_records below can
+       start), exists before the pid slot is adopted. */
+    if (guest_process_pid_initialize() != 0) {
+        perror("linuxemu pid table");
+        return 1;
+    }
     if (root != 0 && (guest_path_initialize(root) != 0 ||
             (initial_cwd != 0 && guest_path_chdir(initial_cwd) != 0))) {
         perror("linuxemu rootfs");
@@ -122,6 +130,7 @@ int main(int argc, char **argv)
     /* Kept until the load succeeded: a load retry re-execs, which drops
        the re-raised signals again. */
     unsetenv("LINUXEMU_GUEST_PENDING");
+    unsetenv("LINUXEMU_GUEST_PID");
     /* The old image's close-on-exec fds, kept open until now so that its
        peers see them close only once a signal reaches this image. */
     guest_fd_exec_close_deferred(getenv("LINUXEMU_GUEST_EXEC_CLOSE"));
