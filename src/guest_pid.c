@@ -73,6 +73,11 @@
  *   exec_adopt  (LIVE(s) -> EXEC(s) if unmarked), write start time,
  *               EXEC(s) -> LIVE(s2) with a new seq, so a reclaimer that
  *               judged the slot by the old start time fails its CAS.
+ *               First it frees claims the old image's threads left under
+ *               our pid (CLAIMING(me) -> FREE, PENDING with claimant me
+ *               via free): the claimant pid lives on, so nobody else
+ *               would.  begin/abort/adopt act on the caller's own process
+ *               slot only.
  *
  * HALF-FINISHED WORK AND RECOVERY
  *
@@ -304,14 +309,17 @@ static uint64_t identity_of(pid_t pid)
 }
 
 /* A LIVE or EXEC slot whose subject is gone, or (LIVE) whose pid now has
-   another start time.  now: the subject's current start time if the
-   caller has it, else IDENTITY_UNREAD. */
+   another start time.  now: the subject's start time if the caller read
+   it, else IDENTITY_UNREAD.  A cached value is only a shortcut for the
+   match: it may predate the snapshot (the subject exec'd and adopted the
+   slot since), so a mismatch is decided on a fresh read. */
 #define IDENTITY_UNREAD (~(uint64_t)0)
 static int stale(const struct snap *s, uint64_t now)
 {
     if (!alive(s->pid)) return 1;
     if (ctl_state(s->ctl) != ST_LIVE || s->start == 0) return 0;
-    if (now == IDENTITY_UNREAD) now = identity_of(s->pid);
+    if (now == s->start) return 0;
+    now = identity_of(s->pid);
     return now != 0 && now != s->start;
 }
 
@@ -535,6 +543,7 @@ int32_t guest_pid_id(pid_t qnx_pid, int qnx_tid)
         if (id < 0) return id;
         slot = &table->slots[id];
         inc = new_seq();
+        now = identity_of(qnx_pid);       /* fresh: what the slot stores */
         slot->pid = qnx_pid;
         slot->tid = qnx_tid;
         slot->claimant = me;
@@ -610,10 +619,11 @@ int guest_pid_exec_begin(int32_t id)
     if (guest_pid_open() != 0) return -ESRCH;
     for (;;) {
         read_slot(id, &s);
-        if (ctl_state(s.ctl) == ST_EXEC) return s.tid == 0 ? 0 : -EINVAL;
-        if (ctl_state(s.ctl) != ST_LIVE) return -ESRCH;
+        if (ctl_state(s.ctl) != ST_LIVE && ctl_state(s.ctl) != ST_EXEC)
+            return -ESRCH;
         if (s.tid != 0) return -EINVAL;
         if (s.pid != getpid()) return -ESRCH;
+        if (ctl_state(s.ctl) == ST_EXEC) return 0;
         if (__sync_val_compare_and_swap(&table->slots[id].ctl, s.ctl,
                 make_ctl(ST_EXEC, s.ctl)) == s.ctl)
             return 0;
@@ -625,9 +635,32 @@ void guest_pid_exec_abort(int32_t id)
     struct snap s;
     if (!valid_id(id) || guest_pid_open() != 0) return;
     read_slot(id, &s);
-    if (ctl_state(s.ctl) == ST_EXEC)
+    if (ctl_state(s.ctl) == ST_EXEC && s.tid == 0 && s.pid == getpid())
         __sync_val_compare_and_swap(&table->slots[id].ctl, s.ctl,
             make_ctl(ST_LIVE, s.ctl));
+}
+
+/* The new image after execve is single-threaded: claims that the old
+   image's other threads left half-done under our pid (CLAIMING(me), or
+   PENDING with claimant me) can never finish, and nobody else reclaims
+   them while we live.  Free them: one pass over the control words,
+   snapshots only for PENDING slots. */
+static void sweep_own_claims(pid_t me)
+{
+    uint32_t claiming = CTL_CLAIMING | (uint32_t)me;
+    int32_t id;
+    for (id = 2; id < GUEST_PID_MAX; ++id) {
+        volatile uint32_t *ctl = &table->slots[id].ctl;
+        uint32_t c = *ctl;
+        struct snap s;
+        if (c == claiming) {
+            __sync_val_compare_and_swap(ctl, claiming, 0u);
+        } else if (ctl_state(c) == ST_PENDING) {
+            read_slot(id, &s);
+            if (ctl_state(s.ctl) == ST_PENDING && s.claimant == me)
+                begin_free(id, &s);
+        }
+    }
 }
 
 int32_t guest_pid_exec_adopt(int32_t id, pid_t qnx_pid)
@@ -637,6 +670,8 @@ int32_t guest_pid_exec_adopt(int32_t id, pid_t qnx_pid)
     uint32_t exec;
     uint64_t now;
     if (!valid_id(id) || guest_pid_open() != 0) return -ESRCH;
+    if (qnx_pid != getpid()) return -ESRCH;     /* own slot only */
+    sweep_own_claims(qnx_pid);
     slot = &table->slots[id];
     read_slot(id, &s);
     if (ctl_state(s.ctl) != ST_LIVE && ctl_state(s.ctl) != ST_EXEC)

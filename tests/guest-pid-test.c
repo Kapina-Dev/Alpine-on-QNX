@@ -19,6 +19,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -57,9 +58,69 @@ struct shared {
 };
 static struct shared *shared;
 
+/* alarm() is not inherited across fork: every helper sets its own, so a
+   case that times out leaves no spinning orphans. */
+static pid_t fork_child(void)
+{
+    pid_t pid = fork();
+    if (pid == 0) alarm(20);
+    return pid;
+}
+
+/* exec-race: on its first call, fake_identity runs this exec of the
+   owner (begin, start time moves, adopt) before answering. */
+static int32_t exec_race_id;
+static uint64_t exec_race_pre, exec_race_post;
+static void set_start(pid_t pid, uint64_t start);
+
+/* exec-sweep: the callback parks two threads for good mid-claim, as
+   execve stops a process's other threads.  Parking inside the callback,
+   not by an async signal, keeps them out of libc: a thread frozen at a
+   random point can hold a libc mutex the rest of the process then needs
+   (seen on QNX).  guest_pid_id calls the identity once on entry, once
+   after claiming its slot (CLAIMING), and in settle when it judges a
+   rival LIVE slot against a different start time (PENDING). */
+#define PARK_CLAIMING_TID 7001
+#define PARK_PENDING_TID 7002
+static int park_on, park_inner, park_calls_claiming, park_calls_pending;
+static pthread_t park_claiming, park_pending;
+static volatile int parked;
+
+static void park(void)
+{
+    __sync_add_and_fetch(&parked, 1);
+    for (;;) pause();
+}
+
 static uint64_t fake_identity(pid_t pid)
 {
     int i;
+    if (park_on && !park_inner) {
+        if (pthread_equal(pthread_self(), park_claiming)) {
+            if (++park_calls_claiming == 2) park();    /* slot CLAIMING */
+            return FAKE_START + 1;
+        }
+        if (pthread_equal(pthread_self(), park_pending)) {
+            if (++park_calls_pending == 2) {
+                /* Before our slot is published, make a LIVE rival of the
+                   same key with another start time: settle will ask. */
+                park_inner = 1;
+                if (guest_pid_id(getpid(), PARK_PENDING_TID) <= 0) _exit(7);
+                park_inner = 0;
+            } else if (park_calls_pending == 3) {
+                park();                                /* slot PENDING */
+            }
+            return FAKE_START + 1;
+        }
+    }
+    if (exec_race_id != 0) {
+        int32_t id = exec_race_id;
+        exec_race_id = 0;
+        if (guest_pid_exec_begin(id) != 0) _exit(8);
+        set_start(getpid(), exec_race_post);
+        if (guest_pid_exec_adopt(id, getpid()) != id) _exit(9);
+        return exec_race_pre;            /* read "before" the exec */
+    }
     for (i = 0; i < 16; ++i)
         if (shared->override_pid[i] == pid) return shared->override_start[i];
     return FAKE_START;
@@ -192,7 +253,7 @@ static void case_race(void)
     shared->go = 0;
     shared->ready = 0;
     for (c = 0; c < 4; ++c) {
-        kids[c] = fork();
+        kids[c] = fork_child();
         CHECK(1, kids[c] >= 0);
         if (kids[c] == 0) {
             __sync_add_and_fetch(&shared->ready, 1);
@@ -228,7 +289,7 @@ static void case_claim_crash(void)
     enum guest_pid_kind kind;
     srand((unsigned)self);
     for (round = 0; round < 100; ++round) {
-        kid = fork();
+        kid = fork_child();
         CHECK(1, kid >= 0);
         if (kid == 0) {
             int t = 1 + (round * 37) % 300;
@@ -325,11 +386,16 @@ static void case_exec_restamp(void)
     CHECK(2, guest_pid_exec_begin(id) == 0);
     set_start(self, 200);                      /* execve moved start_time */
     /* Another process neither re-keys nor sweeps away the marked slot. */
-    helper = fork();
+    helper = fork_child();
     CHECK(3, helper >= 0);
     if (helper == 0) {
         static int32_t ids[IDS];
         int n, i;
+        /* Not its slot: begin and adopt refuse, abort leaves the mark (a
+           cleared mark would let the start-time mismatch reclaim it). */
+        CHECK(30, guest_pid_exec_begin(id) == -ESRCH);
+        CHECK(31, guest_pid_exec_adopt(id, self) == -ESRCH);
+        guest_pid_exec_abort(id);
         CHECK(4, guest_pid_id(self, 0) == id);
         CHECK(5, guest_pid_lookup(self, 0) == id);
         n = fill(getpid(), 1, ids);
@@ -340,7 +406,10 @@ static void case_exec_restamp(void)
     }
     CHECK(8, reap(helper) == 0);
     CHECK(9, guest_pid_exec_adopt(id, self) == id);
-    CHECK(10, guest_pid_id(self, 0) == id);   /* new start time stored */
+    /* lookup never creates: it finds id only if adopt stored the new
+       start time (200), else the mismatch reclaims it. */
+    CHECK(29, guest_pid_lookup(self, 0) == id);
+    CHECK(10, guest_pid_id(self, 0) == id);
     /* The helper's sweeps brought the cyclic cursor a full lap round to
        id; step it on so that a reclaim shows as a new id. */
     CHECK(28, guest_pid_id(self, 50) > 0);
@@ -359,7 +428,7 @@ static void case_exec_restamp(void)
     CHECK(18, guest_pid_exec_begin(guest_pid_id(self, 9)) == -EINVAL);
     /* A marked slot whose owner is SIGKILLed is reclaimed. */
     CHECK(19, pipe(fds) == 0);
-    marked = fork();
+    marked = fork_child();
     CHECK(20, marked >= 0);
     if (marked == 0) {
         int32_t mine = guest_pid_id(getpid(), 0);
@@ -379,6 +448,87 @@ static void case_exec_restamp(void)
     close(fds[1]);
 }
 
+/* A get-or-create that read the start time before the owner exec'd and
+   adopted the slot must not reclaim it on that stale reading. */
+static void case_exec_race(void)
+{
+    pid_t self = getpid(), qp;
+    int qt;
+    enum guest_pid_kind kind;
+    int32_t id;
+    set_start(self, 500);
+    id = guest_pid_id(self, 0);
+    CHECK(1, id > 0);
+    exec_race_pre = 500;
+    exec_race_post = 600;
+    exec_race_id = id;              /* fires on guest_pid_id's first read */
+    CHECK(2, guest_pid_id(self, 0) == id);
+    CHECK(3, exec_race_id == 0);
+    CHECK(4, guest_pid_lookup(self, 0) == id);
+    CHECK(5, guest_pid_resolve(id, &qp, &qt, &kind) == 0 && qp == self
+        && qt == 0);
+}
+
+/* exec-sweep: threads looping get-or-create/release, each frozen at a
+   random point by a signal whose handler never returns (as execve stops
+   them), leaving claims half-done under our own, still live, pid. */
+static void *claim_thread(void *arg)
+{
+    if (arg == NULL) park_claiming = pthread_self();
+    else park_pending = pthread_self();
+    guest_pid_id(getpid(), arg == NULL ? PARK_CLAIMING_TID
+        : PARK_PENDING_TID);
+    return NULL;                    /* never: the callback parks it */
+}
+
+/* Live ids, and how many free-able slots the allocator cannot reach. */
+static int count_live(void)
+{
+    pid_t qp;
+    int qt, live = 0;
+    enum guest_pid_kind kind;
+    int32_t id;
+    for (id = 2; id < GUEST_PID_MAX; ++id)
+        if (guest_pid_resolve(id, &qp, &qt, &kind) == 0) ++live;
+    return live;
+}
+
+static int count_stranded(void)
+{
+    static int32_t ids[IDS];
+    int live = count_live(), n = fill(getpid(), 100000, ids), i;
+    for (i = 0; i < n; ++i) guest_pid_release(ids[i]);
+    return n < 0 ? -1 : IDS - live - n;
+}
+
+static void case_exec_sweep(void)
+{
+    pid_t self = getpid();
+    pthread_t thread;
+    int32_t id, rival;
+    id = guest_pid_id(self, 0);
+    CHECK(1, id > 0);
+    park_on = 1;
+    CHECK(2, pthread_create(&thread, NULL, claim_thread, NULL) == 0);
+    while (parked < 1) napus(100);
+    CHECK(3, pthread_create(&thread, NULL, claim_thread, &park_pending) == 0);
+    while (parked < 2) napus(100);
+    /* One slot CLAIMING(us), one PENDING (claimant us) with an index
+       entry, both under our live pid: the allocator can reach neither. */
+    rival = guest_pid_lookup(self, PARK_PENDING_TID);
+    CHECK(4, rival > 0 && rival != id);
+    CHECK(5, guest_pid_lookup(self, PARK_CLAIMING_TID) == -ESRCH);
+    CHECK(6, count_stranded() == 2);
+    /* "execve" (the old image's threads are gone): the new image adopts
+       its slot, which frees both. */
+    CHECK(7, guest_pid_exec_begin(id) == 0);
+    CHECK(8, guest_pid_exec_adopt(id, self) == id);
+    CHECK(9, count_stranded() == 0);
+    CHECK(10, guest_pid_lookup(self, 0) == id);
+    CHECK(11, guest_pid_lookup(self, PARK_PENDING_TID) == rival);
+    CHECK(12, guest_pid_lookup(self, PARK_CLAIMING_TID) == -ESRCH);
+}
+
 struct test_case {
     const char *name;
     void (*run)(void);
@@ -394,6 +544,8 @@ static const struct test_case cases[] = {
     { "reuse-identity", case_reuse_identity },
     { "unrelated", case_unrelated },
     { "exec-restamp", case_exec_restamp },
+    { "exec-race", case_exec_race },
+    { "exec-sweep", case_exec_sweep },
 };
 
 static int run_case(const struct test_case *test, const char *prefix)
