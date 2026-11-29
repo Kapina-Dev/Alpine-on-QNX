@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "guest_pid.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -135,7 +136,7 @@ static int32_t linux_prlimit64(int32_t process, uint32_t resource,
     struct rlimit64 host_limit;
     struct rlimit64 host_new_limit;
     int host_resource = linux_resource_number(resource);
-    if (process != 0 && process != (int32_t)getpid()) return -ESRCH;
+    if (process != 0 && process != guest_pid_self()) return -ESRCH;
     if (host_resource < 0) return -EINVAL;
     if (host_resource == RLIMIT_NOFILE) {
         uint64_t soft, hard;
@@ -430,16 +431,21 @@ static int32_t linux_setitimer(uint32_t number, uint32_t which,
 
 /* ---- priority, scheduler, affinity ---- */
 
-/* Whether pid names a task: 0 (the caller), a guest thread, or a process. */
+/* Whether pid names a task: 0 (the caller), one of our guest threads, or
+   a process or thread the guest pid table knows that still runs. */
 static int task_exists(int32_t pid)
 {
+    pid_t qnx;
+    int tid;
+    enum guest_pid_kind kind;
     if (pid == 0 || guest_thread_kill(pid, 0) == 0) return 1;
-    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+    if (guest_pid_resolve(pid, &qnx, &tid, &kind) != 0) return 0;
+    return kill(qnx, 0) == 0 || errno == EPERM;
 }
 
 static int task_is_caller(int32_t pid)
 {
-    return pid == 0 || pid == (int32_t)getpid() ||
+    return pid == 0 || pid == guest_pid_self() ||
         pid == guest_thread_tid();
 }
 
@@ -454,7 +460,7 @@ static int32_t priority_target(uint32_t number, uint32_t which, int32_t who,
         if (!task_exists(who)) return -LINUX_ESRCH;
         break;
     case LINUX_PRIO_PGRP:
-        if (who == 0 || who == (int32_t)getpgrp()) return 0;
+        if (who == 0 || guest_pid_to_qnx(who) == getpgrp()) return 0;
         break;
     case LINUX_PRIO_USER:
         if (who == 0 || who == (int32_t)geteuid()) return 0;
@@ -708,7 +714,7 @@ static int32_t linux_capset(struct linux_cap_header *header,
     int32_t result = cap_header_check(header, &elements, 0);
     if (result != 0) return result;
     if (data == 0) return -EFAULT;
-    if (header->pid != 0 && header->pid != (int32_t)getpid())
+    if (header->pid != 0 && header->pid != guest_pid_self())
         return -LINUX_EPERM;
     for (i = 0; i != elements * 3; ++i)
         if (data[i] != 0)

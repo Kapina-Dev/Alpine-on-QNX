@@ -10,6 +10,8 @@ set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=build-stripped-fixtures
+. "$script_dir/guest-pid-table.sh"
 alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
 linuxemu="$project_dir/build/linuxemu"
 fixture_dir="$project_dir/guest-tests/fixtures"
@@ -28,7 +30,9 @@ guest() {
 
 rm -rf "$alpine_root$work"
 mkdir -p "$alpine_root$work"
-trap 'rm -rf "$alpine_root$work"' EXIT
+trap 'rm -rf "$alpine_root$work"; \
+    guest_pid_table_cleanup' EXIT
+trap 'exit 130' HUP INT TERM
 for source in stripped-mixed-module.c stripped-mixed-arm.c \
     stripped-unknown-module.S stripped-compare.c; do
     cp "$project_dir/guest-tests/$source" "$alpine_root$work/$source"

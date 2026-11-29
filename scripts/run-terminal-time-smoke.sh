@@ -81,5 +81,54 @@ else
     echo "terminal round-trip skipped: standard input is not a tty"
 fi
 
+# Job control with guest ids (Phase 6 part 1): bash from the installed
+# rootfs, driven in a pty by the pty-drive fixture.  The background job's
+# pid is a small guest id, and bash's setpgid/tcsetpgrp/kill(-pgrp)/wait4
+# on it all work.  Skipped when the installed rootfs has no bash.
+job_rootfs=${LINUXEMU_ROOTFS:-/accounts/1000/shared/misc/linuxemu/rootfs}
+pty_drive_fixture="$project_dir/guest-tests/fixtures/pty-drive-armhf"
+if [ -x "$job_rootfs/bin/bash" ] && [ -x "$pty_drive_fixture" ]; then
+    echo "=== terminal/time guest: bash-job-control ==="
+    job_output="$project_dir/build/terminal-job-control.$$.out"
+    job_drive=/tmp/linuxemu-pty-drive-$$
+    cp "$pty_drive_fixture" "$job_rootfs$job_drive"
+    printf '%s\n' 'sleep 100 &' 'echo pid=$!' 'jobs -l' 'kill -STOP %1' \
+        'jobs' 'bg' 'jobs' 'kill %1' 'wait' \
+        'kill -0 $! 2>/dev/null; echo job_gone=$?' 'echo job_control_done' \
+        'exit' |
+        env TERM=dumb PS1='$ ' HOME=/tmp "$linuxemu" --linuxemu-exec \
+        "$job_rootfs" / "$job_rootfs$job_drive" "$job_drive" \
+        /bin/bash --norc --noprofile -i > "$job_output" 2>&1
+    job_status=$?
+    rm -f "$job_rootfs$job_drive"
+    cat "$job_output"
+    echo "bash-job-control exit=$job_status expected=0"
+    if [ "$job_status" -ne 0 ]; then failures=$((failures + 1)); fi
+    job_pid=$(sed -n 's/^pid=\([0-9][0-9]*\).*/\1/p' "$job_output" | head -n 1)
+    case "$job_pid" in
+        ''|*[!0-9]*) echo "bash-job-control: no pid line" >&2
+            failures=$((failures + 1)); job_pid=0;;
+        *) if [ "$job_pid" -lt 2 ] || [ "$job_pid" -gt 32767 ]; then
+            echo "bash-job-control: pid $job_pid is not a small id" >&2
+            failures=$((failures + 1))
+           fi;;
+    esac
+    # Expected text (bash 5): jobs -l, then the stop, bg, and the job gone
+    # after kill and wait (whether bash prints its "Terminated" notice
+    # depends on when it reaps, so it isn't pinned).  A pty gives CRLF
+    # line ends, so no grep -x.
+    for pattern in "^\[1\]+ *$job_pid Running *sleep 100 &" \
+            '^\[1\]+ *Stopped *sleep 100' '^\[1\]+ sleep 100 &' \
+            '^job_gone=1' '^job_control_done'; do
+        if ! grep -q "$pattern" "$job_output"; then
+            echo "bash-job-control missing expected output: $pattern" >&2
+            failures=$((failures + 1))
+        fi
+    done
+    rm -f "$job_output"
+else
+    echo "bash-job-control skipped: no bash in $job_rootfs or no pty-drive fixture"
+fi
+
 echo "linuxemu_terminal_time_smoke_failures=$failures"
 test "$failures" -eq 0

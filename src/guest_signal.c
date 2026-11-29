@@ -1,4 +1,5 @@
 #include "linuxemu.h"
+#include "guest_pid.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -174,8 +175,13 @@ static void fill_siginfo(unsigned char destination[128], int linux_signal,
         linux_signal == 11)
         words[3] = (int32_t)(uintptr_t)source->si_addr;
     else {
-        words[3] = source->si_pid;
+        words[3] = source->si_code == SI_NOINFO ? 0 :
+            guest_pid_sender(source->si_pid);
         words[4] = (int32_t)source->si_uid;
+        /* A user-sent signal (sigqueue) carries its value, as the
+           signalfd record does. */
+        if (source->si_code <= 0)
+            words[5] = source->si_value.sival_int;
     }
 }
 
@@ -673,7 +679,7 @@ void guest_signal_signalfd_record(unsigned char record[128], int linux_signal,
             return;
         }
     }
-    put32(record, 12, (uint32_t)source->si_pid);
+    put32(record, 12, (uint32_t)guest_pid_sender(source->si_pid));
     if (linux_signal == 17 && source->si_code > 0) {
         /* SIGCHLD from the kernel: status and the child's times; the
            child runs as this user. */
@@ -812,18 +818,52 @@ void guest_signal_diagnostics_initialize(void)
     }
 }
 
+/*
+ * The QNX target of a guest kill/sigqueue pid: 0 and -1 stay (own group,
+ * everyone); a positive id is a process, or a thread whose process gets
+ * it (Linux kill(tid) signals the thread group); -id is a process group,
+ * whose id is its leader's.  -ESRCH for an id the table doesn't know.
+ */
+static int32_t host_target(int32_t process, pid_t *target)
+{
+    pid_t qnx;
+    int tid;
+    enum guest_pid_kind kind;
+    if (process == 0 || process == -1) {
+        *target = (pid_t)process;
+        return 0;
+    }
+    if (process == INT32_MIN) return -ESRCH;
+    if (process < 0) {
+        qnx = guest_pid_to_qnx(-process);
+        if (qnx < 0) return -ESRCH;
+        *target = -qnx;
+        return 0;
+    }
+    if (process == guest_pid_self()) {
+        *target = getpid();
+        return 0;
+    }
+    if (guest_pid_resolve(process, &qnx, &tid, &kind) != 0) return -ESRCH;
+    *target = qnx;
+    return 0;
+}
+
 int32_t guest_signal_send(pid_t process, int linux_signal, uint32_t number,
     const uint32_t *args)
 {
     int host_signal = linux_signal == 0 ? 0 : linux_signal_to_host(linux_signal);
+    pid_t target;
+    int32_t error;
     if (linux_signal < 0 || linux_signal > LINUX_SIGNAL_COUNT) return -EINVAL;
     if (linux_signal != 0 && host_signal == 0)
         return linux_report_unsupported(number, EINVAL, "signal-unmapped",
             args);
-    if (process == 0 || process == -1 || process == getpid() ||
-        process == -getpgrp())
+    if ((error = host_target((int32_t)process, &target)) != 0) return error;
+    if (target == 0 || target == -1 || target == getpid() ||
+        target == -getpgrp())
         flush_before_self_signal(linux_signal);
-    return kill(process, host_signal) == 0 ? 0 :
+    return kill(target, host_signal) == 0 ? 0 :
         -(int32_t)linux_errno_number(errno);
 }
 
@@ -831,7 +871,9 @@ int32_t guest_signal_send_thread(int32_t process, int32_t thread,
     int linux_signal, uint32_t number, const uint32_t *args)
 {
     int host_signal;
-    if (process != 0 && process != (int32_t)getpid()) return -ESRCH;
+    /* Only this process's threads (another core's pending-signal state
+       isn't reachable: Phase 6 part 4). */
+    if (process != 0 && process != guest_pid_self()) return -ESRCH;
     host_signal = linux_signal == 0 ? 0 : linux_signal_to_host(linux_signal);
     if (linux_signal < 0 || linux_signal > LINUX_SIGNAL_COUNT) return -EINVAL;
     if (linux_signal != 0 && host_signal == 0)
@@ -861,7 +903,7 @@ int32_t guest_signal_queue_thread(int32_t process, int32_t thread,
     if (linux_signal != 0 && linux_signal_to_host(linux_signal) == 0)
         return linux_report_unsupported(number, EINVAL, "signal-unmapped",
             args);
-    if (process != (int32_t)getpid()) return -ESRCH;
+    if (process != guest_pid_self()) return -ESRCH;
     if (linux_signal == 0 || thread != guest_thread_tid() ||
         guest_actions[linux_signal].handler <= 1u)
         return guest_signal_send_thread(process, thread, linux_signal, number,
@@ -892,6 +934,8 @@ int32_t guest_signal_queue_process(pid_t process, int linux_signal,
     int32_t words[6];
     union sigval value;
     int host_signal;
+    pid_t target;
+    int32_t error;
     if (linux_signal < 0 || linux_signal > LINUX_SIGNAL_COUNT) return -EINVAL;
     host_signal = linux_signal == 0 ? 0 : linux_signal_to_host(linux_signal);
     if (linux_signal != 0 && host_signal == 0)
@@ -899,15 +943,18 @@ int32_t guest_signal_queue_process(pid_t process, int linux_signal,
             args);
     if (guest_information == 0) return -EFAULT;
     memcpy(words, guest_information, sizeof(words));
-    if (process != getpid() && (words[2] >= 0 || words[2] == -6))
+    if (process != guest_pid_self() && (words[2] >= 0 || words[2] == -6))
         return -EPERM;
-    if (process == getpid()) flush_before_self_signal(linux_signal);
+    /* A process only (Linux: 0 or a negative pid is ESRCH). */
+    if (process <= 0) return -ESRCH;
+    if ((error = host_target((int32_t)process, &target)) != 0) return error;
+    if (target == getpid()) flush_before_self_signal(linux_signal);
     if (linux_signal == 0)
-        return kill(process, 0) == 0 ? 0 :
+        return kill(target, 0) == 0 ? 0 :
             -(int32_t)linux_errno_number(errno);
     memset(&value, 0, sizeof(value));
     value.sival_int = words[5];
-    return sigqueue(process, host_signal, value) == 0 ? 0 :
+    return sigqueue(target, host_signal, value) == 0 ? 0 :
         -(int32_t)linux_errno_number(errno);
 }
 

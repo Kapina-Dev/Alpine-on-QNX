@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "guest_pid.h"
 #include "linux_netif.h"
 
 #include <errno.h>
@@ -21,6 +22,7 @@
 #define LINUX_TIOCSPGRP 0x5410u
 #define LINUX_TIOCGWINSZ 0x5413u
 #define LINUX_TIOCSWINSZ 0x5414u
+#define LINUX_TIOCGSID 0x5429u
 #define LINUX_FIONREAD 0x541bu
 #define LINUX_FIONBIO 0x5421u
 #define LINUX_FIOASYNC 0x5452u
@@ -182,8 +184,11 @@ int32_t linux_ioctl(int fd, uint32_t request, void *guest_argument)
     case LINUX_TCSETSW:
     case LINUX_TCSETSF: return termios_set(fd, request, guest_argument);
     case LINUX_TIOCSCTTY:
-        return tcsetsid(fd, getpid()) == 0 ? 0 :
-            -(int32_t)linux_errno_number(errno);
+        if (tcsetsid(fd, getpid()) == 0) return 0;
+        /* Already this session's terminal (QNX gives a session leader
+           the tty it opens, and then refuses): Linux answers 0. */
+        if (errno == EPERM && tcgetsid(fd) == getsid(0)) return 0;
+        return -(int32_t)linux_errno_number(errno);
     case LINUX_TIOCGWINSZ:
         if (guest_argument == 0) return -EFAULT;
         if (ioctl(fd, TIOCGWINSZ, &window) != 0)
@@ -242,16 +247,29 @@ int32_t linux_ioctl(int fd, uint32_t request, void *guest_argument)
         if (ttyname(fd) == 0) return -(int32_t)linux_errno_number(errno);
         return 0;
     case LINUX_TIOCGPGRP:
+    case LINUX_TIOCGSID:
+        /* QNX pids (the group's or session's leader) as guest ids. */
         if (guest_argument == 0) return -EFAULT;
-        value = (int)tcgetpgrp(fd);
+        value = (int)(request == LINUX_TIOCGPGRP ? tcgetpgrp(fd) :
+            tcgetsid(fd));
         if (value < 0) return -(int32_t)linux_errno_number(errno);
+        if (value > 0) {
+            int32_t id = guest_pid_from_qnx((pid_t)value);
+            if (id < 0) return id;
+            value = (int)id;
+        }
         memcpy(guest_argument, &value, sizeof(value));
         return 0;
     case LINUX_TIOCSPGRP:
         if (guest_argument == 0) return -EFAULT;
         memcpy(&value, guest_argument, sizeof(value));
-        return tcsetpgrp(fd, value) == 0 ? 0 :
-            -(int32_t)linux_errno_number(errno);
+        if (value < 0) return -EINVAL;
+        {
+            pid_t group = guest_pid_to_qnx((int32_t)value);
+            if (group < 0) return -ESRCH;
+            return tcsetpgrp(fd, group) == 0 ? 0 :
+                -(int32_t)linux_errno_number(errno);
+        }
     default:
         if (linux_netif_ioctl_owns(request))
             return linux_netif_ioctl(fd, request, guest_argument);

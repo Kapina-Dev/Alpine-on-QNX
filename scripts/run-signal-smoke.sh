@@ -33,3 +33,18 @@ echo "=== signal guest: unmapped-signal-actions ==="
 status=$?
 echo "signal-unmapped exit=$status expected=0"
 test "$status" -eq 0 || exit "$status"
+
+# Guest ids in signals, credentials, process groups and sessions (Phase 6
+# part 1): a musl fixture, run from inside the rootfs (it binds a socket
+# under /tmp and opens a pty).
+echo "=== signal guest: pid-signals ==="
+alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
+pid_signals_copy=/tmp/linuxemu-fixture-pid-signals
+cp "$project_dir/guest-tests/fixtures/pid-signals-armhf" \
+    "$alpine_root$pid_signals_copy" || exit 2
+"$linuxemu" --linuxemu-exec "$alpine_root" / \
+    "$alpine_root$pid_signals_copy" "$pid_signals_copy"
+status=$?
+rm -f "$alpine_root$pid_signals_copy"
+echo "pid-signals exit=$status expected=0"
+test "$status" -eq 0 || exit "$status"

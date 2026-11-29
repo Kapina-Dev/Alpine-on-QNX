@@ -10,6 +10,8 @@ set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=build-sqlite-thumb
+. "$script_dir/guest-pid-table.sh"
 alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
 linuxemu="$project_dir/build/linuxemu"
 archive_name=sqlite-amalgamation-3540100.zip
@@ -37,7 +39,9 @@ guest() {
 
 rm -rf "$alpine_root$work"
 mkdir -p "$alpine_root$work"
-trap 'rm -rf "$alpine_root$work"' EXIT
+trap 'rm -rf "$alpine_root$work"; \
+    guest_pid_table_cleanup' EXIT
+trap 'exit 130' HUP INT TERM
 cp "$archive" "$alpine_root$work/$archive_name"
 # unzip is a busybox applet (a symlink); run busybox itself.
 guest /bin/busybox unzip -q -o -d $work $work/$archive_name

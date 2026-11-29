@@ -314,9 +314,14 @@ static uint64_t identity_of(pid_t pid)
    match: it may predate the snapshot (the subject exec'd and adopted the
    slot since), so a mismatch is decided on a fresh read. */
 #define IDENTITY_UNREAD (~(uint64_t)0)
+/* The caller can't read identities (a signal handler: the callback opens
+   a descriptor under the fd layer's lock): only ESRCH makes a slot stale,
+   and a slot it creates stores start time 0 (unknown). */
+#define IDENTITY_NONE (~(uint64_t)1)
 static int stale(const struct snap *s, uint64_t now)
 {
     if (!alive(s->pid)) return 1;
+    if (now == IDENTITY_NONE) return 0;
     if (ctl_state(s->ctl) != ST_LIVE || s->start == 0) return 0;
     if (now == s->start) return 0;
     now = identity_of(s->pid);
@@ -383,8 +388,9 @@ static int reclaim(int32_t id, struct snap *s, uint64_t now)
     }
 }
 
-/* Claim a slot with the cursor: the id (CLAIMING(me)), or -EAGAIN. */
-static int32_t claim(pid_t me)
+/* Claim a slot with the cursor: the id (CLAIMING(me)), or -EAGAIN.
+   identity: IDENTITY_UNREAD, or IDENTITY_NONE (judge slots by ESRCH). */
+static int32_t claim(pid_t me, uint64_t identity)
 {
     uint32_t claiming = CTL_CLAIMING | (uint32_t)me;
     int n;
@@ -395,7 +401,7 @@ static int32_t claim(pid_t me)
         struct snap s;
         if (*ctl != 0) {
             read_slot(id, &s);
-            if (!reclaim(id, &s, IDENTITY_UNREAD)) continue;
+            if (!reclaim(id, &s, identity)) continue;
         }
         if (__sync_val_compare_and_swap(ctl, 0u, claiming) == 0) return id;
     }
@@ -525,7 +531,10 @@ static int valid_key(pid_t pid, int tid)
     return pid > 0 && tid >= 0;
 }
 
-int32_t guest_pid_id(pid_t qnx_pid, int qnx_tid)
+/* Get-or-create.  read_identity 0: never call the identity callback
+   (IDENTITY_NONE: signal-handler safe); a slot it creates stores start
+   time 0. */
+static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity)
 {
     pid_t me;
     uint64_t now;
@@ -535,23 +544,25 @@ int32_t guest_pid_id(pid_t qnx_pid, int qnx_tid)
     if (qnx_pid == 1 && qnx_tid == 0) return 1;
     if ((error = guest_pid_open()) != 0) return error;
     me = getpid();
-    now = identity_of(qnx_pid);
+    now = read_identity ? identity_of(qnx_pid) : IDENTITY_NONE;
     for (tries = 0; tries < RETRIES; ++tries) {
         struct slot *slot;
         uint32_t inc;
+        uint64_t start = 0;
         int32_t id = find(qnx_pid, qnx_tid, now, 1);
         if (id > 0) return id;
-        id = claim(me);
+        id = claim(me, read_identity ? IDENTITY_UNREAD : IDENTITY_NONE);
         if (id < 0) return id;
         slot = &table->slots[id];
         inc = new_seq();
-        now = identity_of(qnx_pid);       /* fresh: what the slot stores */
+        if (read_identity)
+            now = start = identity_of(qnx_pid); /* fresh: what it stores */
         slot->pid = qnx_pid;
         slot->tid = qnx_tid;
         slot->claimant = me;
         slot->inc = inc;
-        slot->start_lo = (uint32_t)now;
-        slot->start_hi = (uint32_t)(now >> 32);
+        slot->start_lo = (uint32_t)start;
+        slot->start_hi = (uint32_t)(start >> 32);
         if (__sync_val_compare_and_swap(&slot->ctl, CTL_CLAIMING
                 | (uint32_t)me, make_ctl(ST_PENDING, inc))
                 != (CTL_CLAIMING | (uint32_t)me))
@@ -561,6 +572,11 @@ int32_t guest_pid_id(pid_t qnx_pid, int qnx_tid)
         sched_yield();
     }
     return -EAGAIN;
+}
+
+int32_t guest_pid_id(pid_t qnx_pid, int qnx_tid)
+{
+    return get_or_create(qnx_pid, qnx_tid, 1);
 }
 
 int32_t guest_pid_lookup(pid_t qnx_pid, int qnx_tid)
@@ -761,4 +777,45 @@ int32_t guest_pid_parent(void)
     id = guest_pid_lookup(qnx, 0);
     if (id < 0) id = guest_pid_id(qnx, 0);
     return id > 0 ? id : 1;
+}
+
+/* ---- QNX process, group and session ids (Phase 6 part 1, Task 4) ---- */
+
+pid_t guest_pid_to_qnx(int32_t id)
+{
+    pid_t qnx;
+    int tid;
+    enum guest_pid_kind kind;
+    if (id > 0 && id == self_id) return getpid();
+    if (guest_pid_resolve(id, &qnx, &tid, &kind) != 0 ||
+            kind != GUEST_PID_PROCESS) {
+        errno = ESRCH;
+        return -1;
+    }
+    return qnx;
+}
+
+int32_t guest_pid_from_qnx(pid_t qnx)
+{
+    int32_t id;
+    if (qnx <= 0) return -EINVAL;
+    if (qnx == getpid() && self_id > 0) return self_id;
+    id = guest_pid_lookup(qnx, 0);
+    return id > 0 ? id : guest_pid_id(qnx, 0);
+}
+
+int32_t guest_pid_sender(pid_t qnx)
+{
+    int32_t id;
+    int saved_errno = errno;
+    if (qnx <= 0) return 0;
+    if (qnx == getpid() && self_id > 0) return self_id;
+    /* A reaped child's slot may look stale already: peek, no reclaim. */
+    id = guest_pid_peek(qnx, 0);
+    if (id <= 0) {
+        if (kill(qnx, 0) != 0 && errno == ESRCH) id = 0;        /* gone */
+        else id = get_or_create(qnx, 0, 0);
+    }
+    errno = saved_errno;
+    return id > 0 ? id : 0;
 }

@@ -4,6 +4,7 @@
 #include "guest_pid.h"
 #include "linux_netlink.h"
 #include "linux_procfs.h"
+#include "linux_procfs_process.h"
 
 #include <errno.h>
 #include <dirent.h>
@@ -70,6 +71,7 @@
 #define LINUX_NR_UNAME 122
 #define LINUX_NR_FCHDIR 133
 #define LINUX_NR_GETPGID 132
+#define LINUX_NR_GETSID 147
 #define LINUX_NR_LLSEEK 140
 #define LINUX_NR_FLOCK 143
 #define LINUX_NR_READV 145
@@ -1202,9 +1204,9 @@ static int32_t linux_fcntl64(int fd, int command, uint32_t argument)
     }
     case 8:
     case 9: {
-        /* F_SETOWN/F_GETOWN: forwarded for AF_UNIX sockets only.
-           Guest pids are QNX pids and QNX's F_GETOWN returns exactly the
-           pid set, so nothing is translated.  QNX refuses a process-group
+        /* F_SETOWN/F_GETOWN: forwarded for AF_UNIX sockets only.  The
+           owner is a guest id, translated both ways (QNX's F_GETOWN
+           returns exactly the pid set).  QNX refuses a process-group
            owner (negative: EOPNOTSUPP, and no signal); pipes and ptys
            answer ENOSYS, and AF_INET is refused (io-pkt SIGIO leak): all
            are Linux EINVAL, reported. */
@@ -1219,13 +1221,27 @@ static int32_t linux_fcntl64(int fd, int command, uint32_t argument)
         }
         if (command == 9) {
             result = fcntl(fd, F_GETOWN);
+            if (result > 0) {
+                int32_t owner = guest_pid_from_qnx((pid_t)result);
+                if (owner < 0) return owner;
+                result = owner;
+            }
             break;
         }
         if ((int32_t)argument < 0)
             return linux_report_unsupported(221, EINVAL,
                 "fcntl-owner: process-group owners are not supported",
                 arguments);
-        result = fcntl(fd, F_SETOWN, (int)argument);
+        {
+            /* A thread id names its process (QNX owners are processes). */
+            pid_t owner = 0;
+            int owner_tid;
+            enum guest_pid_kind owner_kind;
+            if (argument != 0 && guest_pid_resolve((int32_t)argument,
+                    &owner, &owner_tid, &owner_kind) != 0)
+                return -ESRCH;
+            result = fcntl(fd, F_SETOWN, (int)owner);
+        }
         if (result > 0) result = 0;
         break;
     }
@@ -1368,6 +1384,40 @@ static int linux_wait_status(int host_status)
     return host_status;
 }
 
+/* getpgid (session 0) and getsid (session 1): 0 is the caller; the
+   result is a QNX pid (the group's or session's leader), translated. */
+static int32_t linux_getpgid_getsid(int32_t pid, int session)
+{
+    pid_t target = 0, result;
+    if (pid < 0) return -ESRCH;
+    if (pid != 0 && (target = guest_pid_to_qnx(pid)) < 0) return -ESRCH;
+    if (target == getpid()) target = 0;
+    result = session ? getsid(target) : (target == 0 ? getpgrp() :
+        getpgid(target));
+    /* QNX refuses a process in another session (EPERM); Linux answers. */
+    if (result < 0 && errno == EPERM && target != 0) {
+        result = procfs_process_group(target, session);
+        if (result <= 0) return -EPERM;
+    }
+    if (result < 0) return -(int32_t)linux_errno_number(errno);
+    return guest_pid_from_qnx(result);
+}
+
+/* setpgid: 0 is the caller (pid) or the target itself (pgid).  An
+   unknown target is ESRCH; an unknown group can't be in the caller's
+   session (Linux EPERM). */
+static int32_t linux_setpgid(int32_t pid, int32_t pgid)
+{
+    pid_t target = 0, group = 0;
+    if (pid < 0 || pgid < 0) return -EINVAL;
+    if (pid != 0 && (target = guest_pid_to_qnx(pid)) < 0) return -ESRCH;
+    if (pgid != 0) {
+        if (pgid == pid) group = target;
+        else if ((group = guest_pid_to_qnx(pgid)) < 0) return -EPERM;
+    }
+    return linux_host_result(setpgid(target, group));
+}
+
 /* QNX's waitpid can return a reaped child while procnto is still tearing
    it down (more often for a large, multi-threaded process, which every
    Linuxemu guest is), and kill(pid, 0) then still succeeds for a moment.
@@ -1415,17 +1465,41 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
                 kind != GUEST_PID_PROCESS)
             return -ECHILD;
         id = pid;
-    }
-    /* 0 and -pgrp stay QNX process groups until those are translated. */
-    result = waitpid(target, &host_status, host_options);
-    if (result < 0) return -(int32_t)linux_errno_number(errno);
-    if (result != 0 && id == 0) {
-        /* Reaped already, so its slot may look stale: peek, don't
-           reclaim.  A slot someone reclaimed in between leaves only a
-           fresh id to report (released below with the rest). */
-        id = guest_pid_peek(result, 0);
-        if (id < 0) id = guest_pid_id(result, 0);
-        if (id < 0) id = 0;
+        result = waitpid(target, &host_status, host_options);
+        if (result < 0) return -(int32_t)linux_errno_number(errno);
+    } else {
+        /* -1, 0 (own group) or -pgrp: find the child first and take its
+           id while it is unreaped (its slot can't be reclaimed yet),
+           then reap exactly that child. */
+        idtype_t type = P_ALL;
+        id_t group = 0;
+        if (pid == 0) {
+            type = P_PGID;
+            group = (id_t)getpgrp();
+        } else if (pid < -1) {
+            pid_t qnx = pid == INT32_MIN ? -1 : guest_pid_to_qnx(-pid);
+            if (qnx < 0) return -ECHILD;
+            type = P_PGID;
+            group = (id_t)qnx;
+        }
+        for (;;) {
+            siginfo_t information;
+            memset(&information, 0, sizeof(information));
+            if (waitid(type, group, &information,
+                    host_options | WEXITED | WNOWAIT) != 0)
+                return -(int32_t)linux_errno_number(errno);
+            if (information.si_pid <= 0) return 0;      /* WNOHANG */
+            id = guest_pid_peek(information.si_pid, 0);
+            if (id < 0) id = guest_pid_id(information.si_pid, 0);
+            if (id < 0) return id;                      /* table full */
+            result = waitpid(information.si_pid, &host_status,
+                host_options | WNOHANG);
+            if (result == information.si_pid) break;
+            /* Another guest thread reaped it, or took its report: look
+               again. */
+            if (result < 0 && errno != ECHILD)
+                return -(int32_t)linux_errno_number(errno);
+        }
     }
     if (result != 0 && (WIFEXITED(host_status) || WIFSIGNALED(host_status))) {
         wait_until_reaped(result);
@@ -2377,19 +2451,19 @@ void linux_syscall_dispatch(ucontext_t *context)
         result = guest_pid_parent();
         break;
     case LINUX_NR_GETPGRP:
-        result = (int32_t)getpgrp();
+        result = guest_pid_from_qnx(getpgrp());
         break;
     case LINUX_NR_GETPGID:
-        if ((int32_t)context->uc_mcontext.cpu.gpr[0] == 0 ||
-            (pid_t)(int32_t)context->uc_mcontext.cpu.gpr[0] == getpid())
-            result = (int32_t)getpgrp();
-        else result = linux_host_result(getpgid(
-            (pid_t)(int32_t)context->uc_mcontext.cpu.gpr[0]));
+        result = linux_getpgid_getsid(
+            (int32_t)context->uc_mcontext.cpu.gpr[0], 0);
+        break;
+    case LINUX_NR_GETSID:
+        result = linux_getpgid_getsid(
+            (int32_t)context->uc_mcontext.cpu.gpr[0], 1);
         break;
     case LINUX_NR_SETPGID:
-        result = linux_host_result(setpgid(
-            (pid_t)(int32_t)context->uc_mcontext.cpu.gpr[0],
-            (pid_t)(int32_t)context->uc_mcontext.cpu.gpr[1]));
+        result = linux_setpgid((int32_t)context->uc_mcontext.cpu.gpr[0],
+            (int32_t)context->uc_mcontext.cpu.gpr[1]);
         break;
     case LINUX_NR_KILL:
         result = guest_signal_send(
@@ -2399,6 +2473,7 @@ void linux_syscall_dispatch(ucontext_t *context)
         break;
     case LINUX_NR_SETSID:
         result = linux_host_result(setsid());
+        if (result > 0) result = guest_pid_from_qnx((pid_t)result);
         break;
     case LINUX_NR_BRK:
         result = (int32_t)guest_brk_set(context->uc_mcontext.cpu.gpr[0]);

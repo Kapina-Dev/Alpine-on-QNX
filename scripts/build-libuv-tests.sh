@@ -19,6 +19,8 @@ set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=build-libuv-tests
+. "$script_dir/guest-pid-table.sh"
 version=1.52.1
 source_dir="$project_dir/artifacts/libuv/libuv-v$version"
 archive="$project_dir/artifacts/libuv/libuv-v$version.tar.gz"
@@ -67,6 +69,7 @@ cleanup()
         echo "libuv_world_restore=failed"
     fi
     rm -rf "$alpine_root"
+    guest_pid_table_cleanup
 }
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM

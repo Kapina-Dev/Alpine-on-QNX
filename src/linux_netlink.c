@@ -16,8 +16,8 @@
  * id; it is never held across a guest-memory copy, and a fork child gets
  * a fresh copy of it (linux_netlink_after_fork), as position_lock.
  *
- * Per-process state: the first socket that needs a port id gets getpid(),
- * later ones count down from -4096, as Linux.  Notifications (groups) are
+ * Per-process state: the first socket that needs a port id gets the guest
+ * pid, later ones count down from -4096, as Linux.  Notifications (groups) are
  * out of scope.  Known limits: the object isn't carried over exec or
  * SCM_RIGHTS (the number then is a plain pipe), fstat shows a FIFO, and a
  * fork child gets its own channel and an empty queue: replies queued
@@ -26,6 +26,7 @@
  */
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "guest_pid.h"
 #include "linux_netif.h"
 #include "linux_netlink.h"
 
@@ -160,7 +161,7 @@ static void assign_port(struct netlink_data *data)
 {
     if (data->port != 0) return;
     if (__sync_bool_compare_and_swap(&pid_port_taken, 0, 1))
-        data->port = (int32_t)getpid();
+        data->port = guest_pid_self();
     else
         data->port = __sync_fetch_and_sub(&next_negative_port, 1);
 }
@@ -807,7 +808,7 @@ int32_t linux_netlink_bind(struct guest_fd_object *object,
         assign_port(data);
     } else if (data->port != 0) {
         if ((int32_t)pid != data->port) result = -LINUX_EADDRINUSE;
-    } else if ((int32_t)pid == (int32_t)getpid() &&
+    } else if ((int32_t)pid == guest_pid_self() &&
             __sync_bool_compare_and_swap(&pid_port_taken, 0, 1)) {
         data->port = (int32_t)pid;
     } else {
@@ -986,7 +987,7 @@ static void netlink_release(struct guest_fd_object *object)
     if (data->write_fd >= 0) close(data->write_fd);
     /* The pid port is free again (a fork child's inherited socket holds
        its parent's pid, not this process's). */
-    if (data->port != 0 && data->port == (int32_t)getpid())
+    if (data->port != 0 && data->port == guest_pid_self())
         (void)__sync_bool_compare_and_swap(&pid_port_taken, 1, 0);
     pthread_mutex_destroy(&data->lock);
 }

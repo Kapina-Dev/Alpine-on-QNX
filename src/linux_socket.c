@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "guest_pid.h"
 #include "linux_netlink.h"
 
 #include <errno.h>
@@ -958,7 +959,11 @@ static int32_t socket_option_call(uint32_t number, uint32_t *arguments)
         if (getsockopt((int)arguments[0], 0, LOCAL_PEEREID,
                 &host_peer, &length) != 0)
             return -(int32_t)linux_errno_number(errno);
-        linux_pid = (int32_t)host_peer.unp_pid;
+        /* The peer as a guest id (a native peer gets one); 0 if the
+           table is full. */
+        linux_pid = host_peer.unp_pid > 0 ?
+            guest_pid_from_qnx(host_peer.unp_pid) : 0;
+        if (linux_pid < 0) linux_pid = 0;
         linux_uid = (uint32_t)host_peer.unp_euid;
         linux_gid = (uint32_t)host_peer.unp_egid;
         memset(linux_peer, 0, sizeof(linux_peer));

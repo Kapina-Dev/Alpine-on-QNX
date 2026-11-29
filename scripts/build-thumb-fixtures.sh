@@ -7,6 +7,8 @@ set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=build-thumb-fixtures
+. "$script_dir/guest-pid-table.sh"
 alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
 linuxemu="$project_dir/build/linuxemu"
 gcc="$alpine_root/usr/bin/gcc"
@@ -22,7 +24,9 @@ for source in thumb-module.c thumb-dlopen.c; do
 done
 trap 'rm -f "$alpine_root"/tmp/thumb-module.c "$alpine_root"/tmp/thumb-dlopen.c \
     "$alpine_root"/tmp/linuxemu-thumb-module.so \
-    "$alpine_root"/tmp/linuxemu-thumb-dlopen' EXIT
+    "$alpine_root"/tmp/linuxemu-thumb-dlopen; \
+    guest_pid_table_cleanup' EXIT
+trap 'exit 130' HUP INT TERM
 
 "$linuxemu" --linuxemu-exec "$alpine_root" / "$gcc" /usr/bin/gcc \
     -O2 -fPIC -shared -march=armv7-a -mthumb -mfpu=vfp -mfloat-abi=hard \

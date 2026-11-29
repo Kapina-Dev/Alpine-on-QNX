@@ -771,6 +771,17 @@ uint64_t procfs_process_start_time(int32_t pid)
     return procfs_process_get(pid, &p) == 0 ? p->info.start_time : 0;
 }
 
+pid_t procfs_process_group(int32_t pid, int session)
+{
+    struct procfs_process *p;
+    pid_t result = -1;
+    procfs_scope_enter();
+    if (procfs_process_get(pid, &p) == 0)
+        result = session ? (pid_t)p->info.sid : (pid_t)p->info.pgrp;
+    procfs_scope_leave();
+    return result;
+}
+
 /* The row's process, told Linuxemu or native: 0, or -ESRCH (gone, or
    its kind can't be told). */
 static int row_process(struct procfs_process **p, int *linuxemu)

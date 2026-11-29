@@ -82,6 +82,11 @@ int procfs_other_statm(struct procfs_buffer *b);
    that its pid still names the same process; 0 when it can't be read.
    Inside a scope only. */
 uint64_t procfs_process_start_time(int32_t pid);
+/* The QNX process group (session 0) or session (1) of pid, read from
+   DCMD_PROC_INFO in its own scope; -1 when it can't be read.  For
+   getsid/getpgid across sessions, which QNX refuses (EPERM) and Linux
+   allows. */
+pid_t procfs_process_group(int32_t pid, int session);
 
 /* Shared with the caller's own files; defined in linux_procfs_system.c. */
 char procfs_state_letter(int qnx_state);                 /* R S T Z */

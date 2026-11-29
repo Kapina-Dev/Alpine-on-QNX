@@ -23,7 +23,14 @@ enum guest_pid_kind { GUEST_PID_PROCESS = 1, GUEST_PID_THREAD = 2 };
 int guest_pid_open(void);
 
 /* Get-or-create the id of a QNX process (tid 0) or thread.  Idempotent:
-   concurrent callers with one key get one id.  -EAGAIN when full. */
+   concurrent callers with one key get one id.  -EAGAIN when full.
+   RULE: only guest threads (and a guest thread's signal handlers) may
+   create entries: guest_pid_id, guest_pid_from_qnx, guest_pid_sender,
+   guest_pid_parent.  A Linuxemu helper thread (the signalfd collector,
+   the timerfd manager) uses guest_pid_lookup/peek only, an unknown pid
+   then reading as 0.  The exec path skips sweeping half-done claims when
+   no other guest thread lives (guest_process_exec), which is only sound
+   while no helper thread can be mid-claim. */
 int32_t guest_pid_id(pid_t qnx_pid, int qnx_tid);
 
 /* Look up without creating: the id, or -ESRCH.  1 for QNX pid 1. */
@@ -76,5 +83,23 @@ int32_t guest_pid_self(void);
 /* The parent's id: QNX getppid() translated, 1 for an orphan (reparented
    to QNX pid 1) or if the table is full.  A native parent gets an id. */
 int32_t guest_pid_parent(void);
+
+/*
+ * Process, process-group and session ids (Phase 6 part 1, Task 4).  A
+ * pgid or sid is a QNX pid (its leader's), so the same table maps it.
+ *
+ * guest_pid_to_qnx: the QNX pid behind a guest process, pgrp or session
+ * id (1 for 1, getpid() for the caller's own id); -1 with errno = ESRCH
+ * for an id the table doesn't know or a thread id.
+ * guest_pid_from_qnx: the guest id of a QNX pid, created if the table
+ * hasn't seen it (a native process); -errno (-EINVAL for qnx <= 0).
+ * guest_pid_sender: a received siginfo's si_pid as a guest id.  Safe in
+ * a signal handler (never calls the identity callback, so a native
+ * sender's slot stores start time 0) and errno-preserving; 0 stays 0,
+ * and a sender already gone, or a full table, reads as 0.
+ */
+pid_t guest_pid_to_qnx(int32_t id);
+int32_t guest_pid_from_qnx(pid_t qnx);
+int32_t guest_pid_sender(pid_t qnx);
 
 #endif

@@ -3,6 +3,8 @@ set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+guest_pid_table_harness=build-phase9-fixtures
+. "$script_dir/guest-pid-table.sh"
 alpine_root=${ALPINE_ROOT:-"$project_dir/test-rootfs"}
 linuxemu="$project_dir/build/linuxemu"
 gcc="$alpine_root/usr/bin/gcc"
@@ -22,7 +24,9 @@ trap 'rm -f "$alpine_root"/tmp/dlopen-module.c \
     "$alpine_root"/tmp/spawn-thread-stress.c \
     "$alpine_root"/tmp/linuxemu-phase9-module.so \
     "$alpine_root"/tmp/linuxemu-dlopen-stress \
-    "$alpine_root"/tmp/linuxemu-spawn-thread-stress' EXIT
+    "$alpine_root"/tmp/linuxemu-spawn-thread-stress; \
+    guest_pid_table_cleanup' EXIT
+trap 'exit 130' HUP INT TERM
 
 "$linuxemu" --linuxemu-exec "$alpine_root" / "$gcc" /usr/bin/gcc \
     -O2 -fPIC -shared -o /tmp/linuxemu-phase9-module.so \
