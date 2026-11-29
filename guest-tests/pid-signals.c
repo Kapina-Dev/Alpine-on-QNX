@@ -24,6 +24,13 @@
  *   17 on a pty that is a child session's controlling terminal:
  *      TIOCSPGRP/TIOCGPGRP round-trip a small pgid (a grandchild's own
  *      group); TIOCGSID gives the session id (the child's pid)
+ *   18 a group outlives its reaped leader (in a child session whose
+ *      controlling terminal is a pty): leader L and member M in L's
+ *      group; L exits and is reaped; then kill(-L, 0) == 0, getpgid(M)
+ *      == L from the parent and from M itself, TIOCSPGRP(L) is not ESRCH
+ *      (it succeeds on Linux; QNX's pty driver gives EINVAL for a group
+ *      whose leader is gone; if it succeeds TIOCGPGRP gives L back), and
+ *      waitpid(-L) reaps M with M's id
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -418,6 +425,98 @@ static int check_17(void)
     }
 }
 
+/* In the session leader S of check 18: 0, or 18. */
+static int group_after_leader(const char *name)
+{
+    int slave, value = 0, go_l[2], go_m[2], status;
+    pid_t leader, member, got;
+    signal(SIGTTOU, SIG_IGN);
+    if (setsid() != getpid()) return fail(18);
+    slave = open(name, O_RDWR);
+    if (slave < 0) return fail(18);
+    if (ioctl(slave, TIOCSCTTY, 0) != 0) return fail(18);
+    if (pipe(go_l) != 0 || pipe(go_m) != 0) return fail(18);
+    leader = fork();
+    if (leader < 0) return fail(18);
+    if (leader == 0) {
+        alarm(20);
+        close(go_l[1]);
+        close(go_m[0]);
+        close(go_m[1]);
+        setpgid(0, 0);
+        await_close(go_l[0]);                   /* exit when told */
+        _exit(0);
+    }
+    close(go_l[0]);
+    if (setpgid(leader, leader) != 0) return fail(18);
+    member = fork();
+    if (member < 0) return fail(18);
+    if (member == 0) {
+        alarm(20);
+        close(go_m[1]);
+        close(go_l[1]);
+        setpgid(0, leader);
+        await_close(go_m[0]);                   /* the leader is gone */
+        if (getpgid(0) != leader) _exit(fail(18));
+        _exit(0);
+    }
+    close(go_m[0]);
+    if (setpgid(member, leader) != 0) return fail(18);
+    close(go_l[1]);                             /* the leader exits */
+    do got = waitpid(leader, &status, 0);
+    while (got < 0 && errno == EINTR);
+    if (got != leader) return fail(18);
+    if (kill(-leader, 0) != 0) return fail(18);
+    if (getpgid(member) != leader) {
+        errno = 0;
+        return fail(18);
+    }
+    /* Linux sets it.  QNX's pty driver refuses a group whose leader is
+       gone with EINVAL, natively too (Task 4 fix round 1 probe), so the
+       translation is checked: never ESRCH; if it is set, it reads back. */
+    if (ioctl(slave, TIOCSPGRP, &leader) == 0) {
+        if (ioctl(slave, TIOCGPGRP, &value) != 0) return fail(18);
+        if (value != leader) {
+            errno = 0;
+            return fail(18);
+        }
+    } else if (errno != EINVAL) {
+        return fail(18);
+    }
+    close(go_m[1]);                             /* the member checks */
+    do got = waitpid(-leader, &status, 0);
+    while (got < 0 && errno == EINTR);
+    if (got != member) return fail(18);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        errno = 0;
+        return fail(18);
+    }
+    return 0;
+}
+
+static int check_18(void)
+{
+    int master;
+    pid_t child;
+    char *name;
+    master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) return fail(18);
+    if (grantpt(master) != 0 || unlockpt(master) != 0) return fail(18);
+    name = ptsname(master);
+    if (name == 0) return fail(18);
+    child = fork();
+    if (child < 0) return fail(18);
+    if (child == 0) {
+        alarm(20);
+        _exit(group_after_leader(name));
+    }
+    {
+        int result = child_result(child, 18);
+        close(master);
+        return result;
+    }
+}
+
 int main(void)
 {
     int result;
@@ -437,6 +536,8 @@ int main(void)
     if ((result = check_16()) != 0) return result;
     alarm(20);
     if ((result = check_17()) != 0) return result;
+    alarm(20);
+    if ((result = check_18()) != 0) return result;
     printf("pid-signals: ok\n");
     return 0;
 }

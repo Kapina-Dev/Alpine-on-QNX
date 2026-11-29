@@ -102,9 +102,12 @@
  *
  * LIVENESS (who may reclaim a LIVE/EXEC slot)
  *
- * The subject QNX process is gone (kill(pid, 0) == ESRCH), or, for a LIVE
- * (not EXEC) slot, the identity callback gives a start time for its pid
- * that differs from the stored one (pid reused).  A start time of 0 means
+ * The subject QNX process is gone (kill(pid, 0) == ESRCH) and, for a
+ * process slot, no process group with its pid is left (kill(-pid, 0) ==
+ * ESRCH: a group outlives its reaped leader and keeps the leader's id),
+ * or, for a LIVE (not EXEC) slot, the identity callback gives a start
+ * time for its pid that differs from the stored one (pid reused; a dead
+ * leader's pid reads 0, unknown).  A start time of 0 means
  * unknown (another user's process: /proc/<pid>/as is EPERM) and never
  * counts as a mismatch, so such slots go on ESRCH only.  Thread slots
  * store their process's start time and are judged by their process (a
@@ -303,6 +306,17 @@ static int alive(pid_t pid)
     return kill(pid, 0) == 0 || errno != ESRCH;
 }
 
+/* A process slot's subject lives while its process does or while a
+   process group with its pid does (a pgid is its leader's pid: the
+   group, and with it the id, outlives a reaped leader, as on Linux).
+   A thread slot is judged by its process alone.  kill() only: safe in
+   a signal handler. */
+static int subject_alive(pid_t pid, int tid)
+{
+    if (alive(pid)) return 1;
+    return tid == 0 && (kill(-pid, 0) == 0 || errno != ESRCH);
+}
+
 static uint64_t identity_of(pid_t pid)
 {
     return identity_fn != NULL ? identity_fn(pid) : 0;
@@ -320,7 +334,7 @@ static uint64_t identity_of(pid_t pid)
 #define IDENTITY_NONE (~(uint64_t)1)
 static int stale(const struct snap *s, uint64_t now)
 {
-    if (!alive(s->pid)) return 1;
+    if (!subject_alive(s->pid, s->tid)) return 1;
     if (now == IDENTITY_NONE) return 0;
     if (ctl_state(s->ctl) != ST_LIVE || s->start == 0) return 0;
     if (now == s->start) return 0;
@@ -801,7 +815,17 @@ int32_t guest_pid_from_qnx(pid_t qnx)
     if (qnx <= 0) return -EINVAL;
     if (qnx == getpid() && self_id > 0) return self_id;
     id = guest_pid_lookup(qnx, 0);
-    return id > 0 ? id : guest_pid_id(qnx, 0);
+    if (id > 0) return id;
+    /* Never mint an id for a pid that is neither a process nor a group. */
+    if (!subject_alive(qnx, 0)) return -ESRCH;
+    return guest_pid_id(qnx, 0);
+}
+
+int guest_pid_qnx_alive(pid_t qnx)
+{
+    int saved_errno = errno, result = qnx > 0 && subject_alive(qnx, 0);
+    errno = saved_errno;
+    return result;
 }
 
 int32_t guest_pid_sender(pid_t qnx)
@@ -813,7 +837,7 @@ int32_t guest_pid_sender(pid_t qnx)
     /* A reaped child's slot may look stale already: peek, no reclaim. */
     id = guest_pid_peek(qnx, 0);
     if (id <= 0) {
-        if (kill(qnx, 0) != 0 && errno == ESRCH) id = 0;        /* gone */
+        if (!subject_alive(qnx, 0)) id = 0;                     /* gone */
         else id = get_or_create(qnx, 0, 0);
     }
     errno = saved_errno;

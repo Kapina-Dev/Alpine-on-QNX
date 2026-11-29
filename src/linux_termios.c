@@ -186,9 +186,11 @@ int32_t linux_ioctl(int fd, uint32_t request, void *guest_argument)
     case LINUX_TIOCSCTTY:
         if (tcsetsid(fd, getpid()) == 0) return 0;
         /* Already this session's terminal (QNX gives a session leader
-           the tty it opens, and then refuses): Linux answers 0. */
-        if (errno == EPERM && tcgetsid(fd) == getsid(0)) return 0;
-        return -(int32_t)linux_errno_number(errno);
+           the tty it opens, and then refuses): Linux answers 0 to the
+           session leader only (another member stays EPERM). */
+        if (errno != EPERM) return -(int32_t)linux_errno_number(errno);
+        if (getsid(0) == getpid() && tcgetsid(fd) == getpid()) return 0;
+        return -(int32_t)linux_errno_number(EPERM);
     case LINUX_TIOCGWINSZ:
         if (guest_argument == 0) return -EFAULT;
         if (ioctl(fd, TIOCGWINSZ, &window) != 0)

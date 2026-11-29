@@ -1473,6 +1473,7 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
            then reap exactly that child. */
         idtype_t type = P_ALL;
         id_t group = 0;
+        unsigned not_ready = 0;
         if (pid == 0) {
             type = P_PGID;
             group = (id_t)getpgrp();
@@ -1499,12 +1500,23 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
                again. */
             if (result < 0 && errno != ECHILD)
                 return -(int32_t)linux_errno_number(errno);
+            /* 0: waitid saw a change waitpid can't report yet (QNX
+               teardown timing).  Don't spin hot: yield, then 1 ms. */
+            if (result == 0) {
+                const struct timespec step = { 0, 1000000 };
+                if (++not_ready < 100) sched_yield();
+                else nanosleep(&step, 0);
+            }
         }
     }
     if (result != 0 && (WIFEXITED(host_status) || WIFSIGNALED(host_status))) {
+        int saved_errno = errno;
         wait_until_reaped(result);
-        /* Gone, as on Linux once wait returns: the id may be reused. */
-        guest_pid_release(id);
+        /* Gone, as on Linux once wait returns: the id may be reused,
+           unless the child led a process group that still has members
+           (the group keeps the id; liveness reclaims it once empty). */
+        if (kill(-result, 0) != 0 && errno == ESRCH) guest_pid_release(id);
+        errno = saved_errno;
     }
     if (result != 0 && guest_status != 0)
         *guest_status = linux_wait_status(host_status);

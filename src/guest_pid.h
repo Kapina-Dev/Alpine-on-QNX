@@ -92,7 +92,12 @@ int32_t guest_pid_parent(void);
  * id (1 for 1, getpid() for the caller's own id); -1 with errno = ESRCH
  * for an id the table doesn't know or a thread id.
  * guest_pid_from_qnx: the guest id of a QNX pid, created if the table
- * hasn't seen it (a native process); -errno (-EINVAL for qnx <= 0).
+ * hasn't seen it (a native process), but only while a process or a
+ * process group with that pid lives; -errno (-ESRCH for neither, -EINVAL
+ * for qnx <= 0).
+ * guest_pid_qnx_alive: 1 while a process or a process group with that
+ * QNX pid exists, the liveness the table uses for process slots: a
+ * group keeps its reaped leader's id until it is empty (errno kept).
  * guest_pid_sender: a received siginfo's si_pid as a guest id.  Safe in
  * a signal handler (never calls the identity callback, so a native
  * sender's slot stores start time 0) and errno-preserving; 0 stays 0,
@@ -100,6 +105,7 @@ int32_t guest_pid_parent(void);
  */
 pid_t guest_pid_to_qnx(int32_t id);
 int32_t guest_pid_from_qnx(pid_t qnx);
+int guest_pid_qnx_alive(pid_t qnx);
 int32_t guest_pid_sender(pid_t qnx);
 
 #endif

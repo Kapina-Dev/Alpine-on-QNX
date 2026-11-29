@@ -84,7 +84,8 @@ fi
 # Job control with guest ids (Phase 6 part 1): bash from the installed
 # rootfs, driven in a pty by the pty-drive fixture.  The background job's
 # pid is a small guest id, and bash's setpgid/tcsetpgrp/kill(-pgrp)/wait4
-# on it all work.  Skipped when the installed rootfs has no bash.
+# on it all work.  A missing bash or fixture is a failure, not a skip
+# (LINUXEMU_ROOTFS names another rootfs with /bin/bash).
 job_rootfs=${LINUXEMU_ROOTFS:-/accounts/1000/shared/misc/linuxemu/rootfs}
 pty_drive_fixture="$project_dir/guest-tests/fixtures/pty-drive-armhf"
 if [ -x "$job_rootfs/bin/bash" ] && [ -x "$pty_drive_fixture" ]; then
@@ -127,7 +128,8 @@ if [ -x "$job_rootfs/bin/bash" ] && [ -x "$pty_drive_fixture" ]; then
     done
     rm -f "$job_output"
 else
-    echo "bash-job-control skipped: no bash in $job_rootfs or no pty-drive fixture"
+    echo "bash-job-control FAILED: needs $job_rootfs/bin/bash (set LINUXEMU_ROOTFS) and $pty_drive_fixture" >&2
+    failures=$((failures + 1))
 fi
 
 echo "linuxemu_terminal_time_smoke_failures=$failures"

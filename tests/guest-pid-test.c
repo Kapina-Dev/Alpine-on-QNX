@@ -529,6 +529,51 @@ static void case_exec_sweep(void)
     CHECK(12, guest_pid_lookup(self, PARK_CLAIMING_TID) == -ESRCH);
 }
 
+/* A process slot outlives its process while a group with its pid lives
+   (a reaped leader with a live member), and is reclaimed once the group
+   is empty.  The member is the leader's child, orphaned when it exits. */
+static void case_group_alive(void)
+{
+    pid_t leader, qp;
+    int qt, i;
+    int32_t id;
+    enum guest_pid_kind kind;
+    leader = fork_child();
+    CHECK(1, leader >= 0);
+    if (leader == 0) {
+        pid_t member;
+        if (setpgid(0, 0) != 0) _exit(2);
+        member = fork_child();
+        if (member < 0) _exit(3);
+        if (member == 0) {
+            while (!shared->go) napus(1000);     /* stays in the group */
+            _exit(0);
+        }
+        shared->ready = 1;
+        _exit(0);
+    }
+    while (!shared->ready) napus(1000);
+    id = guest_pid_id(leader, 0);
+    CHECK(2, id > 0);
+    CHECK(3, reap(leader) == 0);
+    CHECK(4, wait_gone(leader));
+    CHECK(5, kill(-leader, 0) == 0);
+    /* The process is gone, its group lives: not reclaimed. */
+    CHECK(6, guest_pid_lookup(leader, 0) == id);
+    CHECK(7, guest_pid_resolve(id, &qp, &qt, &kind) == 0 && qp == leader);
+    CHECK(8, guest_pid_id(leader, 0) == id);
+    /* A thread slot of the dead process is judged by the process. */
+    CHECK(9, guest_pid_id(leader, 7) > 0);
+    CHECK(10, guest_pid_lookup(leader, 7) == -ESRCH);
+    shared->go = 1;                             /* the member exits */
+    for (i = 0; i < 4000 && !(kill(-leader, 0) == -1 && errno == ESRCH);
+            ++i)
+        napus(500);
+    CHECK(11, kill(-leader, 0) == -1 && errno == ESRCH);
+    CHECK(12, guest_pid_lookup(leader, 0) == -ESRCH);
+    CHECK(13, guest_pid_resolve(id, &qp, &qt, &kind) == -ESRCH);
+}
+
 struct test_case {
     const char *name;
     void (*run)(void);
@@ -546,6 +591,7 @@ static const struct test_case cases[] = {
     { "exec-restamp", case_exec_restamp },
     { "exec-race", case_exec_race },
     { "exec-sweep", case_exec_sweep },
+    { "group-alive", case_group_alive },
 };
 
 static int run_case(const struct test_case *test, const char *prefix)
