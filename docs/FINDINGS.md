@@ -2532,3 +2532,206 @@ resolver timeout; the procfs smoke's Python gate and the python smoke in
 the same regression passed). A rerun of `run-corpus.sh python` passed all
 five steps, so the corpus stands at 10 of 11, the same apps as part 3. The
 failure was not re-run on the pre-phase core.
+
+## 2026-11-29 — Phase 6 part 1 probe
+
+`native-probes/phase6-pid-probe.c` (build line in
+`scripts/build-native-probes.sh`) checks the building blocks of the
+device-wide pid table on the Passport (battery 84%, not charging, 4 CPUs).
+The SDK gcc is 4.6: it has the `__sync_*` builtins but no `__atomic_*`, so
+the table code must use `__sync_val_compare_and_swap`,
+`__sync_add_and_fetch` and `__sync_synchronize` (as `src/linux_futex.c`
+and `src/guest_fd.c` already do). `CLOCK_MONOTONIC` ticks at 1 ms, so the
+probe times with `ClockCycles()`.
+
+**Verdicts:** `verdict.shm=ok`, `verdict.liveness=ok`,
+**`verdict.exec_identity=fail`**: the QNX pid survives `execv` but
+`DCMD_PROC_INFO` `start_time` does not (it moved 18 to 35 ms on each
+run, the pid unchanged). A rule "a slot is stale if its recorded start time
+differs from the live one" therefore breaks on every guest `execve`: the
+exec'ing process must refresh its own slot's recorded start time, and a
+reader that sees a changed start time for a live pid cannot tell exec from
+pid reuse by start time alone. This needs a ruling before the table is
+built.
+
+### --shm (lock-free CAS on a named object)
+
+Creator and three `--shm-peer NAME IDX` peers (posix_spawn, open by name,
+no inherited fd), pinned to CPUs 0..3 with `ThreadCtl(_NTO_TCTL_RUNMASK)`,
+1,000,000 CAS increments each on one counter and on 1,000 slots, the fd
+closed right after `mmap`. Run with `--keep`:
+
+```
+shm_name=/linuxemu-pids-probe-999588063 fd_closed_after_mmap=yes size=1048576
+uncontended_ns_per_cas who=peer 351.98
+uncontended_ns_per_cas who=peer 361.57
+uncontended_ns_per_cas who=creator 383.27
+uncontended_ns_per_cas who=peer 356.79
+wall_ms=1723
+contended_ns_per_cas peer=0 776.68 ok=1
+contended_ns_per_cas peer=1 793.93 ok=1
+contended_ns_per_cas peer=2 861.00 ok=1
+contended_ns_per_cas peer=3 850.89 ok=1
+counter_expected=4000000 counter_actual=4000000
+slots_expected=4000000 slots_actual=4000000 bad_slots=0
+kept=/linuxemu-pids-probe-999588063 (rm /dev/shmem/linuxemu-pids-probe-999588063 when done)
+verdict.shm=ok
+```
+
+(An earlier run: 215 to 262 ns uncontended, 545 to 613 ns contended, all
+totals exact. Timings move with the device's load; a CAS costs hundreds of
+ns, fine for a table touched at fork, exit and cross-process lookups,
+never on `getpid`.) The object is mode 0600 (`nrw-------`) in
+`/dev/shmem`, 1 MiB.
+
+The object still opens after the creator exited, from a second ssh session
+(`ssh bb10 'build/native-probes/phase6-pid-probe --shm-peer <name>'`):
+
+```
+peer_check name=/linuxemu-pids-probe-999588063 magic=ok counter=4000000 finished=3
+rc=0
+```
+
+then `rm -f /dev/shmem/<name>`; the listing was clean.
+
+### --liveness
+
+```
+reap.waitpid_returned_reaped_pid=1 errno=0
+reap.kill0_right_after=0
+reap.kill0_300ms_later=3
+kill0.self=0
+kill0.live_child=0
+kill0.exited_unreaped_child=0 (ESRCH=3)
+kill0.reaped_child=3
+kill0.pid1=1 (EPERM=1)
+start_time.exited_unreaped_child=1795941082190533563
+start_time.reaped_child=unreadable errno=2
+other_user.as_open_errno=1 (EACCES=13)
+other_user.pid=999567362 kill0=1 (EPERM=1)
+token who=other_user pid=999567362 ino=33554448 ctime=1795941082 mtime=1795941082 uid=0
+token who=pid1 pid=1 ino=16777232 ctime=1795941082 mtime=1795941082 uid=0
+token who=self pid=999698655 ino=3741319184 ctime=1795941082 mtime=1795941082 uid=0
+self.start_time_read_ok=1
+start_time_read_us.open_devctl_close=166.38 start_time=1795941082179533563
+start_time_read_us.devctl_only=15.05
+fork_reap_total=2000 ms=2670
+pids.first=999715050 pids.second=999715053 pids.last=1007919106
+token who=fork0 pid=999715050 ino=3925868560 ctime=1795941083 mtime=1795941083 uid=0
+token who=fork1 pid=999715053 ino=3976200208 ctime=1795941083 mtime=1795941083 uid=0
+pid_reuse.first_after_forks=none_in_2000
+kill0.after_reap_of_2000_children: answer0=0 ESRCH=2000 other=0
+kill0.fork0_pid_plus_4096=3 fork0_pid_xor_1=3 fork0_pid_plus_1=3
+kill0.bogus_999999999=3 bogus_123456=3 bogus_2=3
+proc_stat.reaped_fork0_exists=0 as_open_errno=2
+token who=live_child pid=1007923202 ino=33554448 ctime=1795941085 mtime=1795941085 uid=0
+  after_reap kill0=3 stat_ok=0
+token who=live_child pid=1007927298 ino=33554448 ctime=1795941085 mtime=1795941085 uid=0
+  after_reap kill0=0 stat_ok=0
+token who=live_child pid=1007931394 ino=33554448 ctime=1795941085 mtime=1795941085 uid=0
+  after_reap kill0=3 stat_ok=0
+token who=live_child pid=1007935490 ino=33554448 ctime=1795941085 mtime=1795941085 uid=0
+  after_reap kill0=3 stat_ok=0
+esrch_lag_after_reap: samples=300 over_1us=300 mean_us=22.7 worst_us=229.9
+orphan.getppid=1 (expected 1 if QNX re-parents to procnto)
+verdict.liveness=ok
+```
+
+- `kill(pid, 0)`: self 0, live child 0, exited-unreaped child 0 (alive, as
+  needed), reaped child `ESRCH` (3), pid 1 `EPERM`, made-up pids `ESRCH`.
+  **Caveat:** right after `waitpid()` reaps, `kill(pid, 0)` can still
+  answer 0 for a short while (seen on the single child in some runs and in
+  one of the four loop children above). Over 300 reaps the lag to `ESRCH`
+  was 8 to 23 us on average and 48 to 230 us at worst. A "still alive"
+  answer is the safe side (a slot is kept a little longer), but a test
+  that reaps and immediately asserts `ESRCH` must poll briefly.
+- `/proc/<pid>/as` open: `ENOENT` for a gone pid; `EACCES` for another
+  user's process (here a root-owned system process); `kill(other, 0)`
+  gives `EPERM`, which means alive.
+- `DCMD_PROC_INFO` start-time read: 166 us for open+devctl+close, 15 us
+  for the devctl alone on a held fd (a busier earlier run: 1060 and
+  77 us). `start_time` is readable for an exited-unreaped child.
+- Pid reuse: none in 2000 fork+reap cycles. QNX pids are large and keep
+  growing (about a million here, +3 or +4096 per fork), so reuse is far
+  off; all 2000 reaped pids stayed `ESRCH`.
+- Identity token without `/proc/<pid>/as`: `stat("/proc/<pid>")` gives
+  `st_ino`, `ctime` and `mtime`, but `ctime` and `mtime` are just the
+  current time, `uid` is always 0, and `st_ino` repeats between different
+  pids (`3976200208`, `33554448`), so none identifies a process. There is
+  no usable token for another user's pid, and none could be tested across
+  reuse because no pid was reused.
+- Orphans: a grandchild whose parent exited and was reaped reads
+  `getppid() == 1`, so QNX re-parents orphans to procnto (pid 1), as
+  Linux does to init (controller ruling 1).
+
+### --exec-identity (fail)
+
+```
+before pid=1009188866 start_time=1795941087070771296 read=0
+after pid=1009188866 start_time=1795941087105771296 read=0
+pid_unchanged=1 start_time_unchanged=0
+verdict.exec_identity=fail
+```
+
+Earlier runs: 18 ms later, then 33 ms. Same pid, new `start_time`: `execv`
+resets it. Stopped here as the brief says; see the verdict note above.
+
+### --wake (for part 2)
+
+One waiter and one waker, 1,000 wakes each, latency from just before the
+wake call to the waiter running again (the waker first waits until the
+waiter has blocked):
+
+```
+wake: median/worst over 1000 wakes
+wake.sem.fork_anon=works wake_failures=0 median_us=100.9 p99_us=998.3 worst_us=1901.5
+waiter_died.sem wake_after_death_errno=0 second=0 (0 = no error seen)
+wake.sem.shm_named=works wake_failures=0 median_us=102.5 p99_us=1677.8 worst_us=1915.1
+wake.cond.fork_anon=works wake_failures=0 median_us=85.0 p99_us=1668.1 worst_us=2266.6
+waiter_died.cond wake_after_death_errno=0 second=0 (0 = no error seen)
+wake.cond.shm_named=works wake_failures=0 median_us=129.4 p99_us=681.9 worst_us=2517.7
+wake.pulse.fork_anon=works wake_failures=0 median_us=77.1 p99_us=1637.4 worst_us=3858.3
+waiter_died.pulse wake_after_death_errno=9 second=9 (0 = no error seen)
+waiter_died.pulse connect_again=-1 errno=3
+wake.pulse.shm_named=works wake_failures=0 median_us=78.4 p99_us=1920.1 worst_us=3927.3
+waker_died_holding_mutex.plain setrobust=0 timedlock_rc=260 (EOWNERDEAD=58 ETIMEDOUT=260)
+waker_died_holding_mutex.robust setrobust=-1 timedlock_rc=260 (EOWNERDEAD=58 ETIMEDOUT=260)
+```
+
+- A `sem_init(pshared=1)` semaphore, a process-shared mutex+condvar and
+  pulse messaging all wake across `fork` on `MAP_SHARED|MAP_ANON` memory
+  and between processes that opened one shm object by name: 0 failures in
+  1,000 wakes each; medians 77 to 130 us, worst 1.9 to 3.9 ms. Pulses
+  need no shared memory but need the waiter's pid and chid published (here
+  through the shared object).
+- Waiter killed (SIGKILL, reaped) while blocked: `sem_post` and
+  `pthread_cond_signal` return 0 (the wake is simply lost);
+  `MsgSendPulse` returns -1 `EBADF` (9) and a new `ConnectAttach` fails
+  `ESRCH` (3), so a pulse sender learns of the death.
+- Waker killed holding a process-shared mutex: a plain mutex stays locked
+  forever (`pthread_mutex_timedlock` gives `ETIMEDOUT`, 260 on QNX). The
+  robust-mutex API is absent (`PTHREAD_MUTEX_ROBUST` is not defined, no
+  `EOWNERDEAD` path). A pthread lock in shared memory cannot survive its
+  owner's death, which matches the "no locks in the table" rule.
+
+### --tids
+
+64 threads in the parent, in a `fork` child and in a `posix_spawn`ed child:
+
+```
+tids who=parent pid=1009377282 main_pthread_self=1 threads=64
+  2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 
+tids who=fork_child pid=1009381599 main_pthread_self=1 threads=64
+  2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 
+tids who=spawned_child pid=1009385695 main_pthread_self=1 threads=64
+  2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 
+```
+
+`pthread_self()` is a small per-process number (main thread 1, new threads
+from 2), identical in every process, so QNX tids can't be device-wide ids.
+
+### Cleanup
+
+All probe objects were removed (`ls /dev/shmem` shows no
+`linuxemu-pids*`), the temporary files in `/tmp` on the device were
+deleted, and no probe child is left (the probe waits for or kills each).

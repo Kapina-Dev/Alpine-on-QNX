@@ -86,6 +86,8 @@ set -x
     "$project_dir/native-probes/phase3d-tcp-sigio-leak.c" -lsocket
 "$cc" $common_flags -std=gnu99 -o "$build_dir/phase5-net-probe" \
     "$project_dir/native-probes/phase5-net-probe.c" -lsocket
+"$cc" $common_flags -std=gnu99 -o "$build_dir/phase6-pid-probe" \
+    "$project_dir/native-probes/phase6-pid-probe.c"
 "$cc" $common_flags -std=gnu99 -marm -I"$project_dir/src" \
     -o "$project_dir/build/linuxemu" "$project_dir"/src/*.c -lsocket
 "$cc" $common_flags -std=gnu99 -marm -DLINUXEMU_TESTING=1 \
@@ -145,6 +147,7 @@ set +x
 "$sdk_root/bin/readelf" -h "$build_dir/phase3c-facts"
 "$sdk_root/bin/readelf" -h "$build_dir/phase3d-sigio"
 "$sdk_root/bin/readelf" -h "$build_dir/phase5-net-probe"
+"$sdk_root/bin/readelf" -h "$build_dir/phase6-pid-probe"
 "$sdk_root/bin/readelf" -h "$project_dir/build/linuxemu"
 "$sdk_root/bin/readelf" -h "$project_dir/build/linuxemu-loader-test"
 "$sdk_root/bin/readelf" -h "$project_dir/build/elf-fixture-tool"
