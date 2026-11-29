@@ -2645,21 +2645,25 @@ verdict.liveness=ok
   was 8 to 23 us on average and 48 to 230 us at worst. A "still alive"
   answer is the safe side (a slot is kept a little longer), but a test
   that reaps and immediately asserts `ESRCH` must poll briefly.
-- `/proc/<pid>/as` open: `ENOENT` for a gone pid; `EACCES` for another
-  user's process (here a root-owned system process); `kill(other, 0)`
-  gives `EPERM`, which means alive.
+- `/proc/<pid>/as` open: `ENOENT` (2) for a gone pid; `EPERM` (1, not
+  `EACCES`; the probe's label above printed `EACCES=13` as a reference
+  constant and was fixed afterwards to show both) for a process the
+  caller may not open. `kill(other, 0)` also gives `EPERM`, which means
+  alive. Who owns that process is not known: `stat` reports `uid` 0 for
+  every pid, so "another user" is only inferred from the refusal.
 - `DCMD_PROC_INFO` start-time read: 166 us for open+devctl+close, 15 us
   for the devctl alone on a held fd (a busier earlier run: 1060 and
   77 us). `start_time` is readable for an exited-unreaped child.
-- Pid reuse: none in 2000 fork+reap cycles. QNX pids are large and keep
-  growing (about a million here, +3 or +4096 per fork), so reuse is far
-  off; all 2000 reaped pids stayed `ESRCH`.
+- Pid reuse: none in 2000 fork+reap cycles here, and none in 6000 in the
+  `--pid-layout` run below. The wrap point is not measured. The sequence
+  suggests a layout, inferred and not confirmed: see "--pid-layout". All
+  2000 reaped pids stayed `ESRCH`.
 - Identity token without `/proc/<pid>/as`: `stat("/proc/<pid>")` gives
   `st_ino`, `ctime` and `mtime`, but `ctime` and `mtime` are just the
   current time, `uid` is always 0, and `st_ino` repeats between different
   pids (`3976200208`, `33554448`), so none identifies a process. There is
   no usable token for another user's pid, and none could be tested across
-  reuse because no pid was reused.
+  reuse because no pid was reused (the reuse-time token test never ran).
 - Orphans: a grandchild whose parent exited and was reaped reads
   `getppid() == 1`, so QNX re-parents orphans to procnto (pid 1), as
   Linux does to init (controller ruling 1).
@@ -2696,6 +2700,10 @@ waiter_died.pulse connect_again=-1 errno=3
 wake.pulse.shm_named=works wake_failures=0 median_us=78.4 p99_us=1920.1 worst_us=3927.3
 waker_died_holding_mutex.plain setrobust=0 timedlock_rc=260 (EOWNERDEAD=58 ETIMEDOUT=260)
 waker_died_holding_mutex.robust setrobust=-1 timedlock_rc=260 (EOWNERDEAD=58 ETIMEDOUT=260)
+[the line above came from a macro-only check and never ran a robust mutex;
+ the fix rerun printed instead:]
+robust_symbols: setrobust=0 setrobust_np=0 consistent=0 consistent_np=0
+waker_died_holding_mutex.robust=not_tested (no robust API links)
 ```
 
 - A `sem_init(pshared=1)` semaphore, a process-shared mutex+condvar and
@@ -2709,10 +2717,60 @@ waker_died_holding_mutex.robust setrobust=-1 timedlock_rc=260 (EOWNERDEAD=58 ETI
   `MsgSendPulse` returns -1 `EBADF` (9) and a new `ConnectAttach` fails
   `ESRCH` (3), so a pulse sender learns of the death.
 - Waker killed holding a process-shared mutex: a plain mutex stays locked
-  forever (`pthread_mutex_timedlock` gives `ETIMEDOUT`, 260 on QNX). The
-  robust-mutex API is absent (`PTHREAD_MUTEX_ROBUST` is not defined, no
-  `EOWNERDEAD` path). A pthread lock in shared memory cannot survive its
-  owner's death, which matches the "no locks in the table" rule.
+  forever (`pthread_mutex_timedlock` gives `ETIMEDOUT`, 260 on QNX).
+  Robust mutexes: the SDK headers have no `PTHREAD_MUTEX_ROBUST` or
+  prototypes (although `EOWNERDEAD` is 58 in `errno.h`), and weak
+  references to `pthread_mutexattr_setrobust`, `..._np`,
+  `pthread_mutex_consistent` and `..._np` all resolve to NULL against the
+  device's libc, so the dead-owner case with a robust mutex could not be
+  run. Taken as: no usable robust-mutex API from this toolchain; a pthread
+  lock in shared memory does not survive its owner's death, which matches
+  the "no locks in the table" rule.
+
+### --pid-layout
+
+6000 fork+reap cycles of children that exit at once, raw pids in hex:
+
+```
+layout.forks=6000
+layout.first32_hex: 3c4dd0ea 3c4de0ea 3c4df0ea 3c4e00ea 3c4e10ea 3c4e20ea 3c4e30ea 3c4e40ea 3c4e50ea 3c4e60ea 3c4e70ea 3c4e80ea 3c4e90ea 3c4ea0ea 3c4eb0ea 3c4ec0ea 3c4ed0ea 3c4ee0ea 3c4ef0ea 3c4f00ea 3c4f10ea 3c4f20ea 3c4f30ea 3c4f40ea 3c4f50ea 3c4f60ea 3c4f70ea 3c4f80ea 3c4f90ea 3c4fa0ea 3c4fb0ea 3c4fc0ea
+layout.last8_hex: 3dc4b002 3dc4c002 3dc4d002 3dc4e002 3dc4f002 3dc50002 3dc51002 3dc52002
+layout.monotonic_increasing=1 reuse_seen=0
+layout.delta_hist: =1:0 2..15:3 16..255:75 256..4095:16 =4096:5816 4097..65535:89 >=65536:0 other:0
+layout.low12_min=2 low12_max=237 pid_shr12_first=247005 pid_shr12_last=253010 total_advance=24596248
+layout.live_pids_in_proc=240 min_hex=1 max_hex=3d4fd0ea
+```
+
+Measured:
+- Pids are strictly increasing, no reuse in 6000, 0 steps of 1.
+- 5816 of 5999 steps are exactly 0x1000 (4096); the first 32 pids differ
+  only above bit 12 (`3c4dd0ea`, `3c4de0ea`, ...) with the low 12 bits
+  fixed (`0ea`, later `002`). The other steps (3 of 2..15, 75 of
+  16..255, 16 of 256..4095, 89 of 4097..65535) are changes of the low
+  bits or skips; the low 12 bits stayed within 2..0x237.
+- The pid advanced by 24,596,248 over the run, `pid >> 12` went from
+  247005 to 253010 (6005 for 6000 forks, so about one generation per fork).
+- 240 pids are in `/proc`, the largest `3d4fd0ea`, the smallest 1.
+- Cost: 2000 fork+reap with kill took 2.7 to 6.2 s in the liveness runs
+  (1.3 to 3 ms each).
+
+Inferred, not measured: a pid is `(generation << 12) | slot`, the slot
+being a process-table index in the low 12 bits (the one slot QNX hands out
+over and over for a fork+reap loop) and the generation the bits above,
+bumped on each reuse of the slot. If the pid is a positive 31-bit number
+the generation field is bits 12..30, 19 bits, which wraps at 524,288
+reuses of one slot; the current generation (about 253,000) says the field
+is about half used since boot, so a wrap would be about 270,000 more forks
+through one slot, roughly 6 to 14 minutes of nonstop fork+reap at the
+rates above. A new process then gets a pid equal to a long-dead process
+that used the same slot at generation 0..; clashing with a *live* process
+needs that process to hold its slot for a whole generation cycle, which it
+cannot (a held slot is not handed out). We did not run to the wrap, did
+not see whether the generation is per slot or shared by all slots (the
+rare big steps could be either), and the 31-bit width is a guess. So a
+pid can be reused by a different process after a wrap, but only after
+hundreds of thousands of forks, and the window between a process's death
+and its pid's reuse is at least that long, not "never".
 
 ### --tids
 

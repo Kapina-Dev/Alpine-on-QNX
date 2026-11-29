@@ -14,6 +14,7 @@
  *   phase6-pid-probe --exec-identity  pid and start_time across execv
  *   phase6-pid-probe --wake           sem / pshared condvar / pulse wakes
  *   phase6-pid-probe --tids           QNX thread ids of 64 threads
+ *   phase6-pid-probe --pid-layout     raw pid sequence over 6000 fork+reaps
  * Every mode prints key=value lines and verdict.<block>=ok|fail lines.
  */
 #define _QNX_SOURCE 1
@@ -342,7 +343,7 @@ static int mode_liveness(void)
         fd = open(path, O_RDONLY);
         if (fd >= 0) { close(fd); continue; }
         other = p;
-        printf("other_user.as_open_errno=%d (EACCES=%d)\n", errno, EACCES);
+        printf("other_user.as_open_errno=%d (EPERM=%d EACCES=%d)\n", errno, EPERM, EACCES);
         break;
     }
     if (d) closedir(d);
@@ -711,6 +712,16 @@ static int wake_peer(const char *name, int kind, unsigned n)
     return 0;
 }
 
+/* The SDK headers have no robust-mutex API (no PTHREAD_MUTEX_ROBUST, no
+   prototypes), so look for the functions in libc itself: a weak reference
+   is non-NULL only if the symbol links. */
+extern int pthread_mutexattr_setrobust(pthread_mutexattr_t *, int)
+    __attribute__((weak));
+extern int pthread_mutexattr_setrobust_np(pthread_mutexattr_t *, int)
+    __attribute__((weak));
+extern int pthread_mutex_consistent(pthread_mutex_t *) __attribute__((weak));
+extern int pthread_mutex_consistent_np(pthread_mutex_t *) __attribute__((weak));
+
 static void mutex_death(int robust)
 {
     struct wake_shm *w;
@@ -718,15 +729,28 @@ static void mutex_death(int robust)
     pid_t c;
     int st, r, ir = 0;
     struct timespec ts;
+    int have_setr = pthread_mutexattr_setrobust != NULL ||
+        pthread_mutexattr_setrobust_np != NULL;
+    int have_cons = pthread_mutex_consistent != NULL ||
+        pthread_mutex_consistent_np != NULL;
+    if (robust)
+        printf("robust_symbols: setrobust=%d setrobust_np=%d consistent=%d consistent_np=%d\n",
+            pthread_mutexattr_setrobust != NULL,
+            pthread_mutexattr_setrobust_np != NULL,
+            pthread_mutex_consistent != NULL,
+            pthread_mutex_consistent_np != NULL);
+    if (robust && !have_setr) {
+        printf("waker_died_holding_mutex.robust=not_tested (no robust API links)\n");
+        return;
+    }
     w = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     pthread_mutexattr_init(&ma);
     pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
     if (robust) {
-#ifdef PTHREAD_MUTEX_ROBUST
-        ir = pthread_mutexattr_setrobust(&ma, PTHREAD_MUTEX_ROBUST);
-#else
-        ir = -1;
-#endif
+        /* 1 is PTHREAD_MUTEX_ROBUST in POSIX */
+        ir = pthread_mutexattr_setrobust != NULL
+            ? pthread_mutexattr_setrobust(&ma, 1)
+            : pthread_mutexattr_setrobust_np(&ma, 1);
     }
     pthread_mutex_init(&w->mu, &ma);
     c = fork();
@@ -740,12 +764,12 @@ static void mutex_death(int robust)
     r = pthread_mutex_timedlock(&w->mu, &ts);
     printf("waker_died_holding_mutex.%s setrobust=%d timedlock_rc=%d (EOWNERDEAD=%d ETIMEDOUT=%d)\n",
         robust ? "robust" : "plain", ir, r, EOWNERDEAD, ETIMEDOUT);
-#ifdef PTHREAD_MUTEX_ROBUST
-    if (r == EOWNERDEAD) {
-        printf("  consistent_rc=%d\n", pthread_mutex_consistent(&w->mu));
+    if (r == EOWNERDEAD && have_cons) {
+        printf("  consistent_rc=%d\n", pthread_mutex_consistent != NULL
+            ? pthread_mutex_consistent(&w->mu)
+            : pthread_mutex_consistent_np(&w->mu));
         pthread_mutex_unlock(&w->mu);
     }
-#endif
     munmap(w, 65536);
 }
 
@@ -854,6 +878,76 @@ static int mode_tids(int child)
     return 0;
 }
 
+/* ---------------- --pid-layout ---------------- */
+
+#define NLAYOUT 6000
+static unsigned layout_pids[NLAYOUT];
+
+/* Raw pid sequence over NLAYOUT fork+reap cycles, to see how QNX builds
+   a pid (slot index in the low bits, a generation above?). */
+static int mode_pid_layout(void)
+{
+    int i, n = 0, monotonic = 1, reuse = 0, j, st;
+    long long delta_hist[8] = { 0 };    /* 1, 2..15, 16..255, 256..4095, 4096, 4097..65535, 65536.., other */
+    unsigned low_min = ~0u, low_max = 0, hi_first, hi_last;
+    DIR *d;
+    struct dirent *de;
+    unsigned pmin = ~0u, pmax = 0;
+    int nproc = 0;
+    for (i = 0; i < NLAYOUT; i++) {
+        pid_t c = fork();
+        if (c == 0) _exit(0);
+        if (c < 0) break;
+        layout_pids[n++] = (unsigned)c;
+        waitpid(c, &st, 0);
+    }
+    printf("layout.forks=%d\n", n);
+    printf("layout.first32_hex:");
+    for (i = 0; i < 32 && i < n; i++) printf(" %x", layout_pids[i]);
+    printf("\nlayout.last8_hex:");
+    for (i = n > 8 ? n - 8 : 0; i < n; i++) printf(" %x", layout_pids[i]);
+    printf("\n");
+    for (i = 0; i < n; i++) {
+        unsigned low = layout_pids[i] & 0xfffu;
+        if (low < low_min) low_min = low;
+        if (low > low_max) low_max = low;
+        for (j = 0; j < i && !reuse; j++)
+            if (layout_pids[j] == layout_pids[i]) reuse = 1;
+        if (i) {
+            long long dl = (long long)layout_pids[i] - (long long)layout_pids[i - 1];
+            if (dl < 0) monotonic = 0;
+            if (dl == 1) delta_hist[0]++;
+            else if (dl >= 2 && dl <= 15) delta_hist[1]++;
+            else if (dl >= 16 && dl <= 255) delta_hist[2]++;
+            else if (dl >= 256 && dl <= 4095) delta_hist[3]++;
+            else if (dl == 4096) delta_hist[4]++;
+            else if (dl >= 4097 && dl <= 65535) delta_hist[5]++;
+            else if (dl >= 65536) delta_hist[6]++;
+            else delta_hist[7]++;
+        }
+    }
+    hi_first = n ? layout_pids[0] >> 12 : 0;
+    hi_last = n ? layout_pids[n - 1] >> 12 : 0;
+    printf("layout.monotonic_increasing=%d reuse_seen=%d\n", monotonic, reuse);
+    printf("layout.delta_hist: =1:%lld 2..15:%lld 16..255:%lld 256..4095:%lld =4096:%lld 4097..65535:%lld >=65536:%lld other:%lld\n",
+        delta_hist[0], delta_hist[1], delta_hist[2], delta_hist[3],
+        delta_hist[4], delta_hist[5], delta_hist[6], delta_hist[7]);
+    printf("layout.low12_min=%u low12_max=%u pid_shr12_first=%u pid_shr12_last=%u total_advance=%u\n",
+        low_min, low_max, hi_first, hi_last,
+        n ? layout_pids[n - 1] - layout_pids[0] : 0);
+    d = opendir("/proc");
+    while (d && (de = readdir(d)) != NULL) {
+        unsigned p = (unsigned)atoi(de->d_name);
+        if (!p) continue;
+        nproc++;
+        if (p < pmin) pmin = p;
+        if (p > pmax) pmax = p;
+    }
+    if (d) closedir(d);
+    printf("layout.live_pids_in_proc=%d min_hex=%x max_hex=%x\n", nproc, pmin, pmax);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *m = argc > 1 ? argv[1] : "";
@@ -870,8 +964,9 @@ int main(int argc, char **argv)
     if (!strcmp(m, "--wake")) return mode_wake();
     if (!strcmp(m, "--wake-peer") && argc > 4)
         return wake_peer(argv[2], atoi(argv[3]), (unsigned)atoi(argv[4]));
+    if (!strcmp(m, "--pid-layout")) return mode_pid_layout();
     if (!strcmp(m, "--tids")) return mode_tids(0);
     if (!strcmp(m, "--tids-child")) return mode_tids(1);
-    fprintf(stderr, "usage: %s --shm [--keep] | --shm-peer NAME [IDX] | --liveness | --exec-identity | --wake | --tids\n", argv[0]);
+    fprintf(stderr, "usage: %s --shm [--keep] | --shm-peer NAME [IDX] | --liveness | --exec-identity | --wake | --tids | --pid-layout\n", argv[0]);
     return 2;
 }
