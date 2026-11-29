@@ -996,6 +996,28 @@ unsupported fields.
 - For `/sys`, expect `/sys/devices/system/cpu/possible` and `online`. Add
   anything further only when a measured workload needs it.
 
+### Phase 5 status: done (2026-11-28, released in v0.1.8)
+
+Design: `docs/superpowers/specs/2026-11-24-phase5-synthetic-procfs-design.md`;
+one plan per part in `docs/superpowers/plans/` (2026-11-24 `phase5a`,
+`phase5b`, 2026-11-26 `phase5c`, 2026-11-28 `phase5d`). What each part
+serves and every field left out is in `docs/compatibility.md`
+("Synthetic /proc and /sys"); the probes and gates are in `FINDINGS.md`.
+
+- **Part 1:** the procfs framework, system files and `/sys` (fastfetch's
+  Host, CPU, Memory, Disk and Battery lines are real).
+- **Part 2:** the caller's own `/proc/self` (Python self-inspection
+  works).
+- **Part 3:** other processes in `/proc` (htop, procps `ps`/`top`/`free`,
+  BusyBox `ps`/`top`, fastfetch's Terminal line; `scripts/run-htop-gate.sh`).
+- **Part 4:** interfaces through netlink, `SIOCGIF*` and `/proc/net`
+  (fastfetch's Local IP, BusyBox `ip` and `ifconfig`).
+
+Android additions done: `/proc/<pid>/stat`, `cmdline`, `oom_score_adj`,
+`pid_max`, `overcommit_memory`, `/sys/devices/system/cpu/possible` and
+`online`. `/proc/self/maps` comes from the guest mapping registry; its
+exactness for ART, debuggerd and libunwind is checked when they run.
+
 ## Phase 6: process and synchronization depth
 
 Add features in response to measured workloads:
@@ -1036,6 +1058,48 @@ just achieved where possible:
   coherent across the whole guest process set, including `kill`, `wait4`,
   `/proc`, `SCM_CREDENTIALS`/`SO_PEERCRED` and binder sender pids. Binder
   prerequisite B0 in `docs/binder-plan.md`.
+
+### Phase 6 part 1 status: built, gate open (2026-11-29)
+
+Device-wide small pids, on branch `phase6a-device-wide-pids`. Design and
+plan: `docs/superpowers/specs/2026-11-29-phase6-process-depth-design.md`
+and `docs/superpowers/plans/2026-11-29-phase6a-device-wide-pids.md`.
+
+**What landed.**
+
+- One lock-free table per user (`/dev/shmem/linuxemu-pids-<uid>-v1`)
+  maps QNX processes and threads to guest ids 2..32767, the same in every
+  Linuxemu process; id 1 is QNX's process manager. A process keeps its id
+  across `execve` (the slot is re-stamped, because QNX moves the start
+  time on exec).
+- Translated: `getpid`/`gettid`/`getppid`, `fork`/`clone`, `wait4`,
+  `kill`/`tkill`/`tgkill`/`rt_sigqueueinfo`, `si_pid` in handler frames and
+  signalfd records, `getpgid`/`setpgid`/`getsid` (new)/`setsid`,
+  `TIOCGPGRP`/`TIOCSPGRP`/`TIOCGSID`, `F_SETOWN`/`F_GETOWN`,
+  `SO_PEERCRED`, `prlimit64`, the scheduler and capability calls, netlink
+  ports and every pid in `/proc`.
+- Binder prerequisite B0 (pid and tid virtualisation) is met for pids,
+  tids, `kill`, `wait4`, `/proc` and `SO_PEERCRED`; binder sender pids
+  come with binder.
+
+**Gate results** (core cksum 3028609245; `FINDINGS.md`, 2026-11-29 part 1
+gate): Android gate `android_gate_dynamic=main`,
+`android_gate_failures=0`, 3 of 3 (the dynamic bionic program reaches
+`main()`; Phase 4 part 4 stopped at liblog's futex);
+`scripts/run-pid-gate.sh` `pid_gate_failures=0` (two sessions, a 60 s
+`kill -9` storm, the real table untouched); corpus 10 of 11, the same
+apps (after making nginx's harness check guest pids from a guest).
+**Open:** the full
+regression has one failure (`signalfd-basic` check 17: a reaped child's
+signal reads `ssi_pid` 0), a bare `fork` is about 46% slower than in
+v0.1.8 (fork plus exec +6%, process stress +3%), htop's first screen
+is not drawn by the htop gate's 5 s capture (2 of 2 runs; the 65 s
+checks pass), and bash job control
+in Term49 is still to be run by the user (the SSH pty case passes in
+`run-terminal-time-smoke`).
+
+**Next:** part 2, process-shared futexes; part 3, guest user and group
+ids (both outlined in the design).
 
 ## Phase 7: filesystem and networking depth
 
@@ -1361,11 +1425,13 @@ Compatibility measurement
         |
 [done] inotify
         |
-Thumb and stripped binaries
+[complete] Thumb and stripped binaries
         |
-Synthetic /proc
+[complete] Synthetic /proc
         |
 Process/sync depth (Android: shared futexes, credentials, zygote fork)
+  part 1: device-wide small pids (built; gate open)
+  part 2: process-shared futexes; part 3: guest credentials
         |
         +--------------------------------------+
         |                                      |

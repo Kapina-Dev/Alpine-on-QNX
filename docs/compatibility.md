@@ -208,9 +208,8 @@ Other fields:
   though the Krait has them: `<arm/syspage.h>` has no plain-VFP bit, and
   its divide bit doesn't say whether ARM or Thumb has the instruction.
   Linuxemu passes no `AT_HWCAP` either.
-- **`pid_max`** is `2147483647`, above Linux's 4194304, because QNX pids
-  use the full positive `int` range. Programs that size tables by
-  `pid_max` see a large value.
+- **`pid_max`** is `32768`, Linux's default: guest ids are 2 to 32767
+  (Phase 6 part 1; it was QNX's `2147483647` before, see "Process ids").
 - **`overcommit_memory`** is `2` (never overcommit), because QNX commits
   anonymous memory when it is mapped.
 - **Battery:** a field is left out when the PPS object lacks it, or holds
@@ -259,11 +258,11 @@ caller's own view.
 - Verified on the Passport only. The QNX sources are standard and expected
   to work on the Q20 Classic and Q5, but no run there has been made.
 
-**Thread ids.** `task/` lists the guest's thread ids: the main thread is
-`pid & 0x3fffffff`, and later threads count up from it. These are the
-same ids `gettid` returns. Linuxemu's own helper threads are not listed
-and not counted in `Threads` or `num_threads`. A number that is both one
-of the caller's tids and a real QNX pid resolves to the thread.
+**Thread ids.** `task/` lists the guest's thread ids, the same ids
+`gettid` returns: the main thread's tid is the pid, and every other
+thread has its own device-wide id (since Phase 6 part 1; see "Process
+ids"). Linuxemu's own helper threads are not listed and not counted in
+`Threads` or `num_threads`.
 
 **Memory figures.** `status`, `stat` and `statm` measure the whole host
 process, so they include Linuxemu's own core, libraries and helper
@@ -307,9 +306,9 @@ threads:
 - **CPU time:** `stat` utime is all of the process's CPU time (Linuxemu's
   included), and stime is QNX's system time. For `task/<tid>/stat`, QNX
   gives one figure per thread, reported as utime.
-- **Session:** guest `getsid` is `ENOSYS` in Linuxemu, but `stat`'s
-  session field is real: it comes from QNX's `getsid` for the host
-  process. `pgrp` comes from QNX's `getpgid`.
+- **Session:** `stat`'s session and `pgrp` fields come from QNX's
+  `getsid` and `getpgid` for the host process, as guest ids (guest
+  `getsid` works since Phase 6 part 1).
 - **`Cpus_allowed`** is the calling thread's affinity, even in another
   thread's `status`.
 - **`status` `Name`** escapes `\n` and `\\` only. Linux 5.15 also
@@ -528,19 +527,18 @@ files, read at run time.
   `fork` child inherited (it was bound as the parent's self), or for
   paths resolved under a directory descriptor (`chdir /proc/<p>`,
   `openat(dirfd, "stat")`, a directory `lseek(0)` rebuild). QNX pids carry
-  a generation, so reuse is rare.
+  a generation, so reuse is rare. Since Phase 6 part 1 `<pid>` is a guest
+  id, and the binding holds the QNX process behind it.
 
 **Thread ids.**
 
-- Another process's threads are listed in `task/` as `pid + n - 1` for
-  QNX thread n (Term49's threads 1–4 show as `<pid>` … `<pid>+3`).
-  Linuxemu helper threads (names starting `linuxemu-internal-`) are never
-  listed or counted.
-- **These ids differ from what `gettid` returns inside that guest**
-  (`pid & 0x3fffffff` counting up), and **they don't resolve as
-  `/proc/<tid>`**: only `/proc/<pid>/task/<tid>` works. A shown tid can
-  equal a real pid of another process; `htop` then shows two rows with the
-  same number.
+- Another process's threads are listed in `task/` under their guest ids
+  (Phase 6 part 1): for a guest, the ids its threads' `gettid` returns;
+  for a native process, ids given the first time the listing sees each
+  thread (QNX thread 1 is the pid). Linuxemu helper threads (names
+  starting `linuxemu-internal-`) are never listed or counted.
+- **They don't resolve as `/proc/<tid>`**: only `/proc/<pid>/task/<tid>`
+  works.
 
 **Counts and timing.**
 
@@ -583,8 +581,8 @@ files, read at run time.
   - USER is the numeric uid (`101431000`): the rootfs `/etc/passwd` has no
     entry for devuser.
   - `PRI` is always 20 and `NI` 0.
-  - Another process's thread rows (shown by default) use the
-    `pid + n - 1` ids above, and their `PRIV` reads 0.
+  - Another process's thread rows (shown by default) have their `PRIV`
+    reading 0.
   - The I/O tab has no data: there is no `/proc/<pid>/io`.
   - A busy loop's CPU meter reads 72–87%, not ~100%: with htop running,
     QNX gives a pinned loop 84–86% of the core (native or guest alike;
@@ -598,9 +596,9 @@ files, read at run time.
   and the rows are real. Wrong or missing: load average 0.00; `0 users`
   (no utmp); `sy`, `ni`, `wa`, `hi`, `si` and `st` are 0 (QNX gives no
   split); `buff/cache` is 0 and `avail Mem` equals free; SHR is resident
-  less QNX private memory, so every guest shows the same small value; with
-  10-digit pids the COMMAND column falls past 80 columns (`top -bn1 -w
-  512` shows it).
+  less QNX private memory, so every guest shows the same small value.
+  (Before Phase 6 part 1, 10-digit pids pushed COMMAND past 80 columns;
+  with guest ids it fits.)
 - **procps-ng `free`:** total, used and free are real; `shared`,
   `buff/cache` are 0 and `available` equals free.
 - **procps-ng `uptime`:** the uptime is real; `0 users` and load averages
@@ -611,8 +609,8 @@ files, read at run time.
 - **BusyBox `top -bn1`:** the Mem and CPU lines and `R/T last-pid` are
   real; %CPU is a share of all CPUs (a loop pinning one of four CPUs reads
   about 22%), as on Linux. Wrong or missing: the CPU column is always 0
-  (`processor` is 0), load average 0.00, and 10-digit pids push the PPID
-  and USER columns out of line.
+  (`processor` is 0) and load average 0.00. (The 10-digit pids that
+  pushed PPID and USER out of line are guest ids since Phase 6 part 1.)
 - **fastfetch 2.64.2:** the Terminal line names the first ancestor it
   recognises by walking `/proc/<pid>/stat` parents. In Term49 it is
   `Terminal: Term49`. Over ssh it is `Terminal: sshd`, followed by
@@ -695,6 +693,102 @@ interfaces, where the snapshot follows whatever QNX reports.
   - BusyBox `hostname -i` prints `Host not found`: it resolves the
     hostname with musl `getaddrinfo`, and the rootfs `/etc/hosts` lists only
     `localhost`.
+
+## Process ids (Phase 6 part 1)
+
+Guests see small Linux-sized process, thread, process-group and session
+ids, 2 to 32767, instead of QNX's 10-digit pids. Bionic needs this: its
+mutexes hold a 16-bit owner tid, and Android's dynamic gate program now
+reaches `main()` (`docs/FINDINGS.md`, 2026-11-29 part 1 gate).
+
+**One id per process, device-wide.**
+
+- Every Linuxemu process of one user shares one table, so a pid means the
+  same process in every guest, every session and every terminal: a pid
+  written by `sleep 300 & echo $! > pidfile` in one ssh session is the
+  pid that `ps`, `/proc/<pid>` and `kill` see in another.
+- Ids are handed out in turn (the next free id after the last one given,
+  wrapping after 32767), not lowest-free, so a just-freed id is not
+  reused at once. A thread's id comes from the same space; the main
+  thread's tid is its pid.
+- A process keeps its id for its whole life, across `execve`. An exited
+  child keeps its id until its parent reaps it, and a reaped
+  process-group leader's id stays reserved while its group has members,
+  as on Linux.
+- Native QNX processes get an id the first time a guest sees them (in
+  `/proc`, as a signal sender, a parent, a socket peer or a group).
+  Native processes themselves are unchanged and still see QNX pids.
+- `/proc/sys/kernel/pid_max` reads `32768`. With 32766 ids in use,
+  `fork` and `clone` fail with `EAGAIN`.
+- An unknown id gives `ESRCH` (`ECHILD` for `wait4`).
+
+**Id 1.** Id 1 is QNX's process manager (`procnto`, QNX pid 1), not
+`init`. An orphan's `getppid()` is 1, because QNX hands orphans to it.
+`/proc/1` gives `ENOENT` for the ordinary user: Linuxemu lists only the
+processes the caller may inspect, and QNX refuses access to pid 1.
+
+**The table.**
+
+- It is the shared-memory object `/dev/shmem/linuxemu-pids-<uid>-v1`
+  (mode 0600), created by the first Linuxemu process of that user. It
+  lives in RAM: it starts empty after each reboot, and ids are not kept
+  across one.
+- `LINUXEMU_GUEST_PID_TABLE=/name` chooses another object, and guests
+  started under it get their own id space. The variable is hidden from
+  guests and carried across every guest `execve`, even one with a cleared
+  environment. The test harnesses use it so that no test touches the
+  real table.
+- `v1` is the table's layout version. A Linuxemu with a different layout
+  uses a different object, so two Linuxemu versions running at once can
+  show the same process under different ids, each consistent within its
+  own version.
+- The table has no locks: a process killed at any point (even `kill -9`
+  in the middle of a `fork`) leaves it usable, and its slot is reclaimed
+  once QNX reports the process gone. A slot is also reclaimed when its
+  QNX pid now names a process with another start time. QNX moves a
+  process's start time on `execve`, so the core marks its slot before an
+  `execve` and the new image records its new start time: a
+  `LINUXEMU_GUEST_PID` that a guest puts in its own environment is
+  ignored.
+
+**Limits.**
+
+- **Signals to another process's thread.** `tkill` and `tgkill` to a
+  thread of another process give `ESRCH`; `kill` of any id of that
+  process works.
+- **`fg` of a job whose first process has exited.** QNX's pty driver
+  refuses `tcsetpgrp` to a process group whose leader has exited
+  (`EINVAL`), so bash's `fg` of a stopped job (`cat | less`, say) whose
+  first process already finished fails. This is QNX's limit, the same
+  before this phase. `SIGCONT`, `kill` and `wait` on the group work.
+- **A dead session leader** that is not also a process-group leader:
+  once it exits, its session id can't be translated (`getsid` of a
+  member gives `ESRCH` or 0 in `/proc`).
+- **Native signal senders.** A native process that signals a guest is
+  given an id from inside the signal handler, which can't read start
+  times. Its slot is reclaimed only once the process is gone, so if QNX
+  reuses its pid while the slot lives, the new process inherits its id.
+- **Native thread ids** last until their process exits. A new thread that
+  reuses a QNX tid of the same process inherits the old thread's guest
+  id.
+- **`/proc/<tid>` of another process's thread** gives `ENOENT`;
+  `/proc/<pid>/task/<tid>` works. The caller's own threads resolve.
+- **pgrp and session in `/proc`** read 0 when the table has no id for
+  them (rare: a group or session whose leader has gone and that no guest
+  has seen).
+- `F_GETLK`'s `l_pid` is the QNX pid, not translated.
+- **A signal from a reaped child, read from a signalfd,** has `ssi_pid`
+  0: the record is built when it is read, and the child's id was freed
+  when it was reaped (a known bug, `FINDINGS.md` 2026-11-29).
+- **Cost.** `getpid` and `gettid` read a per-process copy. Against the
+  v0.1.8 core on the Passport: a `fork` plus `exec` of `/bin/true` costs
+  about 6% more and `run-loader-process-stress` about 3% more, but a bare
+  `fork` (a shell subshell) about 46% more, roughly 1.8 ms per `fork`
+  (3.8 s against 5.6 s for 1000). `/proc` reads that list or look up
+  other processes cost about 12% more (`procfs-bench` 214–225 ms against
+  191 ms), because each lookup checks the process's start time.
+
+Verified on the Passport only (QNX 8.0.0, ordinary user).
 
 ## Deliberate limits
 
@@ -981,7 +1075,8 @@ Limits of the Phase 3 part 4 calls (socket async I/O) and the libuv fixes:
 - **Not supported:** `F_SETSIG`/`F_GETSIG`, `F_SETOWN_EX`/`F_GETOWN_EX`,
   `SIGURG`, and a `SIGIO` that Linuxemu generates itself. A negative
   (process-group) owner fails `EINVAL` (QNX refuses it too). A positive owner
-  is passed to QNX unchanged, so in practice it is the caller's own pid.
+  (a guest id; a thread id names its process) is translated to its QNX
+  process; an unknown one gives `ESRCH`.
 - **`siginfo` for `SIGIO`.** QNX's `siginfo_t` has no `si_fd`, so a handler
   sees `si_code` 0 and a zero `si_value`, not `POLL_IN` and the
   descriptor. A handler must poll to find the descriptor.

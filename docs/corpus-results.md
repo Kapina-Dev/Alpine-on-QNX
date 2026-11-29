@@ -445,3 +445,23 @@ The same ten apps are compatible. Node.js still fails at start-up (V8's
 memory set-up, Phase 6). Alpine's packages are stripped ARM code with no
 Thumb evidence, so they keep the ARM-only scan: this part changes no
 corpus app's patching.
+
+## Phase 6 part 1: 2026-11-29
+
+- **Device:** Passport, QNX 8.0.0, as the ordinary user, on battery.
+- **Linuxemu:** branch `phase6a-device-wide-pids` (device-wide guest
+  pids), core cksum `3028609245`.
+- **Rootfs, packages:** unchanged from the 2026-11-17 baseline.
+- **Harness:** nginx's concurrent stage now checks the worker pids it
+  reads from nginx's error log from inside a guest (`nginx_alive`): they
+  are guest pids, which the host's `kill -0` can't see.
+
+```text
+corpus apps=11 compatible=10
+```
+
+The full run scored 9: nginx's concurrent stage failed on the harness's
+host `kill -0` of a guest pid (`worker not replaced after reload (first
+313, now 372)`). After the harness fix nginx alone passed every stage.
+The same ten apps are compatible; Node.js still fails at start-up
+(SIGSEGV at address 0, V8's memory set-up).

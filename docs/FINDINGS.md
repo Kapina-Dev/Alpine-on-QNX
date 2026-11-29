@@ -2793,3 +2793,170 @@ from 2), identical in every process, so QNX tids can't be device-wide ids.
 All probe objects were removed (`ls /dev/shmem` shows no
 `linuxemu-pids*`), the temporary files in `/tmp` on the device were
 deleted, and no probe child is left (the probe waits for or kills each).
+
+## 2026-11-29 — Phase 6 part 1 gate: device-wide pids (Passport, devuser)
+
+Branch `phase6a-device-wide-pids` at 69cfac4 plus the gate scripts, dev
+core cksum `3028609245` (388824 bytes); the pre-phase core is
+`build/linuxemu-pre-phase6a` (cksum `1870688333`, local master e9579eb's
+core). Battery 44% to 28%, not charging. The user's real table
+(`/dev/shmem/linuxemu-pids-<uid>-v1`) was absent throughout: every
+harness used its own `LINUXEMU_GUEST_PID_TABLE`.
+
+**Android gate** (`scripts/run-android-gate.sh`, which no longer accepts
+the futex fallback): 3 of 3 on a clean tree, each
+
+```text
+static exit=0 expected=0
+static sites data/android-syscall reported=3 expected=3
+dynamic sites system/bin/linker reported=60 expected=60
+dynamic sites system/lib/libc.so reported=232 expected=232
+dynamic patch-sites total=292
+dynamic exit=0 main=ran
+android_gate_dynamic=main
+android_gate_failures=0
+```
+
+The dynamic bionic program now runs `main()` and its raw `syscall()` and
+exits 0; Phase 4 part 4 stopped at liblog's recursive mutex, whose owner
+field holds a 16-bit tid. With the pre-phase core the same program still
+hangs (no `main` within 6 s in 3 loaded runs; the new core printed it in
+all 3). Earlier runs that failed at
+load were the QNX stale-page fault in the next section (both cores),
+not this phase.
+
+**Pid gate** (`scripts/run-pid-gate.sh`, new):
+
+```text
+real table before: absent
+=== two sessions ===
+session A: sleep's guest pid=5
+ps:     5 sleep            /bin/sleep 300
+comm: sleep
+kill=ok
+session A: sleep ended status=143 expected=143
+=== storm (60s) ===
+mid-storm audit_live_before=7
+mid-storm audit_duplicates_before=0
+mid-storm audit=ok
+storm: rounds=20 kill -9 sent=31
+storm: guests left=0 expected=0
+audit_live_before=0
+audit_duplicates_before=0
+audit_sweep_free=32766
+audit_sweep_kept=0
+audit_live_after=0
+audit_duplicates_after=0
+audit_dead_after=0
+audit=ok
+audit exit=0 expected=0
+=== real table ===
+real table after: absent
+pid_gate_failures=0
+```
+
+Two earlier runs gave the same verdicts (17 and 19 kills). By hand, from
+the laptop, with two separate ssh connections sharing one test table:
+session A's `sleep 300 &` wrote pid 5; session B's `ps` showed `5 sleep
+/bin/sleep 300`, `/proc/5/comm` was `sleep`, and its `kill 5` ended A's
+sleep with status 143. Under the storm's load (three guest fork-and-exec
+loops on four CPUs) a `pidin` listing takes about 3 s, which limits the
+kill rate.
+
+**Full regression** (`ssh -tt`): every suite passed except
+`run-event-smoke`, which failed 1 check, deterministically (3 of 3
+direct runs; the pre-phase core passes it):
+
+```text
+signo 10 pid 0 child 5556
+signalfd-basic check 17 failed: ssi_pid is not the child's (errno 11 Resource temporarily unavailable)
+```
+
+A fork child `kill`s its parent and exits; the parent reaps it with
+`waitpid`, then reads its signalfd. `wait4` frees the reaped child's id
+(Task 3), and the signalfd record is built at `read` from QNX's
+`si_pid`, so `guest_pid_sender` finds no slot and a gone process and
+gives 0. On Linux `ssi_pid` is the sender's pid at the time it sent.
+**Not fixed in this task.** The regression stops at the first failing
+suite, so the five suites after it were run one by one: libuv, jit,
+loader-process-stress, python and git all passed (0 failures).
+
+**Speed** against the pre-phase core, alternating the cores, 3 rounds
+(`test-rootfs`, BusyBox `sh` loops):
+
+| Measure | pre-phase6a | new | change |
+|---|---|---|---|
+| 200 × fork + exec `/bin/true` | 12.93, 13.31, 13.14 s | 13.61, 13.84, 14.20 s | +5.7% |
+| 1000 × bare fork `( : )` | 3.88, 3.71, 3.92 s | 5.64, 5.99, 5.20 s | +46% |
+| `run-loader-process-stress` | 10.33, 10.08, 10.29 s | 10.19, 10.82, 10.58 s | +2.9% |
+
+Fork plus exec and the stress suite are within 10%; **a bare fork is not**
+(about 1.8 ms more per fork; a 1000-pass loop with no fork is the same on
+both, 0.12–0.16 s). Not investigated in this task.
+
+**Corpus:** the full run scored `corpus apps=11 compatible=9`: Node.js
+fails at start-up as before (SIGSEGV at address 0), and nginx's
+concurrent stage failed with `worker not replaced after reload (first
+313, now 372)`. That was the harness: it read worker pids from nginx's
+error log and checked them with the host's `kill -0`, which assumed
+guest pids were host pids. With the check made from a guest
+(`nginx_alive` in `scripts/corpus/apps/nginx.sh`), nginx alone passes
+every stage (`compatible=yes`), so the corpus is 10 of 11, the same apps
+as before.
+
+**htop gate** (`scripts/run-htop-gate.sh`, battery 28%): 2 of 2 runs
+failed every 5 s check (9 and 10 failures) because htop's pane was still
+empty at 5 s (`5s rows=0`); every 65 s check passed (meters for 4 CPUs,
+busiest 82.8% and 83.7% against the busy sh's 81.8%, `Mem[` within 5% of
+`free`, rows for htop under its guest pid, the busy sh, sshd, Term49 and
+mksh, all small ids). Run 1 also saw htop's QNX fd count go from 9 to 11
+between the captures. The pre-phase core, run once just after under the
+same conditions, had drawn by 5 s (13 rows; its other failures are the
+gate's guest-pid checks, expected on that core). So htop's first screen
+takes longer than 5 s on the new core; the cause is not investigated (a
+cold and a warm `/proc` scan of every process's `stat` cost the same on
+both cores, 0.9–1.3 s). Earlier, Task 5's runs drew by 5 s (one failed
+only the known-flaky busy-meter check). procps `ps aux`, `top -bn1` and
+BusyBox `ps`/`top` columns now line up with guest pids.
+
+**Watch item.** During Task 5's smoke a native process was briefly
+missing from a guest's `/proc` listing at its start; the smoke step now
+waits until `pidin` shows its threads. The cause is unknown.
+
+## 2026-11-29 — QNX file mmap returns another file's pages after inode reuse (Phase 6 part 1 gate)
+
+Found by the Android gate (`scripts/run-android-gate.sh`), which used to
+remove its unpacked tree and unpack `android-gate.tar` again on every run.
+It looks like the fault behind the 2026-11-21 python3 crash (QNX `mmap`
+returning wrong file pages, trigger not found then); this time it
+reproduced at will.
+
+- **Symptom.** In 2 of 3 gate runs, then 2 of 3 again, the dynamic run
+  failed at load with `linuxemu load: No such process` (a stale errno: the
+  loader's "no patch site at all" path), the linker's code segment
+  reporting `sites=0` instead of 60. Another time the static program got
+  1 of its 3 sites and exited 4. A tree that failed kept failing (4 of 4
+  direct runs); a tree that passed kept passing (20 of 20).
+- **Both cores.** Unpacking afresh before each pair of runs, the
+  pre-Phase-6 core and the new core failed together, on the same rounds
+  (rounds 2, 4 and 6 of 6; they passed rounds 1, 3 and 5). The new core
+  reached `main()` on every good round, the old one never (the liblog
+  futex).
+- **Cause.** A native probe (map the file `PROT_READ`, `MAP_PRIVATE`,
+  compare with `pread`) on a failing tree: 9 of 13 files differed, for
+  example the linker in 34729 of 180940 bytes from byte 24, and
+  `liblog.so`'s inode was the linker's inode in the previous (good) tree.
+  `rm -rf` then unpacking at once gives the new files the inodes just
+  freed, and QNX's file mapping can then return the old files' pages;
+  `pread` returns the right bytes. Unpacking next to the old tree (no
+  inode freed just before) gave 13 of 13 matching files. Inodes freed
+  minutes earlier can still carry stale pages: one later unpack (after a
+  failing tree was removed) was bad in 11 of 13 files.
+- **What it hits in Linuxemu.** The stripped-code decoder maps the whole
+  file (`decode_file` in `src/arm_patch.c`) and so decodes stale bytes;
+  the loaded code itself is copied with `pread` and is right. Any other
+  read-only file mapping that QNX serves directly can show stale pages.
+- **Worked around in the gate only.** The gate now unpacks only when the
+  tarball changes, next to the old tree. **Not fixed:** reading the file
+  with `pread` in the decoder (as the loader already does for code) would
+  remove this case; left for a follow-up.

@@ -10,11 +10,17 @@ nginx_args()
 
 # nginx_worker: the pid of the newest worker, from the notice-level
 # "start worker process <pid>" lines in the error log (the guest has no
-# /proc for ps). Guest pids are host pids, so the host can signal them.
+# /proc for ps). Since Phase 6 part 1 they are guest pids, not host pids:
+# a guest checks them (nginx_alive), in the run's pid table.
 nginx_worker()
 {
     awk '/start worker process/ { pid = $NF } END { print pid }' \
         "$(rootfs_path $nginx_dir/error.log)"
+}
+
+nginx_alive()
+{
+    [ "$(guest_sh 30 "kill -0 $1 2>/dev/null && echo alive")" = alive ]
 }
 
 nginx_workers_started()
@@ -32,7 +38,7 @@ nginx_reload()
         { echo "nginx -s reload failed"; return 1; }
     nr_waited=0
     while [ "$(nginx_workers_started)" -le "$nr_started" ] ||
-            kill -0 "$nr_old" 2>/dev/null; do
+            nginx_alive "$nr_old"; do
         if [ "$nr_waited" -ge 10 ]; then
             echo "worker not replaced after reload (old $nr_old, newest $(nginx_worker))"
             return 1
@@ -103,7 +109,7 @@ stage_concurrent()
     nginx_reload || return 1
     nginx_reload || return 1
     now=$(nginx_worker)
-    [ "$now" != "$first" ] && kill -0 "$now" 2>/dev/null ||
+    [ "$now" != "$first" ] && nginx_alive "$now" ||
         { echo "worker not replaced after reload (first $first, now $now)"; return 1; }
     out=$(guest 10 /bin/busybox wget -q -T 3 -O - http://127.0.0.1:18081/index.html)
     [ "$out" = ok ] || { echo "GET after reloads: ${out:-nothing}"; return 1; }
