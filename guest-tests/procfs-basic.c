@@ -80,6 +80,19 @@
  *   46 getdents64 on a /proc/self fd from one thread while another
  *      rewinds it with lseek(0) 1500 times: no crash, every call succeeds
  *      (/proc/self: each rewind of /proc itself rescans the QNX /proc)
+ *   47 (Phase 6 part 1: guest ids) every number /proc lists is in
+ *      2..32767, no QNX-sized pid
+ *   48 readlink("/proc/self") is getpid(); readlink("/proc/thread-self")
+ *      is "<pid>/task/<gettid()>", in the main thread (tid == pid) and in
+ *      a second thread
+ *   49 a forked child's /proc/<child>/stat field 4 (ppid) is the parent's
+ *      getpid(), fields 5 and 6 (pgrp, session) its getpgrp() and
+ *      getsid(0); /proc/<child>/status PPid: agrees
+ *   50 /proc/<pid>/task lists exactly the gettid() values of the
+ *      process's threads: the caller's own (main and two more) and a
+ *      forked child's (its main thread and one more)
+ *   51 not root: stat("/proc/1") and open("/proc/1/stat") fail ENOENT
+ *   52 /proc/sys/kernel/pid_max reads "32768\n"
  *   35 (last, it execs) exec carry: a /proc/uptime fd without FD_CLOEXEC
  *      survives execve of this fixture, with no FD_CLOEXEC from a plain open (fstat 0444, st_dev 0x15, a later
  *      read is larger); a /proc/version fd left close-on-exec is gone
@@ -192,6 +205,86 @@ static int directory_matches(const char *path, const char *const *names,
     }
     closedir(directory);
     return total == count;
+}
+
+/* Checks 47 and 50: the numeric names of directory path into ids (at most
+   max), the count; -1 when it can't be listed, has another name than
+   ".", ".." and numbers (only_numbers), or holds more than max. */
+static int list_numbers(const char *path, long *ids, int max,
+    int only_numbers)
+{
+    DIR *directory = opendir(path);
+    struct dirent *entry;
+    int count = 0;
+    if (directory == 0) return -1;
+    while ((entry = readdir(directory)) != 0) {
+        if (!numeric_name(entry->d_name)) {
+            if (only_numbers && strcmp(entry->d_name, ".") != 0 &&
+                    strcmp(entry->d_name, "..") != 0) {
+                closedir(directory);
+                return -1;
+            }
+            continue;
+        }
+        if (count == max) {
+            closedir(directory);
+            return -1;
+        }
+        ids[count++] = strtol(entry->d_name, 0, 10);
+    }
+    closedir(directory);
+    return count;
+}
+
+/* ids[0..count) holds exactly the want[0..wanted) values, in any order. */
+static int same_ids(const long *ids, int count, const long *want, int wanted)
+{
+    int i, k;
+    if (count != wanted) return 0;
+    for (i = 0; i != wanted; ++i) {
+        int found = 0;
+        for (k = 0; k != count; ++k) found += ids[k] == want[i];
+        if (found != 1) return 0;
+    }
+    return 1;
+}
+
+static long own_tid(void)
+{
+    return syscall(SYS_gettid);
+}
+
+/* Checks 48 and 50: a thread that records its gettid() and its
+   /proc/thread-self link, then blocks until hold_pipe's write end
+   closes. */
+struct tid_report {
+    long tid;
+    char link[64];
+    volatile int ready;
+};
+static int hold_pipe[2];
+
+static void *tid_thread(void *argument)
+{
+    struct tid_report *report = argument;
+    ssize_t length;
+    char byte;
+    report->tid = own_tid();
+    length = readlink("/proc/thread-self", report->link,
+        sizeof(report->link) - 1);
+    report->link[length > 0 ? length : 0] = '\0';
+    __sync_synchronize();
+    report->ready = 1;
+    while (read(hold_pipe[0], &byte, 1) < 0 && errno == EINTR) {}
+    return 0;
+}
+
+static int wait_ready(struct tid_report *report)
+{
+    int i;
+    for (i = 0; i != 5000 && !report->ready; ++i) usleep(1000);
+    __sync_synchronize();
+    return report->ready;
 }
 
 /* Check 46: one thread rewinds a directory fd while another reads it. */
@@ -563,7 +656,7 @@ int main(int argc, char **argv)
         length = read_all(fd, text, sizeof(text));
         close(fd);
         errno = 0;
-        if (length <= 0 || strcmp(text, "2147483647\n") != 0) fail(37);
+        if (length <= 0 || strcmp(text, "32768\n") != 0) fail(37);
         if (!expect_errno((int)read(directory, text, sizeof(text)), EBADF) ||
                 !expect_errno((int)syscall(SYS_getdents64, directory,
                     entries, sizeof(entries)), EBADF))
@@ -842,6 +935,165 @@ int main(int argc, char **argv)
         if (count < 0) fail(46);
         close(stress_fd);
     }
+
+    /* 47 */
+    {
+        long ids[1024];
+        int count = list_numbers("/proc", ids, 1024, 0), k;
+        if (count <= 0) fail(47);
+        for (k = 0; k != count; ++k)
+            if (ids[k] < 2 || ids[k] > 32767) {
+                fprintf(stderr, "procfs-basic: /proc lists %ld\n", ids[k]);
+                errno = 0;
+                fail(47);
+            }
+    }
+
+    /* 48, and the threads check 50 lists */
+    {
+        struct tid_report reports[2];
+        pthread_t threads[2];
+        char want[64];
+        long ids[16], wanted[3];
+        int k, count;
+        memset(reports, 0, sizeof(reports));
+        length = readlink("/proc/self", link, sizeof(link) - 1);
+        if (length <= 0) fail(48);
+        link[length] = '\0';
+        if (strtol(link, 0, 10) != (long)getpid() || !numeric_name(link)) {
+            errno = 0;
+            fail(48);
+        }
+        if (own_tid() != (long)getpid()) { errno = 0; fail(48); }
+        length = readlink("/proc/thread-self", link, sizeof(link) - 1);
+        if (length <= 0) fail(48);
+        link[length] = '\0';
+        snprintf(want, sizeof(want), "%d/task/%ld", (int)getpid(), own_tid());
+        if (strcmp(link, want) != 0) { errno = 0; fail(48); }
+        if (pipe(hold_pipe) != 0) fail(48);
+        for (k = 0; k != 2; ++k)
+            if (pthread_create(&threads[k], 0, tid_thread, &reports[k]) != 0)
+                fail(48);
+        for (k = 0; k != 2; ++k) {
+            if (!wait_ready(&reports[k])) { errno = 0; fail(48); }
+            snprintf(want, sizeof(want), "%d/task/%ld", (int)getpid(),
+                reports[k].tid);
+            if (reports[k].tid == (long)getpid() ||
+                    strcmp(reports[k].link, want) != 0) {
+                errno = 0;
+                fail(48);
+            }
+        }
+        /* 50, the caller's own threads */
+        snprintf(want, sizeof(want), "/proc/%d/task", (int)getpid());
+        count = list_numbers(want, ids, 16, 1);
+        wanted[0] = (long)getpid();
+        wanted[1] = reports[0].tid;
+        wanted[2] = reports[1].tid;
+        if (!same_ids(ids, count, wanted, 3)) { errno = 0; fail(50); }
+        close(hold_pipe[1]);
+        for (k = 0; k != 2; ++k) pthread_join(threads[k], 0);
+        close(hold_pipe[0]);
+    }
+
+    /* 49, and a forked child's threads (50) */
+    {
+        int report_pipe[2];
+        long child_ids[2], ids[16];
+        pid_t child;
+        char path[64], *close_paren;
+        int ppid, pgrp, session, count, status;
+        char state;
+        if (pipe(report_pipe) != 0 || pipe(hold_pipe) != 0) fail(49);
+        child = fork();
+        if (child < 0) fail(49);
+        if (child == 0) {
+            struct tid_report report;
+            pthread_t thread;
+            memset(&report, 0, sizeof(report));
+            close(report_pipe[0]);
+            close(hold_pipe[1]);
+            child_ids[0] = (long)getpid();
+            if (pthread_create(&thread, 0, tid_thread, &report) != 0 ||
+                    !wait_ready(&report))
+                _exit(1);
+            child_ids[1] = report.tid;
+            if (write(report_pipe[1], child_ids, sizeof(child_ids)) !=
+                    (ssize_t)sizeof(child_ids))
+                _exit(1);
+            pthread_join(thread, 0);    /* until the parent closes */
+            _exit(0);
+        }
+        close(report_pipe[1]);
+        close(hold_pipe[0]);
+        if (read(report_pipe[0], child_ids, sizeof(child_ids)) !=
+                (ssize_t)sizeof(child_ids) || child_ids[0] != (long)child) {
+            errno = 0;
+            fail(49);
+        }
+        snprintf(path, sizeof(path), "/proc/%d/stat", (int)child);
+        fd = open(path, O_RDONLY);
+        if (fd < 0) fail(49);
+        length = read_all(fd, text, sizeof(text));
+        close(fd);
+        close_paren = length > 0 ? strrchr(text, ')') : 0;
+        if (close_paren == 0 || sscanf(close_paren + 1, " %c %d %d %d",
+                &state, &ppid, &pgrp, &session) != 4) {
+            errno = 0;
+            fail(49);
+        }
+        if (ppid != (int)getpid() || pgrp != (int)getpgrp() ||
+                session != (int)getsid(0)) {
+            fprintf(stderr, "procfs-basic: child stat ppid %d pgrp %d "
+                "session %d, want %d %d %d\n", ppid, pgrp, session,
+                (int)getpid(), (int)getpgrp(), (int)getsid(0));
+            errno = 0;
+            fail(49);
+        }
+        snprintf(path, sizeof(path), "/proc/%d/status", (int)child);
+        fd = open(path, O_RDONLY);
+        if (fd < 0) fail(49);
+        length = read_all(fd, text, sizeof(text));
+        close(fd);
+        {
+            char *line = length > 0 ? strstr(text, "\nPPid:\t") : 0;
+            if (line == 0 || atoi(line + 7) != (int)getpid()) {
+                errno = 0;
+                fail(49);
+            }
+        }
+        /* 50, another process's threads */
+        snprintf(path, sizeof(path), "/proc/%d/task", (int)child);
+        count = list_numbers(path, ids, 16, 1);
+        if (!same_ids(ids, count, child_ids, 2)) {
+            int k;
+            fprintf(stderr, "procfs-basic: child task lists %d:", count);
+            for (k = 0; k < count; ++k) fprintf(stderr, " %ld", ids[k]);
+            fprintf(stderr, ", want %ld %ld\n", child_ids[0], child_ids[1]);
+            errno = 0;
+            fail(50);
+        }
+        close(hold_pipe[1]);
+        close(report_pipe[0]);
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+                WEXITSTATUS(status) != 0) {
+            errno = 0;
+            fail(49);
+        }
+    }
+
+    /* 51 */
+    if (geteuid() != 0) {
+        if (!expect_errno(stat("/proc/1", &file_status), ENOENT)) fail(51);
+        if (!expect_errno(open("/proc/1/stat", O_RDONLY), ENOENT)) fail(51);
+    }
+
+    /* 52 */
+    fd = open("/proc/sys/kernel/pid_max", O_RDONLY);
+    if (fd < 0) fail(52);
+    length = read_all(fd, text, sizeof(text));
+    close(fd);
+    if (length <= 0 || strcmp(text, "32768\n") != 0) { errno = 0; fail(52); }
 
     /* 35: execs this fixture, so it runs last */
     {

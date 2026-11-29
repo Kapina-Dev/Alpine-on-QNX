@@ -104,9 +104,11 @@ static uint64_t pid_identity(pid_t pid)
         return identity_start;
     }
     /* Its own scope: a hidden fd, closed again unless an outer procfs
-       scope holds the cache. */
+       scope holds the cache.  procfs_process_identity never replaces a
+       cached process, so a table call made inside a scope can't swap the
+       process a /proc generator holds. */
     procfs_scope_enter();
-    start = procfs_process_start_time((int32_t)pid);
+    start = procfs_process_identity(pid);
     procfs_scope_leave();
     if (self && start != 0) {
         identity_start = start;

@@ -68,6 +68,75 @@ run_rootfs_fixture procfs-others
 # children: at most 250 ms per pass, and linear in the pid count.
 run_rootfs_fixture procfs-bench
 
+# One device-wide numbering (Phase 6 part 1): two cores started separately
+# list one sleeping guest under the same guest id, and a native QNX sleep
+# started here under the same small id (created on first sight).  Each
+# core runs a busybox sh script that matches /proc/*/cmdline against the
+# two sleeps' marker arguments (passed in, so its own argv never matches).
+two_cores_check()
+{
+    echo "=== procfs: two cores list the same ids ==="
+    script=/tmp/linuxemu-procfs-two-cores.sh
+    scratch="$project_dir/build/procfs-two-cores.$$"
+    mkdir -p "$scratch" || return 1
+    cat > "$alpine_root$script" <<'SCRIPT'
+for d in /proc/[0-9]*; do
+    c=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
+    case "$c" in
+        "sleep $1 ") echo "guest=${d#/proc/}" ;;
+        "sleep $2 ") echo "native=${d#/proc/}" ;;
+    esac
+done
+SCRIPT
+    "$linuxemu" --linuxemu-exec "$alpine_root" / "$alpine_root/bin/busybox" \
+        sleep 53 > /dev/null 2>&1 &
+    guest_sleep=$!
+    sleep 59 &
+    native_sleep=$!
+    two_status=1
+    tries=0
+    while [ "$tries" -lt 10 ]; do
+        "$linuxemu" --linuxemu-exec "$alpine_root" / "$alpine_root/bin/busybox" \
+            sh "$script" 53 59 > "$scratch/first" 2>&1
+        if grep -q '^guest=' "$scratch/first" &&
+                grep -q '^native=' "$scratch/first"; then
+            break
+        fi
+        sleep 1
+        tries=$((tries + 1))
+    done
+    "$linuxemu" --linuxemu-exec "$alpine_root" / "$alpine_root/bin/busybox" \
+        sh "$script" 53 59 > "$scratch/second" 2>&1
+    echo "first core:"; cat "$scratch/first"
+    echo "second core:"; cat "$scratch/second"
+    guest_id=$(sed -n 's/^guest=//p' "$scratch/first")
+    native_id=$(sed -n 's/^native=//p' "$scratch/first")
+    if [ -z "$guest_id" ] || [ -z "$native_id" ]; then
+        echo "two cores: the first core did not list both sleeps" >&2
+    elif ! cmp -s "$scratch/first" "$scratch/second"; then
+        echo "two cores: the cores list different ids" >&2
+    elif [ "$(wc -l < "$scratch/first")" -ne 2 ]; then
+        echo "two cores: a sleep is listed more than once" >&2
+    elif [ "$guest_id" -lt 2 ] || [ "$guest_id" -gt 32767 ] ||
+            [ "$native_id" -lt 2 ] || [ "$native_id" -gt 32767 ]; then
+        echo "two cores: an id is outside 2..32767" >&2
+    else
+        two_status=0
+    fi
+    kill "$guest_sleep" "$native_sleep" 2>/dev/null
+    wait "$guest_sleep" 2>/dev/null
+    wait "$native_sleep" 2>/dev/null
+    rm -f "$alpine_root$script"
+    rm -rf "$scratch"
+    return "$two_status"
+}
+if two_cores_check; then
+    echo "procfs two cores ok"
+else
+    echo "procfs two cores FAILED"
+    failures=$((failures + 1))
+fi
+
 # "names": the fixture names its threads
 # and starts the helper threads; phase5-others-probe --threads reads the
 # QNX thread names of its pid, which must be exactly the Linux comms and the
@@ -94,8 +163,10 @@ procfs_names_check()
         sleep 1
         waited=$((waited + 1))
     done
-    pid=$(sed -n 's/^pid=//p' "$scratch/out")
-    if [ -z "$pid" ] || ! grep -q '^ready' "$scratch/out"; then
+    # The probe reads QNX threads: the core's QNX pid is the background
+    # job's (the fixture's own pid= line is its guest id since Phase 6).
+    pid=$names_pid
+    if ! grep -q '^ready' "$scratch/out"; then
         echo "procfs-others names: the fixture did not get ready:" >&2
         cat "$scratch/out" >&2
         names_status=1

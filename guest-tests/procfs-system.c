@@ -23,7 +23,7 @@
  *      just before gave, and L one of them
  *   16 uuid: two reads, 36 chars + \n, lowercase hex 8-4-4-4-12, version 4,
  *      variant 89ab, different
- *   17 pid_max "2147483647\n"; overcommit_memory "2\n"
+ *   17 pid_max "32768\n" (Phase 6 part 1); overcommit_memory "2\n"
  *   18 mounts: first line mounts "/" with a source and a type; proc, sysfs
  *      and devpts lines; getmntent on a symlink to /proc/mounts gives the
  *      same first entry
@@ -368,7 +368,7 @@ static void check_uuid(void)
 static void check_constants(void)
 {
     if (slurp("/proc/sys/kernel/pid_max", body, sizeof(body)) < 0 ||
-            strcmp(body, "2147483647\n") != 0)
+            strcmp(body, "32768\n") != 0)
         fail_plain(17);
     if (slurp("/proc/sys/vm/overcommit_memory", body, sizeof(body)) < 0 ||
             strcmp(body, "2\n") != 0)

@@ -10,6 +10,7 @@
 #include "linux_procfs.h"
 #include "linux_procfs_process.h"
 #include "guest_fd.h"
+#include "guest_pid.h"
 #include "linux_netif.h"
 
 #include <devctl.h>
@@ -82,11 +83,10 @@ static int generate_uptime(struct procfs_buffer *b)
         (unsigned long long)(idle / 100u), (unsigned)(idle % 100u));
 }
 
-/* QNX pids use the full positive int range (documented as above Linux's
-   4194304). */
+/* Guest ids are 2..32767 (guest_pid.h), Linux's default limit. */
 static int generate_pid_max(struct procfs_buffer *b)
 {
-    return procfs_printf(b, "2147483647\n");
+    return procfs_printf(b, "%d\n", GUEST_PID_MAX);
 }
 
 /* QNX commits anonymous memory when it is mapped, which is Linux's mode 2
@@ -229,7 +229,7 @@ static int generate_loadavg(struct procfs_buffer *b)
     int result = procfs_thread_counts(&running, &total, &last_pid);
     if (result != 0) return result;
     return procfs_printf(b, "0.00 0.00 0.00 %u/%u %d\n", running, total,
-        (int)last_pid);
+        (int)procfs_shown_pid(last_pid));
 }
 
 /* A version-4 random UUID from /dev/urandom. */
@@ -1277,7 +1277,7 @@ static int generate_status(struct procfs_buffer *b)
     v.state = s.state;
     v.tgid = procfs_pid();
     v.pid = shown_pid();
-    v.ppid = (int32_t)getppid();
+    v.ppid = guest_pid_parent();
     v.uid[0] = (unsigned)getuid();
     v.uid[1] = v.uid[3] = (unsigned)euid;
     v.uid[2] = (unsigned)(s.have_info ? s.info.suid : euid);
@@ -1348,8 +1348,9 @@ static int generate_stat_of(struct procfs_buffer *b, int whole)
         "%d (%s) %c %d %d %d 0 0 0 0 0 0 0 %llu %llu 0 0 %d %d %u 0 %llu "
         "%llu %llu 0 %lu %lu %lu 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "
         "%lu %lu %lu %lu 0\n",
-        (int)shown_pid(), s.thread.name, s.state, (int)getppid(),
-        (int)getpgid(0), (int)getsid(0), utime, stime, 20 + nice, nice,
+        (int)shown_pid(), s.thread.name, s.state, (int)guest_pid_parent(),
+        (int)procfs_shown_pid(getpgid(0)), (int)procfs_shown_pid(getsid(0)),
+        utime, stime, 20 + nice, nice,
         s.thread.count, start, (unsigned long long)s.vm_bytes,
         (unsigned long long)s.resident_pages, (unsigned long)start_code,
         (unsigned long)end_code, (unsigned long)start_stack,

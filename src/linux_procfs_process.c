@@ -19,6 +19,7 @@
  */
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "guest_pid.h"
 #include "linux_procfs_process.h"
 
 #include <devctl.h>
@@ -37,7 +38,7 @@
 
 #define LINUXEMU_CORE_SECTION ".linuxemu.core"
 #define LINUXEMU_CORE_MARKER "linuxemu-core-v1"
-/* QNX tids a shown tid can name: pid + n - 1 for n in 1..QNX_TID_LIMIT. */
+/* The highest QNX tid looked at in a process. */
 #define QNX_TID_LIMIT 65535
 
 static int host_error(void)
@@ -86,6 +87,29 @@ int procfs_process_get(int32_t pid, struct procfs_process **out)
     cached_state = CACHE_OPEN;
     *out = &cached;
     return 0;
+}
+
+uint64_t procfs_process_identity(pid_t pid)
+{
+    struct procfs_process *p;
+    debug_process_t info;
+    char path[64];
+    uint64_t start = 0;
+    int fd;
+
+    if (cached_state != CACHE_EMPTY && cached.pid == pid)
+        return cached_state == CACHE_OPEN ? cached.info.start_time : 0;
+    /* Nobody holds an empty cache: fill it, for a get that follows. */
+    if (cached_state == CACHE_EMPTY)
+        return procfs_process_get(pid, &p) == 0 ? p->info.start_time : 0;
+    if (pid <= 0) return 0;
+    snprintf(path, sizeof(path), "/proc/%d/as", (int)pid);
+    fd = guest_fd_open_hidden(path, O_RDONLY);
+    if (fd < 0) return 0;
+    if (devctl(fd, DCMD_PROC_INFO, &info, sizeof(info), 0) == EOK)
+        start = info.start_time;
+    close(fd);
+    return start;
 }
 
 /* ---- QNX files of a process, read inside one window ---- */
@@ -743,24 +767,98 @@ int procfs_thread_counts(unsigned *running, unsigned *total,
     return 0;
 }
 
-/* ---- thread ids ---- */
+/* ---- guest ids (Phase 6 part 1) ---- */
 
-int32_t procfs_shown_tid(int32_t pid, int qnx_tid)
+int32_t procfs_shown_pid(pid_t qnx)
 {
-    if (qnx_tid < 1 || pid > 0x7fffffff - (qnx_tid - 1)) return 0;
-    return pid + (qnx_tid - 1);
+    int32_t id;
+    if (qnx <= 0) return 0;
+    id = guest_pid_from_qnx(qnx);
+    return id > 0 ? id : 0;
 }
 
-int procfs_qnx_tid(int32_t pid, int32_t shown)
+struct tid_collection {
+    int *qnx_tids;
+    size_t count, capacity;
+    int failed;
+};
+
+static void collect_tid(const debug_thread_t *thread, const char *name,
+    void *context)
 {
-    if (shown < pid || shown - pid >= QNX_TID_LIMIT) return 0;
-    return (int)(shown - pid) + 1;
+    struct tid_collection *c = context;
+    (void)name;
+    if (c->failed) return;
+    if (c->count == c->capacity) {
+        size_t capacity = c->capacity == 0 ? 16 : c->capacity * 2;
+        int *grown = realloc(c->qnx_tids, capacity * sizeof(*grown));
+        if (grown == 0) {
+            c->failed = 1;
+            return;
+        }
+        c->qnx_tids = grown;
+        c->capacity = capacity;
+    }
+    c->qnx_tids[c->count++] = (int)thread->tid;
+}
+
+int procfs_process_tids(pid_t qnx, int32_t pid, int32_t **tids,
+    int **qnx_tids, size_t *count)
+{
+    struct tid_collection c = { 0, 0, 0, 0 };
+    struct procfs_process *p;
+    int32_t *ids;
+    size_t i, used = 0;
+    int linuxemu;
+
+    /* First the QNX side, with the cached process... */
+    if (procfs_process_get(qnx, &p) != 0) return -ENOENT;
+    linuxemu = procfs_process_is_linuxemu(p);
+    if (linuxemu < 0) return -ENOENT;
+    (void)procfs_process_threads(p, collect_tid, &c);
+    if (c.failed) {
+        free(c.qnx_tids);
+        return -ENOMEM;
+    }
+    /* ...then, p no longer used, the table. */
+    ids = malloc((c.count != 0 ? c.count : 1) * sizeof(*ids));
+    if (ids == 0) {
+        free(c.qnx_tids);
+        return -ENOMEM;
+    }
+    for (i = 0; i != c.count; ++i) {
+        int32_t id = c.qnx_tids[i] == 1 ? pid : linuxemu ?
+            guest_pid_lookup(qnx, c.qnx_tids[i]) :
+            guest_pid_id(qnx, c.qnx_tids[i]);
+        if (id <= 0) continue;
+        ids[used] = id;
+        c.qnx_tids[used++] = c.qnx_tids[i];
+    }
+    *tids = ids;
+    *qnx_tids = c.qnx_tids;
+    *count = used;
+    return 0;
+}
+
+int procfs_process_qnx_tid(pid_t qnx, int32_t pid, int32_t tid)
+{
+    enum guest_pid_kind kind;
+    pid_t owner;
+    int qnx_tid;
+
+    if (tid == pid) return 1;
+    if (guest_pid_resolve(tid, &owner, &qnx_tid, &kind) != 0 ||
+            kind != GUEST_PID_THREAD || owner != qnx || qnx_tid < 2 ||
+            qnx_tid > QNX_TID_LIMIT)
+        return 0;
+    return qnx_tid;
 }
 
 /* ---- the per-process files of another process ----
 
-   Each generator works on the row's pid (procfs_pid()) and, below task/,
-   its shown tid (procfs_tid()).  A process that ends or execs between the
+   Each generator works on the row's process (procfs_row_qnx_pid(), shown
+   as procfs_pid()) and, below task/, its thread (procfs_row_qnx_tid(),
+   shown as procfs_tid()).  A process that ends or execs between the
    listing and the read gives a whole file or ESRCH: everything is read
    from sources taken in this call, and a source that has gone is ESRCH,
    never a short or default line. */
@@ -787,7 +885,7 @@ pid_t procfs_process_group(int32_t pid, int session)
 static int row_process(struct procfs_process **p, int *linuxemu)
 {
     int kind;
-    if (procfs_process_get(procfs_pid(), p) != 0) return -ESRCH;
+    if (procfs_process_get(procfs_row_qnx_pid(), p) != 0) return -ESRCH;
     kind = procfs_process_is_linuxemu(*p);
     if (kind < 0) return -ESRCH;
     if (linuxemu != 0) *linuxemu = kind;
@@ -850,7 +948,7 @@ static int other_sample(struct other_sample *s, int whole)
     memset(s, 0, sizeof(*s));
     result = row_process(&s->p, 0);
     if (result != 0) return result;
-    s->threads.want = whole ? 0 : procfs_qnx_tid(procfs_pid(), procfs_tid());
+    s->threads.want = whole ? 0 : procfs_row_qnx_tid();
     if (!whole && s->threads.want == 0) return -ESRCH;
     (void)procfs_process_threads(s->p, other_thread_visit, &s->threads);
     /* No visible thread left (a zombie), or not the row's thread. */
@@ -879,8 +977,8 @@ int procfs_other_comm(struct procfs_buffer *b)
     if (result != 0) return result;
     name[0] = '\0';
     if (procfs_tid() != procfs_pid()) {
-        result = procfs_process_thread(p, procfs_qnx_tid(procfs_pid(),
-            procfs_tid()), &thread, name);
+        result = procfs_process_thread(p, procfs_row_qnx_tid(), &thread,
+            name);
         if (result != 0) return result;
     }
     result = row_comm(p, name, comm);
@@ -920,11 +1018,15 @@ int procfs_other_oom_score_adj(struct procfs_buffer *b)
    vsize, rss; every other field is 0, the address fields included (Linux
    zeroes them for a process the reader can't ptrace).  whole: the
    process's state (its main thread's), CPU and start time; otherwise
-   (task/<tid>) the thread's, its CPU time all as utime. */
+   (task/<tid>) the thread's, its CPU time all as utime.  ppid, pgrp and
+   session are QNX pids, shown as guest ids: translated after the cached
+   process's last use. */
 int procfs_other_stat(struct procfs_buffer *b, int whole)
 {
     struct other_sample s;
-    unsigned long long utime, stime = 0, start;
+    unsigned long long utime, stime = 0, start, vsize;
+    pid_t parent, group, session;
+    int32_t shown_parent, shown_group, shown_session;
     int result = other_sample(&s, whole), i;
 
     if (result != 0) return result;
@@ -936,14 +1038,25 @@ int procfs_other_stat(struct procfs_buffer *b, int whole)
         utime = procfs_ticks(s.thread->sutime);
         start = procfs_boot_ticks(s.thread->start_time);
     }
+    vsize = (unsigned long long)procfs_process_vm_bytes(s.p->as_fd);
+    parent = (pid_t)s.p->info.parent;
+    group = (pid_t)s.p->info.pgrp;
+    session = (pid_t)s.p->info.sid;
+    s.p = 0;
+    /* Each distinct QNX pid translated once (a table lookup reads the
+       subject's start time; a group is often its session too). */
+    shown_parent = procfs_shown_pid(parent);
+    shown_group = group == parent ? shown_parent : procfs_shown_pid(group);
+    shown_session = session == group ? shown_group :
+        session == parent ? shown_parent : procfs_shown_pid(session);
     result = procfs_printf(b,
         "%d (%s) %c %d %d %d 0 0 0 0 0 0 0 %llu %llu 0 0 20 0 %u 0 %llu "
         "%llu %llu",
         (int)procfs_tid(), s.comm, procfs_state_letter(s.thread->state),
-        (int)s.p->info.parent, (int)s.p->info.pgrp, (int)s.p->info.sid,
-        utime, stime, s.threads.count, start,
-        (unsigned long long)procfs_process_vm_bytes(s.p->as_fd),
-        (unsigned long long)procfs_process_resident_pages(procfs_pid()));
+        (int)shown_parent, (int)shown_group, (int)shown_session,
+        utime, stime, s.threads.count, start, vsize,
+        (unsigned long long)procfs_process_resident_pages(
+            procfs_row_qnx_pid()));
     /* Fields 25 to 52. */
     for (i = 25; result == 0 && i <= 52; ++i) result = procfs_append(b, " 0", 2);
     if (result == 0) result = procfs_append(b, "\n", 1);
@@ -971,7 +1084,6 @@ int procfs_other_status(struct procfs_buffer *b)
     v.state = procfs_state_letter(s.thread->state);
     v.tgid = procfs_pid();
     v.pid = procfs_tid();
-    v.ppid = (int32_t)s.p->info.parent;
     v.uid[0] = (unsigned)s.p->info.uid;
     v.uid[1] = v.uid[3] = (unsigned)s.p->info.euid;
     v.uid[2] = (unsigned)s.p->info.suid;
@@ -979,10 +1091,12 @@ int procfs_other_status(struct procfs_buffer *b)
     v.gid[1] = v.gid[3] = (unsigned)s.p->info.egid;
     v.gid[2] = (unsigned)s.p->info.sgid;
     v.vm_kb = procfs_process_vm_bytes(s.p->as_fd) / 1024u;
-    v.rss_kb = procfs_process_resident_pages(procfs_pid()) * kb;
+    v.rss_kb = procfs_process_resident_pages(procfs_row_qnx_pid()) * kb;
     v.anon_kb = s.p->info.private_mem / 1024u;
     v.threads = s.threads.count;
     v.cpus = cpus;
+    /* The table last, the cached process no longer used. */
+    v.ppid = procfs_shown_pid((pid_t)s.p->info.parent);
     return procfs_write_status(b, &v);
 }
 
@@ -995,7 +1109,7 @@ int procfs_other_statm(struct procfs_buffer *b)
     int result = row_process(&p, 0);
 
     if (result != 0) return result;
-    resident = procfs_process_resident_pages(procfs_pid());
+    resident = procfs_process_resident_pages(procfs_row_qnx_pid());
     anon_pages = p->info.private_mem / page;
     shared = resident > anon_pages ? resident - anon_pages : 0;
     return procfs_printf(b, "%llu %llu %llu 0 0 0 0\n",

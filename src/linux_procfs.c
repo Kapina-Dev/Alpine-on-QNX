@@ -90,7 +90,9 @@ int procfs_append(struct procfs_buffer *b, const void *data, size_t length)
    generated. */
 struct row_context {
     unsigned index;
-    int32_t pid, tid;
+    int32_t pid, tid;       /* guest ids */
+    pid_t qnx;              /* the QNX pid behind pid (0: unknown) */
+    int qnx_tid;            /* another process's QNX tid behind tid */
     int fd;
 };
 
@@ -113,6 +115,16 @@ int32_t procfs_pid(void)
 int32_t procfs_tid(void)
 {
     return current.tid;
+}
+
+pid_t procfs_row_qnx_pid(void)
+{
+    return current.qnx;
+}
+
+int procfs_row_qnx_tid(void)
+{
+    return current.qnx_tid;
 }
 
 int procfs_fd_number(void)
@@ -138,6 +150,8 @@ static void context_default(struct row_context *context)
     context->index = 0;
     context->pid = procfs_self_pid();
     context->tid = guest_thread_tid();
+    context->qnx = getpid();
+    context->qnx_tid = 0;
     context->fd = -1;
 }
 
@@ -173,14 +187,16 @@ static int parse_number(const char **path, uint32_t *value)
          another process any number, bound as fd -1, so its fd/N rows
          exist and their generator answers EACCES (Linux refuses the
          lookup without ptrace access) rather than ENOENT;
-     %p  the caller's pid or any of its guest tids, else any visible pid
-         (procfs_process_get; its main thread is the tid); a number that is
-         both one of self's tids and some QNX pid is self's tid (Phase 6
-         removes the overlap);
-     %t  for the caller one of its guest tids; for another process a
-         shown tid (pid + n - 1) of a live thread that isn't a helper.
+     %p  the caller's pid or any of its guest tids, else the guest pid of
+         a visible process (the table's QNX pid, then procfs_process_get;
+         its main thread is the tid).  Another process's thread id is no
+         %p (ENOENT);
+     %t  for the caller one of its guest tids; for another process the
+         guest tid of a live thread that isn't a helper
+         (procfs_process_qnx_tid).
    Must run inside a scope: another pid's as file is opened once per
-   scope. */
+   scope.  Each id is translated (a table call) before the process is
+   got. */
 static int bind_lookup(char kind, uint32_t value, struct row_context *context)
 {
     int32_t number = (int32_t)value;
@@ -203,17 +219,25 @@ static int bind_lookup(char kind, uint32_t value, struct row_context *context)
         return 1;
     }
     if (any_number) {
-        if (kind == 'p') context->pid = number;
+        if (kind == 'p') {
+            context->pid = number;
+            context->qnx = 0;
+        }
         context->tid = number;
+        context->qnx_tid = 0;
         return 1;
     }
     if (kind == 'p') {
+        pid_t qnx;
         if (guest_thread_exists(number)) context->tid = number;
         else if (number == procfs_self_pid())
             context->tid = guest_thread_main_tid();
-        else if (procfs_process_get(number, &process) == 0) {
+        else if ((qnx = guest_pid_to_qnx(number)) > 0 &&
+                procfs_process_get(qnx, &process) == 0) {
             context->pid = number;
             context->tid = number;
+            context->qnx = qnx;
+            context->qnx_tid = 1;
         } else return 0;
         return 1;
     }
@@ -222,11 +246,13 @@ static int bind_lookup(char kind, uint32_t value, struct row_context *context)
     } else {
         debug_thread_t thread;
         char name[32];
-        int qnx_tid = procfs_qnx_tid(context->pid, number);
+        int qnx_tid = procfs_process_qnx_tid(context->qnx, context->pid,
+            number);
         if (qnx_tid == 0 ||
-                procfs_process_get(context->pid, &process) != 0 ||
+                procfs_process_get(context->qnx, &process) != 0 ||
                 procfs_process_thread(process, qnx_tid, &thread, name) != 0)
             return 0;
+        context->qnx_tid = qnx_tid;
     }
     context->tid = number;
     return 1;
@@ -298,7 +324,7 @@ static const struct procfs_file *file_row(const char *guest_path)
 
 /* Expanding the rows below a directory, for a listing: each placeholder
    past the directory takes its listed values (%u each CPU, %t each guest
-   tid or, for another process, each shown tid, %d each open fd of the
+   tid or, for another process, each guest tid, %d each open fd of the
    caller), and visit sees each complete path whose row is present, with
    that row.  A nonzero visit result stops the expansion and is kept.  A %d
    deeper than the listed directory's children isn't enumerated: its fd/
@@ -335,17 +361,6 @@ struct tid_step {
     size_t used;
     const char *rest;
 };
-
-static void expand_other_tid(const debug_thread_t *thread, const char *name,
-    void *argument)
-{
-    struct tid_step *step = argument;
-    int32_t tid = procfs_shown_tid(step->e->bound.pid, (int)thread->tid);
-    (void)name;
-    if (step->e->result != 0 || tid == 0) return;
-    step->e->bound.tid = tid;
-    expand_number(step->e, step->used, step->rest, (uint32_t)tid);
-}
 
 static void expand_tid(int32_t tid, const char *name, pthread_t host,
     void *argument)
@@ -412,14 +427,27 @@ static void expand(struct expansion *e, size_t used, const char *rest)
         guest_fd_for_each_open(expand_fd, &step);
     } else if (mark[1] == 't') {
         struct tid_step step;
-        struct procfs_process *process;
         step.e = e;
         step.used = used;
         step.rest = mark + 2;
         if (e->bound.pid == procfs_self_pid())
             guest_thread_for_each(expand_tid, &step);
-        else if (procfs_process_get(e->bound.pid, &process) == 0)
-            (void)procfs_process_threads(process, expand_other_tid, &step);
+        else {
+            /* The ids first (table calls), then each row. */
+            int32_t *tids;
+            int *qnx_tids;
+            size_t count, k;
+            if (procfs_process_tids(e->bound.qnx, e->bound.pid, &tids,
+                    &qnx_tids, &count) != 0)
+                return;
+            for (k = 0; k != count && e->result == 0; ++k) {
+                e->bound.tid = tids[k];
+                e->bound.qnx_tid = qnx_tids[k];
+                expand_number(e, used, mark + 2, (uint32_t)tids[k]);
+            }
+            free(tids);
+            free(qnx_tids);
+        }
     }
 }
 
@@ -665,10 +693,12 @@ static void fill_stat(const char *guest_path, enum node_kind kind,
     if (per_process(guest_path)) {
         int32_t pid = path_pid(guest_path);
         struct procfs_process *process;
+        pid_t qnx;
         if (pid == procfs_self_pid()) {
             out->st_uid = geteuid();
             out->st_gid = getegid();
-        } else if (procfs_process_get(pid, &process) == 0) {
+        } else if ((qnx = guest_pid_to_qnx(pid)) > 0 &&
+                procfs_process_get(qnx, &process) == 0) {
             out->st_uid = process->info.euid;
             out->st_gid = process->info.egid;
         }
@@ -778,8 +808,11 @@ int32_t linux_procfs_statfs(const char *guest_path, size_t guest_size,
    at open) with its read position (name_offset is where the cursor's
    record starts), the inode of ".." and the guest path.  A node of another
    process also keeps that process's QNX start time from when it was
-   bound (bound_start, else 0), so a read after the pid has been reaped
-   and reused is ESRCH instead of the new process's text. */
+   bound (bound_start, else 0) and its QNX pid (bound_qnx), so a read
+   after the process has gone and its pid (guest or QNX) has been reused
+   is ESRCH instead of the new process's text.  A binding whose process
+   was already gone (an exec restore) gets BOUND_GONE: always ESRCH. */
+#define BOUND_GONE (~(uint64_t)0)
 struct procfs_data {
     int directory;
     int symlink;
@@ -789,6 +822,7 @@ struct procfs_data {
     size_t count, cursor, name_offset;
     uint64_t parent_inode;
     int32_t bound_pid;
+    pid_t bound_qnx;
     uint64_t bound_start;
     char path[];
 };
@@ -850,6 +884,12 @@ static int list_visit(const char *path, const struct procfs_file *file,
     return 0;
 }
 
+static int compare_ids(const void *a, const void *b)
+{
+    int32_t x = *(const int32_t *)a, y = *(const int32_t *)b;
+    return x < y ? -1 : x > y;
+}
+
 /* Appends one record (DT_DIR, the decimal pid) without list_add's
    duplicate check: the scan's pids are distinct and no static entry is a
    number. */
@@ -877,7 +917,8 @@ static void list_add_pid(struct list_context *list, int32_t pid)
 
 /* Entries of a directory: ".", "..", then each distinct child name in
    table order (each with its d_type byte), and for /proc one entry per
-   visible pid, ascending, from one fresh scan.  The whole call is one
+   visible process, its guest pid (created on first sight for a native
+   one; one gone meanwhile is left out), ascending, from one fresh scan.  The whole call is one
    scope, so presence is checked once per row and another pid's as file is
    opened once. */
 int linux_procfs_list(const char *guest_path, char **names, size_t *count)
@@ -915,7 +956,14 @@ int linux_procfs_list(const char *guest_path, char **names, size_t *count)
         size_t pid_count;
         result = procfs_visible_pids(&pids, &pid_count, 1);
         if (result == 0) {
-            for (i = 0; i != pid_count; ++i) list_add_pid(&list, pids[i]);
+            size_t shown = 0;
+            /* No cached process is in use here: table calls are safe. */
+            for (i = 0; i != pid_count; ++i) {
+                int32_t id = procfs_shown_pid(pids[i]);
+                if (id > 0) pids[shown++] = id;
+            }
+            qsort(pids, shown, sizeof(*pids), compare_ids);
+            for (i = 0; i != shown; ++i) list_add_pid(&list, pids[i]);
             free(pids);
         }
     }
@@ -965,7 +1013,9 @@ static int32_t regenerate_binding(const struct procfs_data *data, int fd)
     int32_t result;
     procfs_scope_enter();
     if (data->bound_start != 0 &&
-            procfs_process_start_time(data->bound_pid) != data->bound_start)
+            (data->bound_start == BOUND_GONE ||
+                procfs_process_start_time(data->bound_qnx) !=
+                    data->bound_start))
         result = -LINUX_ESRCH;
     else {
         result = regenerate(data->path, fd);
@@ -1118,11 +1168,16 @@ static int32_t attach_object(int fd, const char *guest_path,
     data->access = access;
     memcpy(data->path, guest_path, path_length + 1);
     data->bound_pid = path_pid(guest_path);
+    data->bound_qnx = getpid();
     data->bound_start = 0;
     if (data->bound_pid != procfs_self_pid()) {
+        /* The id translated first, then the process got. */
+        data->bound_qnx = guest_pid_to_qnx(data->bound_pid);
         procfs_scope_enter();
-        data->bound_start = procfs_process_start_time(data->bound_pid);
+        if (data->bound_qnx > 0)
+            data->bound_start = procfs_process_start_time(data->bound_qnx);
         procfs_scope_leave();
+        if (data->bound_start == 0) data->bound_start = BOUND_GONE;
     }
     if (directory && !path_only) {
         result = linux_procfs_list(guest_path, &data->names, &data->count);

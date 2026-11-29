@@ -24,6 +24,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 
 struct procfs_buffer { char *data; size_t length, capacity; };
 /* Appends formatted text, growing data with realloc.  0, or -ENOMEM. */
@@ -40,14 +41,17 @@ typedef int32_t (*procfs_write_fn)(const char *data, size_t length);
 enum procfs_kind { PROCFS_FILE, PROCFS_SYMLINK };
 /* path may hold placeholders, each a whole number in the path:
      %u  each CPU number below num_cpu (procfs_index());
-     %p  a pid: the caller's, or any visible pid (one whose QNX
-         /proc/<pid>/as the caller can open; others are ENOENT); a lookup
-         also accepts any of the caller's guest tids (/proc/<own tid>
-         resolves but isn't listed) (procfs_pid()).  The /proc listing
-         takes its pids from one scan (linux_procfs_process.h);
-     %t  each of the caller's guest tids, or for another process each
-         shown tid (pid + QNX tid - 1) of its live non-helper threads
-         (procfs_tid());
+     %p  a guest pid (guest_pid.h): the caller's, or the id of any
+         visible process (one whose QNX /proc/<pid>/as the caller can
+         open; others are ENOENT); a lookup also accepts any of the
+         caller's guest tids (/proc/<own tid> resolves but isn't listed)
+         (procfs_pid(); the QNX pid behind it is procfs_row_qnx_pid()).
+         The /proc listing takes its pids from one scan
+         (linux_procfs_process.h), each given its table id;
+     %t  each of the caller's guest tids, or for another process the
+         guest tid of each live non-helper thread: QNX tid 1 shows as the
+         pid, any other its table id (procfs_tid(); the QNX tid behind
+         another process's is procfs_row_qnx_tid());
      %d  each open guest fd below the hidden base, of the caller only
          (procfs_fd_number()); a lookup accepts a number only while it is
          open.
@@ -74,6 +78,11 @@ struct procfs_file {
 unsigned procfs_index(void);
 int32_t procfs_pid(void);
 int32_t procfs_tid(void);
+/* The QNX pid and, for another process, the QNX tid behind procfs_pid()
+   and procfs_tid() (getpid() and 0 for the caller's own rows; 0 when a
+   binding outlived its process). */
+pid_t procfs_row_qnx_pid(void);
+int procfs_row_qnx_tid(void);
 int procfs_fd_number(void);
 /* The pid /proc shows for the caller (what getpid gives guests). */
 int32_t procfs_self_pid(void);

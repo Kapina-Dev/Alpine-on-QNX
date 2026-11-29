@@ -15,9 +15,13 @@
 #    captured at 5 s and 65 s.  Checks: one CPU meter per CPU; the loop's
 #    CPU meter >= 70%, and at 65 s within 10 points of its row's CPU% (not
 #    a fixed 90%: see check_pane); Mem[ used within 5% of procps free -m; rows for
-#    htop, the busy sh, sshd, and Term49/mksh when running; every USER is
+#    htop, the busy sh, sshd, and Term49/mksh when running; htop's row
+#    under the guest pid its sh wrote; every USER is
 #    this user; htop's QNX fd count the same at both times; htop's
 #    utime+stime grows by at most 12 s; htop alive at 65 s.
+#    Rows show guest pids (Phase 6 part 1), so the busy sh's row is found
+#    by its command and htop's QNX pid (for pidin, the probe and kill) by
+#    its core's QNX arguments.
 # 3. fastfetch --pipe --show-errors -l none (before the install), then
 #    procps ps aux, top -bn1, free, uptime, busybox ps and top -bn1 are
 #    printed (read by hand for the docs).
@@ -280,12 +284,26 @@ while [ ! -s "$rootfs$pidfile" ] && [ "$waited" -lt 5 ]; do
     sleep 1
     waited=$((waited + 1))
 done
-htop_pid=$(cat "$rootfs$pidfile" 2>/dev/null)
-if [ -z "$htop_pid" ]; then
+htop_guest_pid=$(cat "$rootfs$pidfile" 2>/dev/null)
+if [ -z "$htop_guest_pid" ]; then
     fail "htop did not write $pidfile"
     exit 1
 fi
-echo "htop-gate: htop pid=$htop_pid busy pid=$busy_pid"
+# The guest wrote its guest pid; pidin and the probe need the QNX pid: the
+# core whose QNX arguments are the exec form for this rootfs's htop.
+htop_pid=
+waited=0
+while [ -z "$htop_pid" ] && [ "$waited" -lt 5 ]; do
+    htop_pid=$(pidin -F '%a %A' 2>/dev/null | awk -v e="$rootfs/usr/bin/htop" \
+        '$2 ~ /linuxemu/ && $3 == "--linuxemu-exec" && $6 == e { print $1 }')
+    [ -n "$htop_pid" ] || { sleep 1; waited=$((waited + 1)); }
+done
+if [ -z "$htop_pid" ] || [ "$(echo "$htop_pid" | wc -l)" -ne 1 ]; then
+    fail "htop's QNX pid not found (got '$htop_pid')"
+    exit 1
+fi
+echo "htop-gate: htop pid=$htop_pid guest pid=$htop_guest_pid" \
+    "busy QNX pid=$busy_pid"
 sample 5
 sample 65
 
@@ -348,7 +366,8 @@ check_pane()
     # loop's row (meter/row at 5 s: 72.1/59.1, 73.6/69.8, 74.5/58.8,
     # 71.7/60.6; at 65 s: 83.6/82.2, 84.0/83.6, 84.3/78.2, 85.1/84.3,
     # 84.4/84.8), so the two-sided check applies at 65 s only.
-    busy_cpu=$(awk -v p="$busy_pid" '$1 == p { print $9 }' "$scratch/rows.$tag")
+    busy_cpu=$(awk '$12 == "sh" && $13 == "-c" && $14 == "while" { print $9 }' \
+        "$scratch/rows.$tag")
     pinned=$(echo "$meters" | awk -v c=$((ncpu - 1)) '$1 == c { print $2 }')
     echo "htop-gate: ${tag}s CPU $((ncpu - 1)) meter=$pinned%" \
         "busy sh row=$busy_cpu%"
@@ -361,6 +380,9 @@ check_pane()
             "(at 65 s) more than 10 points from the busy sh's $busy_cpu%"
     fi
     grep -q '^htop' "$scratch/cmds.$tag" || fail "${tag}s: no htop row"
+    awk -v p="$htop_guest_pid" '$1 == p && $12 == "htop" { found = 1 }
+        END { exit !found }' "$scratch/rows.$tag" ||
+        fail "${tag}s: no htop row under its guest pid $htop_guest_pid"
     grep -q '^sh -c while' "$scratch/cmds.$tag" ||
         fail "${tag}s: no row for the busy sh"
     grep -q 'sshd' "$scratch/cmds.$tag" || fail "${tag}s: no sshd row"

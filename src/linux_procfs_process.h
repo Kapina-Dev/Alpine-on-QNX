@@ -9,9 +9,17 @@
  * served as it is: it is input to the generators.
  *
  * A pid is visible exactly when open("/proc/<pid>/as", O_RDONLY)
- * succeeds; others are ENOENT everywhere.  QNX tid n of pid p is shown as
- * p + n - 1.  Threads whose QNX name starts with
- * LINUXEMU_INTERNAL_THREAD_PREFIX are Linuxemu's helpers and are skipped.
+ * succeeds; others are ENOENT everywhere.  Threads whose QNX name starts
+ * with LINUXEMU_INTERNAL_THREAD_PREFIX are Linuxemu's helpers and are
+ * skipped.
+ *
+ * Everything here works on QNX pids and tids; the guest ids /proc shows
+ * (guest_pid.h) are given at the edges (Phase 6 part 1).  The cached
+ * process is per thread and the pid table's identity callback reads
+ * through procfs_process_identity, which never replaces a cached entry,
+ * so a table call can't swap the process under a caller's pointer.  The
+ * translations are still made before procfs_process_get or after the
+ * process's last use.
  */
 
 #include "linux_procfs.h"
@@ -64,8 +72,20 @@ int procfs_visible_pids(int32_t **pids, size_t *count, int fresh);
    0 / -errno. */
 int procfs_thread_counts(unsigned *running, unsigned *total,
     int32_t *last_pid);
-int32_t procfs_shown_tid(int32_t pid, int qnx_tid);   /* pid + n - 1 */
-int procfs_qnx_tid(int32_t pid, int32_t shown);      /* n, or 0 if out of range */
+/* The guest tids of qnx's live visible threads, in QNX tid order, into
+   *tids (malloc'd) with their QNX tids in *qnx_tids: QNX tid 1 is shown
+   as pid (the process's guest id), any other as its table id, looked up
+   for a Linuxemu process (its core gives its threads theirs) and created
+   for a native one.  A thread without an id is left out.  Inside a
+   scope; 0 / -errno (-ENOENT when qnx can't be read). */
+int procfs_process_tids(pid_t qnx, int32_t pid, int32_t **tids,
+    int **qnx_tids, size_t *count);
+/* The QNX tid behind guest tid of the process qnx whose guest id is pid:
+   1 for pid itself, a thread id's own QNX tid, else 0. */
+int procfs_process_qnx_tid(pid_t qnx, int32_t pid, int32_t tid);
+/* A QNX pid as /proc shows it: its guest id (created for a live process
+   or group the table hasn't seen), 0 when it has none. */
+int32_t procfs_shown_pid(pid_t qnx);
 
 /* The per-process files of another process (procfs_is_other()), for the
    row procfs_pid()/procfs_tid() name.  0 or -errno: -ESRCH once the
@@ -82,6 +102,11 @@ int procfs_other_statm(struct procfs_buffer *b);
    that its pid still names the same process; 0 when it can't be read.
    Inside a scope only. */
 uint64_t procfs_process_start_time(int32_t pid);
+/* The same for the pid table's identity callback: the cached process's
+   when it is pid, read through the cache when that is empty, else read
+   on its own (a hidden fd opened and closed) so the cached process a
+   caller may hold is never replaced. */
+uint64_t procfs_process_identity(pid_t pid);
 /* The QNX process group (session 0) or session (1) of pid, read from
    DCMD_PROC_INFO in its own scope; -1 when it can't be read.  For
    getsid/getpgid across sessions, which QNX refuses (EPERM) and Linux
