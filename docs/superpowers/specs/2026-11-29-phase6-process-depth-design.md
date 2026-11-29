@@ -159,6 +159,16 @@ part 1 probe has run):
   user's own processes. For pids the user can't read (e.g. another user's
   sender in `si_pid`), only "is gone" (`kill(pid, 0)` → `ESRCH`) applies;
   the probe should look for a better identity token.
+- **Start time moves on `execve`** (probe, 2026-11-29: the QNX pid stays,
+  `start_time` moves 18–35 ms). Decided with the user: the process
+  re-stamps its own slot. Before exec it marks the slot "exec in
+  progress" and passes its guest id to the new image in a hidden,
+  carried `LINUXEMU_GUEST_` variable; the new image checks the slot still
+  holds its QNX pid, records the new start time and clears the mark; a
+  failed exec clears the mark. While the mark is set, the slot is
+  reclaimed only if the process is gone, never on a start-time mismatch.
+  QNX pids wrap after roughly 270,000 forks (probe estimate), so the
+  start-time check stays.
 - **QNX pids are large and can use the top bits.** Guest ids stay within
   2..32767; Linux reserves a robust futex word's top two bits.
 - **Versioned object name.** The dev core and the installed core can run

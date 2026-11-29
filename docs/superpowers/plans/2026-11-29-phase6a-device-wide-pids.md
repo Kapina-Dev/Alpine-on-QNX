@@ -50,6 +50,16 @@ built (decided)" and "Gate for part 1". Device facts are in
   (`kill(qnx_pid, 0)` → `ESRCH`) or its QNX pid now has a different start
   time (`DCMD_PROC_INFO` `start_time`, own processes only). An exited but
   unreaped child is alive (it keeps its id until reaped, as on Linux).
+- **Exec re-stamp (user decision 2026-11-29, after the Task 1 probe found
+  `start_time` moves on `execve`):** before a guest `execve` the core
+  marks its own slot exec-in-progress and puts its guest id in
+  `LINUXEMU_GUEST_PID` (hidden, carried like the other `LINUXEMU_GUEST_`
+  variables). The new image adopts the slot: it checks the slot holds its
+  own QNX pid, records the new start time and clears the mark. A failed
+  exec clears the mark. A marked slot is reclaimed only on `ESRCH`, never
+  on a start-time mismatch. A `LINUXEMU_GUEST_PID` that a guest put in its
+  own environment is ignored (only the core's carried value counts).
+- **Atomics:** GCC `__sync` builtins (the SDK gcc 4.6 has no `__atomic`).
 - **Object name:** default `/linuxemu-pids-<uid>-v1` in `/dev/shmem`,
   mode 0600. `v1` is the layout version: bump it whenever the layout
   changes. The environment variable `LINUXEMU_GUEST_PID_TABLE` overrides
@@ -215,6 +225,13 @@ built (decided)" and "Gate for part 1". Device facts are in
                         enum guest_pid_kind *kind);
   /* Free an id now (thread exit, child reaped).  Idempotent. */
   void guest_pid_release(int32_t id);
+  /* Exec re-stamp: mark own process slot exec-in-progress (0 / -errno);
+     clear the mark after a failed exec; in the new image, adopt the slot:
+     verify it holds qnx_pid, store the current start time, clear the
+     mark.  Adopt returns id, or -ESRCH if the slot isn't ours. */
+  int guest_pid_exec_begin(int32_t id);
+  void guest_pid_exec_abort(int32_t id);
+  int32_t guest_pid_exec_adopt(int32_t id, pid_t qnx_pid);
   ```
   Start-time identity for a QNX pid comes from a callback the table calls
   (`uint64_t (*)(pid_t)`, set with `void guest_pid_set_identity(uint64_t
@@ -242,6 +259,12 @@ built (decided)" and "Gate for part 1". Device facts are in
     one resolves `-ESRCH`.
   - `unrelated`: a `posix_spawn`ed copy of the test, opening the table
     by name, sees the ids the parent created.
+  - `exec-restamp`: after `exec_begin(id)` and a faked start-time change,
+    `guest_pid_id`/allocation sweeps from another process do not reclaim
+    the slot while the owner is alive; `exec_adopt(id, pid)` returns `id`
+    and stores the new start time; a later mismatch reclaims as usual;
+    `exec_adopt` with a different QNX pid → `-ESRCH`; `exec_abort` clears
+    the mark; a marked slot whose owner is SIGKILLed is reclaimed.
 - [ ] **Step 2: Run it; it fails to build** (no `guest_pid.c`).
 - [ ] **Step 3: Implement `src/guest_pid.c`.** The slot layout,
   reverse-index structure and claim protocol are the implementer's,
@@ -257,8 +280,10 @@ built (decided)" and "Gate for part 1". Device facts are in
 **Files:**
 - Modify:
   - `src/linuxemu.c` (start-up: `guest_pid_open`, own-id cache) and
-    `src/guest_process.c` (exec path keeps the table name; nothing else
-    needed if `LINUXEMU_GUEST_` carrying already covers it).
+    `src/guest_process.c` (exec path: keeps the table name, sets
+    `LINUXEMU_GUEST_PID`, calls `guest_pid_exec_begin` before the host
+    exec and `guest_pid_exec_abort` if it fails; start-up calls
+    `guest_pid_exec_adopt` when the carried id is present).
   - `src/linux_syscall.c`: `getpid`, `getppid`, `linux_fork_process`
     (return value, child's cache refresh, `EAGAIN`), `linux_wait4`
     (argument, return value, release of a reaped child's id).
@@ -297,6 +322,12 @@ built (decided)" and "Gate for part 1". Device facts are in
     reaped) sees `getppid() == 1`.
   - 17: `set_tid_address`/clear-child-tid: a thread's exit clears the
     word and wakes a futex waiter (existing behaviour, with small tids).
+  - 18: a chain of 20 `execve`s of itself keeps `getpid()` throughout; a
+    failed `execve` (nonexistent path) leaves `getpid()` unchanged and a
+    following successful one still keeps it.
+  - 19: running itself with `LINUXEMU_GUEST_PID=<another live id>` set in
+    the guest environment does not change `getpid()` of the new process
+    (it gets its own id).
 - [ ] **Step 2: RED on `build/linuxemu-pre-phase6a`** (check 10 fails:
   pid > 32767).
 - [ ] **Step 3: Implement.** GREEN, then rerun the process, thread,
