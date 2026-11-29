@@ -14,6 +14,17 @@
  *
  *   guest-pid-test --unrelated-peer PROCESS_ID THREAD_ID QNX_PID
  * is the posix_spawned helper of the "unrelated" case.
+ *
+ *   guest-pid-test --audit NAME [--no-sweep]
+ * audits an existing table NAME (scripts/run-pid-gate.sh), with
+ * kill(pid, 0) liveness only (no start-time callback).  It reads every id
+ * and counts keys (QNX pid, tid) held by two live ids; then, unless
+ * --no-sweep, it runs one allocation sweep (thread ids of its own pid
+ * until the table is full: the allocator meets every slot and reclaims
+ * the dead ones), frees them again, and reads every id once more.  A slot
+ * the sweep kept must still resolve (resolve reclaims a dead subject, so
+ * one that doesn't was dead and the sweep missed it), and its subject
+ * must be alive.  Prints audit_* lines; exit 10+N for failed check N.
  */
 #include "guest_pid.h"
 
@@ -574,6 +585,88 @@ static void case_group_alive(void)
     CHECK(13, guest_pid_resolve(id, &qp, &qt, &kind) == -ESRCH);
 }
 
+/* --audit: every LIVE id's key; the count of keys on two ids. */
+struct audit_key { pid_t pid; int tid; int32_t id; };
+
+static int audit_key_cmp(const void *a, const void *b)
+{
+    const struct audit_key *x = a, *y = b;
+    if (x->pid != y->pid) return x->pid < y->pid ? -1 : 1;
+    if (x->tid != y->tid) return x->tid < y->tid ? -1 : 1;
+    return 0;
+}
+
+/* The table's own liveness: the process, or for a process slot a
+   process group with its pid. */
+static int audit_alive(pid_t pid, int tid)
+{
+    if (kill(pid, 0) == 0 || errno != ESRCH) return 1;
+    return tid == 0 && (kill(-pid, 0) == 0 || errno != ESRCH);
+}
+
+static int audit_read(struct audit_key *keys, int *duplicates, int *dead)
+{
+    enum guest_pid_kind kind;
+    int n = 0, i;
+    int32_t id;
+    *duplicates = *dead = 0;
+    for (id = 2; id < GUEST_PID_MAX; ++id) {
+        if (guest_pid_resolve(id, &keys[n].pid, &keys[n].tid, &kind) != 0)
+            continue;
+        keys[n].id = id;
+        if (!audit_alive(keys[n].pid, keys[n].tid)) {
+            fprintf(stderr, "audit: id %d holds dead qnx pid %d tid %d\n",
+                (int)id, (int)keys[n].pid, keys[n].tid);
+            ++*dead;
+        }
+        ++n;
+    }
+    qsort(keys, n, sizeof(keys[0]), audit_key_cmp);
+    for (i = 1; i < n; ++i)
+        if (audit_key_cmp(&keys[i - 1], &keys[i]) == 0) {
+            fprintf(stderr, "audit: qnx pid %d tid %d has ids %d and %d\n",
+                (int)keys[i].pid, keys[i].tid, (int)keys[i - 1].id,
+                (int)keys[i].id);
+            ++*duplicates;
+        }
+    return n;
+}
+
+static int audit(const char *name, int sweep)
+{
+    static struct audit_key keys[IDS];
+    static int32_t ids[IDS];
+    int live, duplicates, dead, filled = 0, kept, i;
+    case_name = "audit";
+    alarm(60);
+    CHECK(0, setenv("LINUXEMU_GUEST_PID_TABLE", name, 1) == 0);
+    CHECK(0, guest_pid_open() == 0);
+    live = audit_read(keys, &duplicates, &dead);
+    printf("audit_live_before=%d\naudit_duplicates_before=%d\n", live,
+        duplicates);
+    CHECK(1, duplicates == 0);
+    /* (With --no-sweep the table is in use: a subject may die between
+       the read and the kill.) */
+    CHECK(2, !sweep || dead == 0);
+    if (sweep) {
+        filled = fill(getpid(), 1000000, ids);
+        CHECK(3, filled >= 0);
+        for (i = 0; i < filled; ++i) guest_pid_release(ids[i]);
+        kept = IDS - filled;
+        live = audit_read(keys, &duplicates, &dead);
+        printf("audit_sweep_free=%d\naudit_sweep_kept=%d\n"
+            "audit_live_after=%d\naudit_duplicates_after=%d\n"
+            "audit_dead_after=%d\n", filled, kept, live, duplicates, dead);
+        /* Slots held by others may die meanwhile (live < kept then means
+           a missed dead slot only when nothing else uses the table). */
+        CHECK(4, live == kept);
+        CHECK(5, duplicates == 0 && dead == 0);
+    }
+    printf("audit=ok\n");
+    fflush(stdout);
+    return 0;
+}
+
 struct test_case {
     const char *name;
     void (*run)(void);
@@ -633,6 +726,9 @@ int main(int argc, char **argv)
         snprintf(self_path, sizeof(self_path), "%s", argv[0]);
     if (argc == 5 && strcmp(argv[1], "--unrelated-peer") == 0)
         return unrelated_peer(argv);
+    if (argc >= 3 && strcmp(argv[1], "--audit") == 0)
+        return audit(argv[2], !(argc >= 4 &&
+            strcmp(argv[3], "--no-sweep") == 0));
     snprintf(default_prefix, sizeof(default_prefix),
         "/linuxemu-pids-test-guestpid-%d", (int)getpid());
     if (argc >= 3 && strcmp(argv[1], "--prefix") == 0) {

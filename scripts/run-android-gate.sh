@@ -10,13 +10,12 @@
 # each file's patch sites as the laptop counted them (expected-sites.txt;
 # the largest patch-sites line per file: the linker also maps small
 # read-only pieces of a file), the static program's output and exit 0.
-# The dynamic program aims at main() (android_gate_dynamic=main). The
-# design's accepted fallback is start-up stopping past linking for a
-# later phase's reason; today that is liblog's futex wait on a 16-bit
-# owner tid (Phase 6), reported as android_gate_dynamic=fallback only
-# when both runs time out with a futex wait as the last call. Any other
-# stop (a crash, an exit) fails. Not part of the full regression: the Android files aren't in
-# the repo.
+# The dynamic program must reach main() (android_gate_dynamic=main).
+# Phase 4 part 4 accepted a fallback, start-up stopping at liblog's futex
+# wait on a 16-bit owner tid; Phase 6 part 1's small guest tids remove it,
+# so any other end (a time-out, a crash, an exit) fails, and the traced
+# rerun's last calls are printed for the report.  Not part of the full
+# regression: the Android files aren't in the repo.
 set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -35,9 +34,23 @@ if [ ! -f "$tarball" ]; then
         "scripts/build-android-gate.sh and upload it" >&2
     exit 2
 fi
-rm -rf "$root"
-mkdir -p "$root" || exit 2
-(cd "$root" && tar -xf "$tarball") || exit 2
+# Unpacked again only when the tarball changed, and then next to the old
+# tree, which is removed afterwards.  Removing the tree and unpacking it
+# at once gives the new files inodes the old files just freed, and QNX's
+# file mmap can then return the old files' pages (FINDINGS, 2026-11-29):
+# the decoder, which maps the file, found too few sites and the load or
+# the static program failed (both cores).
+stamp="$root/.android-gate-tar"
+want=$(cksum < "$tarball")
+if [ ! -f "$stamp" ] || [ "$(cat "$stamp")" != "$want" ]; then
+    rm -rf "$root.new" "$root.old"
+    mkdir -p "$root.new" || exit 2
+    (cd "$root.new" && tar -xf "$tarball") || exit 2
+    echo "$want" > "$root.new/.android-gate-tar"
+    if [ -d "$root" ]; then mv "$root" "$root.old" || exit 2; fi
+    mv "$root.new" "$root" || exit 2
+    rm -rf "$root.old"
+fi
 work="$project_dir/build/android-gate-work"
 rm -rf "$work"
 mkdir -p "$work" || exit 2
@@ -156,19 +169,11 @@ else
     run trace /data/android-gate LINUXEMU_SYSTRACE=1
     echo "--- traced rerun: exit $(cat "$work/trace.status"), last 20 lines"
     tail -20 "$work/trace.err"
-    # The accepted fallback is the known Phase 6 stop only: both runs
-    # still waiting when killed, the trace's last call a futex wait
-    # (bionic's 16-bit owner tids). A crash or any other end fails.
     last_call=$(grep "syscall=" "$work/trace.err" | tail -1 |
         sed 's/.*syscall=\(0x[0-9a-f]*\).*/\1/')
-    if [ "$status" -eq 124 ] && [ "$(cat "$work/trace.status")" -eq 124 ] &&
-        [ "$last_call" = "0x000000f0" ]; then
-        echo "android_gate_dynamic=fallback"
-    else
-        echo "dynamic stop=unexpected (exit $status, last call $last_call)"
-        echo "android_gate_dynamic=failed"
-        failures=$((failures + 1))
-    fi
+    echo "dynamic stop=unexpected (exit $status, last call $last_call)"
+    echo "android_gate_dynamic=failed"
+    failures=$((failures + 1))
 fi
 
 echo "android_gate_failures=$failures"
