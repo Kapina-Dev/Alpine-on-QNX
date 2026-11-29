@@ -96,6 +96,9 @@ set -x
 "$cc" $common_flags -std=gnu99 -marm \
     -o "$project_dir/build/elf-fixture-tool" \
     "$project_dir/tests/elf-fixture-tool.c"
+"$cc" $common_flags -std=gnu99 -marm -I"$project_dir/src" \
+    -o "$project_dir/build/guest-pid-test" \
+    "$project_dir/tests/guest-pid-test.c" "$project_dir/src/guest_pid.c"
 
 mkdir -p "$project_dir/build/guest-tests"
 for guest in write-exit unknown-syscall exit-status initial-stack \
@@ -151,4 +154,5 @@ set +x
 "$sdk_root/bin/readelf" -h "$project_dir/build/linuxemu"
 "$sdk_root/bin/readelf" -h "$project_dir/build/linuxemu-loader-test"
 "$sdk_root/bin/readelf" -h "$project_dir/build/elf-fixture-tool"
+"$sdk_root/bin/readelf" -h "$project_dir/build/guest-pid-test"
 "$sdk_root/bin/readelf" -l "$project_dir/build/guest-tests/write-exit"

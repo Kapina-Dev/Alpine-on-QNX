@@ -19,7 +19,9 @@ guest_shebang="/tmp/linuxemu-shebang-smoke-$$"
 host_shebang="$alpine_root$guest_shebang"
 printf '%s\n' '#!/bin/sh' 'echo phase6_shebang_ok' >"$host_shebang"
 chmod 755 "$host_shebang"
-trap 'rm -f "$host_shebang"' EXIT HUP INT TERM
+# The native pid-table test makes its own tables under this prefix.
+pid_table_prefix=/linuxemu-pids-test-process-smoke-$$
+trap 'rm -f "$host_shebang" /dev/shmem$pid_table_prefix-*' EXIT HUP INT TERM
 
 run_shell()
 {
@@ -110,6 +112,15 @@ if ! grep -q 'detail=pipe2-packet' "$flags_report" 2>/dev/null; then
     echo "fd-flags-syscalls: diagnostics report lacks detail=pipe2-packet" >&2
     failures=$((failures + 1))
 fi
+
+# The device-wide pid table (Phase 6 part 1), natively.
+echo "=== native: guest-pid-test ==="
+"$project_dir/build/guest-pid-test" --prefix "$pid_table_prefix" \
+    > "$output_dir/guest-pid-test.out" 2>&1
+status=$?
+cat "$output_dir/guest-pid-test.out"
+echo "guest-pid-test exit=$status expected=0"
+if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
 
 echo "linuxemu_process_smoke_failures=$failures"
 test "$failures" -eq 0

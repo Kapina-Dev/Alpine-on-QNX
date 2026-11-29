@@ -1,0 +1,657 @@
+/*
+ * Device-wide guest pid table (Phase 6 part 1).
+ *
+ * LAYOUT
+ *
+ * One /dev/shmem object per user ("/linuxemu-pids-<uid>-v1", or
+ * LINUXEMU_GUEST_PID_TABLE), zero-filled at creation, which is a valid
+ * empty table:
+ *   header   magic, the shared next-id cursor, the shared sequence counter
+ *   slots    GUEST_PID_MAX slots indexed by id (0 and 1 unused): one
+ *            control word `ctl`, the only word whose value carries state,
+ *            and plain fields written only while the writer owns the slot
+ *            exclusively: key (pid, tid), claimant pid, incarnation `inc`,
+ *            the subject process's start time (two words)
+ *   index    BUCKETS words, the reverse index key -> id.  A key may sit in
+ *            any of the WINDOW buckets from hash(key); every search scans
+ *            the whole window, so emptying a bucket never cuts a chain and
+ *            there are no tombstones.  A bucket holds 0 or an entry
+ *            (inc tag << 15 | id), the tag being the low 17 bits of the
+ *            slot's `inc` when the entry was made.
+ * Every change is one __sync CAS or atomic add on one aligned 32-bit word
+ * (ARMv7 ldrex/strex).  No 64-bit atomics (not lock-free on every
+ * toolchain), no pthread object, nothing that a dead process leaves held.
+ *
+ * SLOT STATES (ctl)
+ *
+ *   FREE          0
+ *   CLAIMING(P)   bit 31 set, low 31 bits = claimant QNX pid P.  Only P
+ *                 writes the fields; no index entry exists yet.
+ *   PENDING(s)    fields written; P is adding the index entry and checking
+ *                 for rival entries of the same key.  Not yet visible to
+ *                 lookups.  s = inc, from the shared sequence counter.
+ *   LIVE(s)       the key's id.
+ *   EXEC(s)       LIVE, its process is between exec_begin and exec_adopt.
+ *   RELEASING(s)  being freed: entries of (id, inc) are being removed.
+ * Non-CLAIMING states are (state << 28 | seq), seq 28 bits from the shared
+ * counter.  The seq makes every PENDING/LIVE/EXEC/RELEASING value unique,
+ * so a CAS from a value read earlier fails if the slot was freed and taken
+ * again in between (no ABA).  CLAIMING(P) has no seq: it can only recur if
+ * P itself claims again, and it is only ever taken from P by others once
+ * P is dead.  A slot is read as a snapshot: ctl, barrier, fields, barrier,
+ * ctl again, retried until both ctl reads agree; the fields belong to a
+ * state's incarnation because they are written only in CLAIMING (or in
+ * EXEC for the start time), and every way back into a readable state gets
+ * a fresh seq.
+ *
+ * TRANSITIONS (CAS on ctl unless said otherwise)
+ *
+ *   claim       FREE -> CLAIMING(me), at the slot the cursor gives
+ *               (atomic add on header.next, cyclic over 2..MAX-1).
+ *   publish     me writes pid, tid, claimant=me, inc=s (new seq), start,
+ *               then CLAIMING(me) -> PENDING(s).
+ *   insert      CAS an empty bucket in the key's window 0 -> (tag(s)|id).
+ *   resolve     scan the window; for every other entry of the same key:
+ *                 LIVE/EXEC and valid  -> we lose: free ours, return it;
+ *                 LIVE/EXEC and stale  -> reclaim it, go on;
+ *                 PENDING, claimant dead -> reclaim it, go on;
+ *                 PENDING, lower id    -> we lose: free ours, retry (the
+ *                                         retry waits for it, see below);
+ *                 PENDING, higher id   -> kill it: PENDING(s') ->
+ *                                         RELEASING(s'), then free it; if
+ *                                         that CAS fails re-read and judge
+ *                                         the entry again.
+ *   commit      PENDING(s) -> LIVE(s).  If it fails a rival killed us:
+ *               the killer frees the slot, we retry from the top.
+ *   free        PENDING/LIVE/EXEC(s) -> RELEASING(s); remove every bucket
+ *               holding exactly (tag(s)|id) in the key's window (CAS each
+ *               to 0); RELEASING(s) -> FREE.  Anyone who meets a
+ *               RELEASING slot may finish it: each step is idempotent,
+ *               and the final CAS succeeds once.
+ *   exec_begin  LIVE(s) -> EXEC(s), own process slot only.
+ *   exec_abort  EXEC(s) -> LIVE(s).
+ *   exec_adopt  (LIVE(s) -> EXEC(s) if unmarked), write start time,
+ *               EXEC(s) -> LIVE(s2) with a new seq, so a reclaimer that
+ *               judged the slot by the old start time fails its CAS.
+ *
+ * HALF-FINISHED WORK AND RECOVERY
+ *
+ * Every claimant leaves its pid where others can see it: CLAIMING(P) in
+ * ctl itself, PENDING with the claimant field (written before PENDING is
+ * published).  Any process that meets such a slot (the allocator sweeping
+ * with the cursor, a scan of the key's window) checks kill(P, 0): on
+ * ESRCH it reclaims: CLAIMING(P) -> FREE directly (no entry can exist
+ * yet), PENDING via free.  A claimant dead between insert and the
+ * PENDING->LIVE commit leaves PENDING plus an entry: free removes the
+ * entry.  A claimant dead between the slot claim and the insert leaves
+ * PENDING with no entry: free finds nothing to remove.  A process dead
+ * inside free leaves RELEASING, finished by the next one to meet it.  A
+ * claimant killed by a rival but still running inserts its entry late or
+ * finds its commit failing; its entry then carries a tag that no longer
+ * matches the slot (or a slot not PENDING/LIVE/EXEC) and is garbage:
+ * every scan that meets a garbage entry clears it (CAS entry -> 0).
+ * A live claimant that stops (SIGSTOP) mid-claim blocks nobody: lookups
+ * ignore PENDING slots, the allocator skips them, and a get-or-create of
+ * the same key waits at most PENDING_WAIT_MS before killing the entry
+ * (killing a PENDING entry is always safe: its commit then fails).
+ *
+ * LIVENESS (who may reclaim a LIVE/EXEC slot)
+ *
+ * The subject QNX process is gone (kill(pid, 0) == ESRCH), or, for a LIVE
+ * (not EXEC) slot, the identity callback gives a start time for its pid
+ * that differs from the stored one (pid reused).  A start time of 0 means
+ * unknown (another user's process: /proc/<pid>/as is EPERM) and never
+ * counts as a mismatch, so such slots go on ESRCH only.  Thread slots
+ * store their process's start time and are judged by their process (a
+ * thread that exits is released explicitly).  An exited, unreaped child
+ * still answers kill(pid, 0) and keeps its id.
+ *
+ * WHY ONE KEY NEVER HAS TWO IDS, AND ONE ID NEVER TWO KEYS
+ *
+ * One id is one slot holding one key per incarnation, so an id has one
+ * key.  Suppose two slots i and j were LIVE with one key at once.  Both
+ * inserted an entry and then scanned the whole window.  Say j's insert
+ * came after i's in the CAS order.  j's scan started after j's insert,
+ * hence after i's, and i's entry is only removed once i's incarnation is
+ * ending (freed or killed), so j's scan met i's entry.  It saw i LIVE
+ * (j loses or, if i was stale, freed i), or PENDING: a lower i made j
+ * lose; a higher i was killed by CAS (then i's commit fails), and if that
+ * CAS failed because i had committed, j judged i again as LIVE and lost.
+ * Either way j did not commit while i was or would become LIVE.  A key
+ * whose subject is dead may briefly have a LIVE slot being freed and a new
+ * one, never two valid ones.
+ *
+ * The index window can fill (64 buckets, 4 times as many buckets as ids,
+ * so practically never); that insert fails as -EAGAIN, like a full table.
+ */
+#include "guest_pid.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#define TABLE_MAGIC 0x4c505431u          /* "LPT1", layout v1 */
+#define IDS (GUEST_PID_MAX - 2)
+#define BUCKETS (1u << 17)
+#define WINDOW 64u
+#define PENDING_WAIT_MS 50
+#define RETRIES 10000
+
+#define CTL_CLAIMING 0x80000000u
+#define CTL_STATE_SHIFT 28
+#define CTL_SEQ_MASK 0x0fffffffu
+enum { ST_FREE = 0, ST_PENDING = 1, ST_LIVE = 2, ST_EXEC = 3,
+       ST_RELEASING = 4, ST_CLAIMING = 8 };
+
+#define ENTRY_ID_MASK 0x7fffu
+#define ENTRY_TAG_SHIFT 15
+#define ENTRY_TAG_MASK 0x1ffffu                /* 32 - 15 bits */
+
+struct slot {
+    volatile uint32_t ctl;
+    volatile int32_t pid;
+    volatile int32_t tid;
+    volatile int32_t claimant;
+    volatile uint32_t inc;
+    volatile uint32_t start_lo;
+    volatile uint32_t start_hi;
+    uint32_t reserved;
+};
+
+struct table {
+    volatile uint32_t magic;
+    volatile uint32_t next;
+    volatile uint32_t seq;
+    uint32_t reserved[13];
+    struct slot slots[GUEST_PID_MAX];
+    volatile uint32_t buckets[BUCKETS];
+};
+
+struct snap {
+    uint32_t ctl;
+    pid_t pid;
+    int tid;
+    pid_t claimant;
+    uint32_t inc;
+    uint64_t start;
+};
+
+static struct table *table;
+static uint64_t (*identity_fn)(pid_t);
+
+void guest_pid_set_identity(uint64_t (*identity)(pid_t))
+{
+    identity_fn = identity;
+}
+
+int guest_pid_open(void)
+{
+    char name[256];
+    const char *env = getenv("LINUXEMU_GUEST_PID_TABLE");
+    struct stat st;
+    struct table *map;
+    uint32_t magic;
+    int fd;
+
+    if (table != NULL) return 0;
+    if (env != NULL && env[0] != '\0') {
+        if (strlen(env) >= sizeof(name)) return -ENAMETOOLONG;
+        strcpy(name, env);
+    } else {
+        snprintf(name, sizeof(name), "/linuxemu-pids-%u-v1",
+            (unsigned)getuid());
+    }
+    fd = shm_open(name, O_RDWR | O_CREAT, 0600);
+    if (fd < 0) return -errno;
+    if (fstat(fd, &st) != 0) goto fail;
+    if (st.st_size == 0 && ftruncate(fd, sizeof(struct table)) != 0)
+        goto fail;
+    if (st.st_size != 0 && (size_t)st.st_size < sizeof(struct table)) {
+        close(fd);
+        return -EPROTO;
+    }
+    map = mmap(NULL, sizeof(struct table), PROT_READ | PROT_WRITE,
+        MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) goto fail;
+    close(fd);                         /* the mapping costs no descriptor */
+    magic = __sync_val_compare_and_swap(&map->magic, 0u, TABLE_MAGIC);
+    if (magic != 0 && magic != TABLE_MAGIC) {
+        munmap(map, sizeof(struct table));
+        return -EPROTO;
+    }
+    if (__sync_val_compare_and_swap(&table, NULL, map) != NULL)
+        munmap(map, sizeof(struct table));
+    return 0;
+fail:
+    {
+        int error = errno;
+        close(fd);
+        return -error;
+    }
+}
+
+static int ctl_state(uint32_t ctl)
+{
+    if (ctl & CTL_CLAIMING) return ST_CLAIMING;
+    return (int)(ctl >> CTL_STATE_SHIFT);
+}
+
+static uint32_t make_ctl(int state, uint32_t seq)
+{
+    return ((uint32_t)state << CTL_STATE_SHIFT) | (seq & CTL_SEQ_MASK);
+}
+
+static uint32_t entry_of(int32_t id, uint32_t inc)
+{
+    return (inc << ENTRY_TAG_SHIFT) | (uint32_t)id;
+}
+
+static uint32_t new_seq(void)
+{
+    return __sync_add_and_fetch(&table->seq, 1u) & CTL_SEQ_MASK;
+}
+
+static uint32_t window_of(pid_t pid, int tid)
+{
+    uint32_t h = (uint32_t)pid * 0x9e3779b1u ^ (uint32_t)tid * 0x85ebca77u;
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return h & (BUCKETS - 1);
+}
+
+static volatile uint32_t *bucket_at(uint32_t window, unsigned k)
+{
+    return &table->buckets[(window + k) & (BUCKETS - 1)];
+}
+
+static void read_slot(int32_t id, struct snap *s)
+{
+    struct slot *slot = &table->slots[id];
+    uint32_t again;
+    do {
+        s->ctl = slot->ctl;
+        __sync_synchronize();
+        s->pid = slot->pid;
+        s->tid = slot->tid;
+        s->claimant = slot->claimant;
+        s->inc = slot->inc;
+        s->start = (uint64_t)slot->start_hi << 32 | slot->start_lo;
+        __sync_synchronize();
+        again = slot->ctl;
+    } while (again != s->ctl);
+}
+
+static int alive(pid_t pid)
+{
+    return kill(pid, 0) == 0 || errno != ESRCH;
+}
+
+static uint64_t identity_of(pid_t pid)
+{
+    return identity_fn != NULL ? identity_fn(pid) : 0;
+}
+
+/* A LIVE or EXEC slot whose subject is gone, or (LIVE) whose pid now has
+   another start time.  now: the subject's current start time if the
+   caller has it, else IDENTITY_UNREAD. */
+#define IDENTITY_UNREAD (~(uint64_t)0)
+static int stale(const struct snap *s, uint64_t now)
+{
+    if (!alive(s->pid)) return 1;
+    if (ctl_state(s->ctl) != ST_LIVE || s->start == 0) return 0;
+    if (now == IDENTITY_UNREAD) now = identity_of(s->pid);
+    return now != 0 && now != s->start;
+}
+
+/* An index entry still belongs to its slot's current incarnation. */
+static int entry_current(uint32_t entry, const struct snap *s)
+{
+    int state = ctl_state(s->ctl);
+    return (state == ST_PENDING || state == ST_LIVE || state == ST_EXEC)
+        && (s->inc & ENTRY_TAG_MASK) == entry >> ENTRY_TAG_SHIFT;
+}
+
+/* RELEASING(s): drop the slot's entries, then make it FREE. */
+static void finish_free(int32_t id, const struct snap *s)
+{
+    uint32_t window = window_of(s->pid, s->tid);
+    uint32_t entry = entry_of(id, s->inc);
+    unsigned k;
+    for (k = 0; k < WINDOW; ++k) {
+        volatile uint32_t *b = bucket_at(window, k);
+        if (*b == entry) __sync_val_compare_and_swap(b, entry, 0u);
+    }
+    __sync_val_compare_and_swap(&table->slots[id].ctl, s->ctl, 0u);
+}
+
+/* PENDING/LIVE/EXEC -> RELEASING -> FREE.  0, or -1 if the slot changed
+   under us (someone else moved it on). */
+static int begin_free(int32_t id, struct snap *s)
+{
+    uint32_t releasing = make_ctl(ST_RELEASING, s->ctl);
+    if (__sync_val_compare_and_swap(&table->slots[id].ctl, s->ctl,
+            releasing) != s->ctl)
+        return -1;
+    s->ctl = releasing;
+    finish_free(id, s);
+    return 0;
+}
+
+/* Reclaim a slot left by a dead claimant, a dead subject, a reused pid or
+   an unfinished free.  1 if it was reclaimable (it may now be FREE). */
+static int reclaim(int32_t id, struct snap *s, uint64_t now)
+{
+    switch (ctl_state(s->ctl)) {
+    case ST_CLAIMING:
+        if (alive((pid_t)(s->ctl & ~CTL_CLAIMING))) return 0;
+        __sync_val_compare_and_swap(&table->slots[id].ctl, s->ctl, 0u);
+        return 1;
+    case ST_PENDING:
+        if (alive(s->claimant)) return 0;
+        begin_free(id, s);
+        return 1;
+    case ST_LIVE:
+    case ST_EXEC:
+        if (!stale(s, now)) return 0;
+        begin_free(id, s);
+        return 1;
+    case ST_RELEASING:
+        finish_free(id, s);
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Claim a slot with the cursor: the id (CLAIMING(me)), or -EAGAIN. */
+static int32_t claim(pid_t me)
+{
+    uint32_t claiming = CTL_CLAIMING | (uint32_t)me;
+    int n;
+    for (n = 0; n < IDS; ++n) {
+        int32_t id = 2 + (int32_t)(__sync_fetch_and_add(&table->next, 1u)
+            % IDS);
+        volatile uint32_t *ctl = &table->slots[id].ctl;
+        struct snap s;
+        if (*ctl != 0) {
+            read_slot(id, &s);
+            if (!reclaim(id, &s, IDENTITY_UNREAD)) continue;
+        }
+        if (__sync_val_compare_and_swap(ctl, 0u, claiming) == 0) return id;
+    }
+    return -EAGAIN;
+}
+
+static long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Scan the key's window for its LIVE/EXEC id, clearing garbage and
+   reclaiming stale slots on the way.  With create, wait (bounded) for a
+   rival's PENDING entry of the key, then kill it.  The id, or -ESRCH. */
+static int32_t find(pid_t pid, int tid, uint64_t now, int create)
+{
+    uint32_t window = window_of(pid, tid);
+    long deadline = 0;
+    for (;;) {
+        int pending = 0, expired = deadline != 0 && now_ms() >= deadline;
+        unsigned k;
+        for (k = 0; k < WINDOW; ++k) {
+            volatile uint32_t *b = bucket_at(window, k);
+            uint32_t entry = *b;
+            int32_t id;
+            struct snap s;
+            if (entry == 0) continue;
+            id = (int32_t)(entry & ENTRY_ID_MASK);
+            if (id < 2) continue;
+            read_slot(id, &s);
+            if (!entry_current(entry, &s)) {
+                __sync_val_compare_and_swap(b, entry, 0u);
+                continue;
+            }
+            if (s.pid != pid || s.tid != tid) continue;
+            if (ctl_state(s.ctl) == ST_PENDING) {
+                if (!create) continue;
+                if (expired || !alive(s.claimant)) begin_free(id, &s);
+                else pending = 1;
+                continue;
+            }
+            if (reclaim(id, &s, now)) continue;
+            return id;
+        }
+        if (!pending) return -ESRCH;
+        if (deadline == 0) deadline = now_ms() + PENDING_WAIT_MS + 1;
+        sched_yield();
+    }
+}
+
+/* Our slot lost to a rival: free it (unless a killer is already on it). */
+static void give_up(int32_t id, uint32_t pending)
+{
+    struct snap s;
+    read_slot(id, &s);
+    if (s.ctl == pending) begin_free(id, &s);
+    else if (s.ctl == make_ctl(ST_RELEASING, pending)) finish_free(id, &s);
+}
+
+/* Insert entry for our PENDING slot `id` and settle rivals.  The id of
+   the key (ours or a rival's LIVE one), 0 to retry, or -EAGAIN. */
+static int32_t settle(int32_t id, uint32_t inc, pid_t pid, int tid,
+    uint64_t now)
+{
+    uint32_t window = window_of(pid, tid);
+    uint32_t entry = entry_of(id, inc);
+    uint32_t pending = make_ctl(ST_PENDING, inc);
+    unsigned k;
+
+    for (k = 0; k < WINDOW; ++k) {
+        volatile uint32_t *b = bucket_at(window, k);
+        if (*b == 0 && __sync_val_compare_and_swap(b, 0u, entry) == 0)
+            break;
+    }
+    if (k == WINDOW) {
+        give_up(id, pending);
+        return -EAGAIN;
+    }
+    for (k = 0; k < WINDOW; ++k) {
+        volatile uint32_t *b = bucket_at(window, k);
+        for (;;) {
+            uint32_t other = *b;
+            int32_t rival;
+            struct snap s;
+            int state;
+            if (other == 0 || other == entry) break;
+            rival = (int32_t)(other & ENTRY_ID_MASK);
+            if (rival < 2) break;
+            read_slot(rival, &s);
+            if (!entry_current(other, &s)) {
+                __sync_val_compare_and_swap(b, other, 0u);
+                break;
+            }
+            if (s.pid != pid || s.tid != tid) break;
+            state = ctl_state(s.ctl);
+            if (state == ST_LIVE || state == ST_EXEC) {
+                if (reclaim(rival, &s, now)) break;
+                give_up(id, pending);
+                return rival;
+            }
+            /* PENDING rival. */
+            if (!alive(s.claimant)) {
+                begin_free(rival, &s);
+                break;
+            }
+            if (rival < id) {
+                give_up(id, pending);
+                return 0;
+            }
+            if (begin_free(rival, &s) == 0) break;
+            /* It moved (committed, perhaps): judge it again. */
+        }
+    }
+    if (__sync_val_compare_and_swap(&table->slots[id].ctl, pending,
+            make_ctl(ST_LIVE, inc)) == pending)
+        return id;
+    give_up(id, pending);                    /* a rival killed us */
+    return 0;
+}
+
+static int valid_key(pid_t pid, int tid)
+{
+    return pid > 0 && tid >= 0;
+}
+
+int32_t guest_pid_id(pid_t qnx_pid, int qnx_tid)
+{
+    pid_t me;
+    uint64_t now;
+    int tries, error;
+
+    if (!valid_key(qnx_pid, qnx_tid)) return -EINVAL;
+    if (qnx_pid == 1 && qnx_tid == 0) return 1;
+    if ((error = guest_pid_open()) != 0) return error;
+    me = getpid();
+    now = identity_of(qnx_pid);
+    for (tries = 0; tries < RETRIES; ++tries) {
+        struct slot *slot;
+        uint32_t inc;
+        int32_t id = find(qnx_pid, qnx_tid, now, 1);
+        if (id > 0) return id;
+        id = claim(me);
+        if (id < 0) return id;
+        slot = &table->slots[id];
+        inc = new_seq();
+        slot->pid = qnx_pid;
+        slot->tid = qnx_tid;
+        slot->claimant = me;
+        slot->inc = inc;
+        slot->start_lo = (uint32_t)now;
+        slot->start_hi = (uint32_t)(now >> 32);
+        if (__sync_val_compare_and_swap(&slot->ctl, CTL_CLAIMING
+                | (uint32_t)me, make_ctl(ST_PENDING, inc))
+                != (CTL_CLAIMING | (uint32_t)me))
+            continue;                 /* taken from us: cannot happen */
+        id = settle(id, inc, qnx_pid, qnx_tid, now);
+        if (id != 0) return id;
+        sched_yield();
+    }
+    return -EAGAIN;
+}
+
+int32_t guest_pid_lookup(pid_t qnx_pid, int qnx_tid)
+{
+    if (!valid_key(qnx_pid, qnx_tid)) return -ESRCH;
+    if (qnx_pid == 1 && qnx_tid == 0) return 1;
+    if (guest_pid_open() != 0) return -ESRCH;
+    return find(qnx_pid, qnx_tid, IDENTITY_UNREAD, 0);
+}
+
+static int valid_id(int32_t id)
+{
+    return id >= 2 && id < GUEST_PID_MAX;
+}
+
+int guest_pid_resolve(int32_t id, pid_t *qnx_pid, int *qnx_tid,
+                      enum guest_pid_kind *kind)
+{
+    struct snap s;
+    int state;
+    if (id == 1) {
+        *qnx_pid = 1;
+        *qnx_tid = 0;
+        *kind = GUEST_PID_PROCESS;
+        return 0;
+    }
+    if (!valid_id(id) || guest_pid_open() != 0) return -ESRCH;
+    read_slot(id, &s);
+    state = ctl_state(s.ctl);
+    if (state != ST_LIVE && state != ST_EXEC) return -ESRCH;
+    if (reclaim(id, &s, IDENTITY_UNREAD)) return -ESRCH;
+    *qnx_pid = s.pid;
+    *qnx_tid = s.tid;
+    *kind = s.tid == 0 ? GUEST_PID_PROCESS : GUEST_PID_THREAD;
+    return 0;
+}
+
+void guest_pid_release(int32_t id)
+{
+    struct snap s;
+    int state;
+    if (!valid_id(id) || guest_pid_open() != 0) return;
+    do {
+        read_slot(id, &s);
+        state = ctl_state(s.ctl);
+        if (state == ST_RELEASING) {
+            finish_free(id, &s);
+            return;
+        }
+        if (state != ST_LIVE && state != ST_EXEC) return;
+    } while (begin_free(id, &s) != 0);
+}
+
+int guest_pid_exec_begin(int32_t id)
+{
+    struct snap s;
+    if (!valid_id(id)) return -EINVAL;
+    if (guest_pid_open() != 0) return -ESRCH;
+    for (;;) {
+        read_slot(id, &s);
+        if (ctl_state(s.ctl) == ST_EXEC) return s.tid == 0 ? 0 : -EINVAL;
+        if (ctl_state(s.ctl) != ST_LIVE) return -ESRCH;
+        if (s.tid != 0) return -EINVAL;
+        if (s.pid != getpid()) return -ESRCH;
+        if (__sync_val_compare_and_swap(&table->slots[id].ctl, s.ctl,
+                make_ctl(ST_EXEC, s.ctl)) == s.ctl)
+            return 0;
+    }
+}
+
+void guest_pid_exec_abort(int32_t id)
+{
+    struct snap s;
+    if (!valid_id(id) || guest_pid_open() != 0) return;
+    read_slot(id, &s);
+    if (ctl_state(s.ctl) == ST_EXEC)
+        __sync_val_compare_and_swap(&table->slots[id].ctl, s.ctl,
+            make_ctl(ST_LIVE, s.ctl));
+}
+
+int32_t guest_pid_exec_adopt(int32_t id, pid_t qnx_pid)
+{
+    struct slot *slot;
+    struct snap s;
+    uint32_t exec;
+    uint64_t now;
+    if (!valid_id(id) || guest_pid_open() != 0) return -ESRCH;
+    slot = &table->slots[id];
+    read_slot(id, &s);
+    if (ctl_state(s.ctl) != ST_LIVE && ctl_state(s.ctl) != ST_EXEC)
+        return -ESRCH;
+    if (s.pid != qnx_pid || s.tid != 0) return -ESRCH;
+    exec = make_ctl(ST_EXEC, s.ctl);
+    if (s.ctl != exec
+            && __sync_val_compare_and_swap(&slot->ctl, s.ctl, exec) != s.ctl)
+        return -ESRCH;
+    /* Marked: nobody reads the start time of an EXEC slot. */
+    now = identity_of(qnx_pid);
+    slot->start_lo = (uint32_t)now;
+    slot->start_hi = (uint32_t)(now >> 32);
+    if (__sync_val_compare_and_swap(&slot->ctl, exec,
+            make_ctl(ST_LIVE, new_seq())) != exec)
+        return -ESRCH;
+    return id;
+}
