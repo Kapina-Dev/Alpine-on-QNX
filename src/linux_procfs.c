@@ -232,7 +232,7 @@ static int bind_lookup(char kind, uint32_t value, struct row_context *context)
         if (guest_thread_exists(number)) context->tid = number;
         else if (number == procfs_self_pid())
             context->tid = guest_thread_main_tid();
-        else if ((qnx = guest_pid_to_qnx(number)) > 0 &&
+        else if ((qnx = procfs_process_qnx(number)) > 0 &&
                 procfs_process_get(qnx, &process) == 0) {
             context->pid = number;
             context->tid = number;
@@ -697,7 +697,7 @@ static void fill_stat(const char *guest_path, enum node_kind kind,
         if (pid == procfs_self_pid()) {
             out->st_uid = geteuid();
             out->st_gid = getegid();
-        } else if ((qnx = guest_pid_to_qnx(pid)) > 0 &&
+        } else if ((qnx = procfs_process_qnx(pid)) > 0 &&
                 procfs_process_get(qnx, &process) == 0) {
             out->st_uid = process->info.euid;
             out->st_gid = process->info.egid;
@@ -953,18 +953,21 @@ int linux_procfs_list(const char *guest_path, char **names, size_t *count)
             list_add(&list, always_directories[i], LINUX_DT_DIR);
     if (strcmp(guest_path, "/proc") == 0) {
         int32_t *pids;
+        uint64_t *starts;
         size_t pid_count;
-        result = procfs_visible_pids(&pids, &pid_count, 1);
+        result = procfs_visible_pids(&pids, &starts, &pid_count, 1);
         if (result == 0) {
             size_t shown = 0;
-            /* No cached process is in use here: table calls are safe. */
+            /* No cached process is in use here: table calls are safe.
+               The scan's start times spare the table a read per pid. */
             for (i = 0; i != pid_count; ++i) {
-                int32_t id = procfs_shown_pid(pids[i]);
+                int32_t id = procfs_shown_pid_started(pids[i], starts[i]);
                 if (id > 0) pids[shown++] = id;
             }
             qsort(pids, shown, sizeof(*pids), compare_ids);
             for (i = 0; i != shown; ++i) list_add_pid(&list, pids[i]);
             free(pids);
+            free(starts);
         }
     }
     procfs_scope_leave();
@@ -1171,9 +1174,10 @@ static int32_t attach_object(int fd, const char *guest_path,
     data->bound_qnx = getpid();
     data->bound_start = 0;
     if (data->bound_pid != procfs_self_pid()) {
-        /* The id translated first, then the process got. */
-        data->bound_qnx = guest_pid_to_qnx(data->bound_pid);
+        /* One scope: the id translated first (its start-time read fills
+           the empty cache), then the process got from that cache. */
         procfs_scope_enter();
+        data->bound_qnx = procfs_process_qnx(data->bound_pid);
         if (data->bound_qnx > 0)
             data->bound_start = procfs_process_start_time(data->bound_qnx);
         procfs_scope_leave();

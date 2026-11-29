@@ -821,6 +821,22 @@ int32_t guest_pid_from_qnx(pid_t qnx)
     return guest_pid_id(qnx, 0);
 }
 
+int32_t guest_pid_from_qnx_started(pid_t qnx, uint64_t start)
+{
+    int32_t id;
+    if (start == 0 || start >= IDENTITY_NONE) return guest_pid_from_qnx(qnx);
+    if (qnx <= 0) return -EINVAL;
+    if (qnx == getpid() && self_id > 0) return self_id;
+    if (qnx == 1) return 1;
+    if (guest_pid_open() == 0) {
+        /* now = the hint: a matching slot needs no identity read. */
+        id = find(qnx, 0, start, 0);
+        if (id > 0) return id;
+    }
+    if (!subject_alive(qnx, 0)) return -ESRCH;
+    return guest_pid_id(qnx, 0);
+}
+
 int guest_pid_qnx_alive(pid_t qnx)
 {
     int saved_errno = errno, result = qnx > 0 && subject_alive(qnx, 0);

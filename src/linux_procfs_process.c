@@ -551,12 +551,6 @@ static uint64_t monotonic_ns(void)
     return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
 }
 
-static int compare_pids(const void *a, const void *b)
-{
-    int32_t x = *(const int32_t *)a, y = *(const int32_t *)b;
-    return x < y ? -1 : x > y;
-}
-
 /* A QNX /proc entry name that is a pid: digits only, no leading zero,
    at most INT32_MAX.  0 when it isn't. */
 static int32_t entry_pid(const char *name)
@@ -573,12 +567,27 @@ static int32_t entry_pid(const char *name)
     return (int32_t)value;
 }
 
-/* One readdir of QNX /proc and one as open attempt per pid, inside one
-   window; readable fds are closed at once.  Self is always in the set. */
-static int scan_visible(int32_t **pids, size_t *count)
+struct visible_entry {
+    int32_t pid;
+    uint64_t start;     /* DCMD_PROC_INFO start_time, 0 if unread */
+};
+
+static int compare_entries(const void *a, const void *b)
 {
-    int32_t *set = 0, self = (int32_t)getpid();
-    size_t used = 0, capacity = 0, i;
+    int32_t x = ((const struct visible_entry *)a)->pid;
+    int32_t y = ((const struct visible_entry *)b)->pid;
+    return x < y ? -1 : x > y;
+}
+
+/* One readdir of QNX /proc inside one window, then one hidden as open
+   per pid (closed at once) with its start time read (Phase 6: the pid
+   table's identity hint), outside the window: a devctl QNX is slow to
+   answer must not hold up fork.  Self is always in the set. */
+static int scan_visible(struct visible_entry **entries, size_t *count)
+{
+    struct visible_entry *set = 0;
+    int32_t self = (int32_t)getpid();
+    size_t used = 0, capacity = 0, i, kept = 0;
     int result = 0, have_self = 0;
     struct dirent *entry;
     DIR *directory;
@@ -587,17 +596,12 @@ static int scan_visible(int32_t **pids, size_t *count)
     directory = opendir("/proc");
     if (directory == 0) result = host_error();
     while (result == 0 && (entry = readdir(directory)) != 0) {
-        char path[64];
         int32_t pid = entry_pid(entry->d_name);
-        int fd;
         if (pid == 0) continue;
-        snprintf(path, sizeof(path), "/proc/%d/as", (int)pid);
-        fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        close(fd);
         if (used == capacity) {
             size_t grown_capacity = capacity == 0 ? 64 : capacity * 2;
-            int32_t *grown = realloc(set, grown_capacity * sizeof(*set));
+            struct visible_entry *grown = realloc(set,
+                grown_capacity * sizeof(*set));
             if (grown == 0) {
                 result = -ENOMEM;
                 break;
@@ -605,18 +609,33 @@ static int scan_visible(int32_t **pids, size_t *count)
             set = grown;
             capacity = grown_capacity;
         }
-        set[used++] = pid;
+        set[used].pid = pid;
+        set[used++].start = 0;
     }
     if (directory != 0) closedir(directory);
     guest_fd_transient_end();
-    for (i = 0; result == 0 && i != used; ++i)
-        if (set[i] == self) have_self = 1;
+    for (i = 0; result == 0 && i != used; ++i) {
+        char path[64];
+        debug_process_t info;
+        int fd;
+        snprintf(path, sizeof(path), "/proc/%d/as", (int)set[i].pid);
+        fd = guest_fd_open_hidden(path, O_RDONLY);
+        if (fd < 0) continue;
+        set[kept].pid = set[i].pid;
+        set[kept].start = devctl(fd, DCMD_PROC_INFO, &info, sizeof(info),
+            0) == EOK ? info.start_time : 0;
+        close(fd);
+        if (set[kept].pid == self) have_self = 1;
+        ++kept;
+    }
+    used = kept;
     if (result == 0 && !have_self) {
-        int32_t *grown = realloc(set, (used + 1) * sizeof(*set));
+        struct visible_entry *grown = realloc(set, (used + 1) * sizeof(*set));
         if (grown == 0) result = -ENOMEM;
         else {
             set = grown;
-            set[used++] = self;
+            set[used].pid = self;
+            set[used++].start = 0;
         }
     }
     if (result != 0) {
@@ -625,20 +644,22 @@ static int scan_visible(int32_t **pids, size_t *count)
     }
     if (set == 0) set = malloc(sizeof(*set));   /* never reached: self */
     if (set == 0) return -ENOMEM;
-    qsort(set, used, sizeof(*set), compare_pids);
-    *pids = set;
+    qsort(set, used, sizeof(*set), compare_entries);
+    *entries = set;
     *count = used;
     return 0;
 }
 
-int procfs_visible_pids(int32_t **pids, size_t *count, int fresh)
+int procfs_visible_pids(int32_t **pids, uint64_t **starts, size_t *count,
+    int fresh)
 {
+    struct visible_entry *entries;
     int32_t *set, *copy, *old;
-    uint64_t scanned;
-    size_t used;
+    uint64_t scanned, *times = 0;
+    size_t used, i;
     int result;
 
-    while (!fresh) {
+    while (!fresh && starts == 0) {
         size_t cached_count;
         unsigned generation;
         uint64_t now = monotonic_ns();
@@ -662,15 +683,24 @@ int procfs_visible_pids(int32_t **pids, size_t *count, int fresh)
         pthread_mutex_unlock(&visible_lock);
         free(copy);   /* a newer scan was stored meanwhile: look again */
     }
-    result = scan_visible(&set, &used);
+    result = scan_visible(&entries, &used);
     if (result != 0) return result;
     scanned = monotonic_ns();
-    copy = malloc(used * sizeof(*copy));
-    if (copy == 0) {
+    set = malloc((used != 0 ? used : 1) * sizeof(*set));
+    copy = malloc((used != 0 ? used : 1) * sizeof(*copy));
+    if (starts != 0) times = malloc((used != 0 ? used : 1) * sizeof(*times));
+    if (set == 0 || copy == 0 || (starts != 0 && times == 0)) {
+        free(entries);
         free(set);
+        free(copy);
+        free(times);
         return -ENOMEM;
     }
-    memcpy(copy, set, used * sizeof(*copy));
+    for (i = 0; i != used; ++i) {
+        set[i] = copy[i] = entries[i].pid;
+        if (times != 0) times[i] = entries[i].start;
+    }
+    free(entries);
     pthread_mutex_lock(&visible_lock);
     old = visible_set;
     visible_set = copy;
@@ -681,6 +711,7 @@ int procfs_visible_pids(int32_t **pids, size_t *count, int fresh)
     pthread_mutex_unlock(&visible_lock);
     free(old);
     *pids = set;
+    if (starts != 0) *starts = times;
     *count = used;
     return 0;
 }
@@ -743,7 +774,7 @@ int procfs_thread_counts(unsigned *running, unsigned *total,
     int caller_tid = (int)pthread_self();
     uint64_t latest = 0;
     size_t count, i;
-    int result = procfs_visible_pids(&pids, &count, 0);
+    int result = procfs_visible_pids(&pids, 0, &count, 0);
 
     if (result != 0) return result;
     *running = *total = 0;
@@ -771,9 +802,14 @@ int procfs_thread_counts(unsigned *running, unsigned *total,
 
 int32_t procfs_shown_pid(pid_t qnx)
 {
+    return procfs_shown_pid_started(qnx, 0);
+}
+
+int32_t procfs_shown_pid_started(pid_t qnx, uint64_t start)
+{
     int32_t id;
     if (qnx <= 0) return 0;
-    id = guest_pid_from_qnx(qnx);
+    id = guest_pid_from_qnx_started(qnx, start);
     return id > 0 ? id : 0;
 }
 
@@ -840,17 +876,73 @@ int procfs_process_tids(pid_t qnx, int32_t pid, int32_t **tids,
     return 0;
 }
 
+/* Translations remembered for the current scope (procfs_scope_
+   generation): one open or listing matches a path against many rows, and
+   each %p or %t row binds its number again; a table lookup per bind
+   (kill() and a start-time check) would be most of a per-pid file's
+   cost.  A scope never outlives one call, so nothing stale is served. */
+#define ID_MEMO_SIZE 4
+struct id_memo {
+    unsigned generation;
+    pid_t qnx;          /* the process (for a tid: its owner) */
+    int32_t id;
+    int answer;         /* the QNX pid, or the QNX tid; -1 / 0 none */
+};
+static __thread struct id_memo pid_memo[ID_MEMO_SIZE], tid_memo[ID_MEMO_SIZE];
+static __thread unsigned pid_memo_next, tid_memo_next;
+
+static struct id_memo *memo_find(struct id_memo *memo, unsigned generation,
+    pid_t qnx, int32_t id)
+{
+    unsigned i;
+    if (generation == 0) return 0;
+    for (i = 0; i != ID_MEMO_SIZE; ++i)
+        if (memo[i].generation == generation && memo[i].id == id &&
+                memo[i].qnx == qnx)
+            return &memo[i];
+    return 0;
+}
+
+static void memo_store(struct id_memo *memo, unsigned *next,
+    unsigned generation, pid_t qnx, int32_t id, int answer)
+{
+    struct id_memo *slot = &memo[*next];
+    if (generation == 0) return;
+    *next = (*next + 1) % ID_MEMO_SIZE;
+    slot->generation = generation;
+    slot->qnx = qnx;
+    slot->id = id;
+    slot->answer = answer;
+}
+
+pid_t procfs_process_qnx(int32_t id)
+{
+    unsigned generation = procfs_scope_generation();
+    struct id_memo *found = memo_find(pid_memo, generation, 0, id);
+    pid_t qnx;
+    if (found != 0) return found->answer;
+    qnx = guest_pid_to_qnx(id);
+    if (qnx <= 0) qnx = -1;
+    memo_store(pid_memo, &pid_memo_next, generation, 0, id, qnx);
+    return qnx;
+}
+
 int procfs_process_qnx_tid(pid_t qnx, int32_t pid, int32_t tid)
 {
+    unsigned generation = procfs_scope_generation();
+    struct id_memo *found;
     enum guest_pid_kind kind;
     pid_t owner;
     int qnx_tid;
 
     if (tid == pid) return 1;
+    found = memo_find(tid_memo, generation, qnx, tid);
+    if (found != 0) return found->answer;
     if (guest_pid_resolve(tid, &owner, &qnx_tid, &kind) != 0 ||
             kind != GUEST_PID_THREAD || owner != qnx || qnx_tid < 2 ||
             qnx_tid > QNX_TID_LIMIT)
-        return 0;
+        qnx_tid = 0;
+    memo_store(tid_memo, &tid_memo_next, generation, qnx, tid, qnx_tid);
     return qnx_tid;
 }
 

@@ -105,6 +105,11 @@ int32_t guest_pid_parent(void);
  */
 pid_t guest_pid_to_qnx(int32_t id);
 int32_t guest_pid_from_qnx(pid_t qnx);
+/* guest_pid_from_qnx with qnx's start time already read by the caller
+   (0: unknown, same as guest_pid_from_qnx).  It is the lookup's identity
+   hint only: a slot whose stored start time differs is still judged on a
+   fresh read, and a new entry still stores a fresh read. */
+int32_t guest_pid_from_qnx_started(pid_t qnx, uint64_t start);
 int guest_pid_qnx_alive(pid_t qnx);
 int32_t guest_pid_sender(pid_t qnx);
 

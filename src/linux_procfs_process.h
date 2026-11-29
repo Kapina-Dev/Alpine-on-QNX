@@ -63,8 +63,11 @@ int procfs_process_argv(struct procfs_process *p, struct procfs_buffer *argv,
 int procfs_process_comm(struct procfs_process *p, char comm[16]);
 uint64_t procfs_process_vm_bytes(int as_fd);        /* MAPINFO total, 0 */
 uint64_t procfs_process_resident_pages(int32_t pid); /* vmstat map_size, 0 */
-/* Visible pids ascending, malloc'd; fresh = 1 always rescans.  0 / -errno. */
-int procfs_visible_pids(int32_t **pids, size_t *count, int fresh);
+/* Visible pids ascending, malloc'd; fresh = 1 always rescans.  starts,
+   unless null (then fresh must be 1), gets each pid's QNX start time
+   read in the scan (0 when unread), malloc'd too.  0 / -errno. */
+int procfs_visible_pids(int32_t **pids, uint64_t **starts, size_t *count,
+    int fresh);
 /* Over the visible pids (procfs_visible_pids with fresh = 0: a set less
    than 2 s old is reused) and their visible threads, helpers excluded:
    *running those running or ready, the caller's thread always among
@@ -80,12 +83,19 @@ int procfs_thread_counts(unsigned *running, unsigned *total,
    scope; 0 / -errno (-ENOENT when qnx can't be read). */
 int procfs_process_tids(pid_t qnx, int32_t pid, int32_t **tids,
     int **qnx_tids, size_t *count);
+/* The QNX pid behind a guest process id (guest_pid_to_qnx), -1 for
+   none; inside a scope the answer is remembered for the scope. */
+pid_t procfs_process_qnx(int32_t id);
 /* The QNX tid behind guest tid of the process qnx whose guest id is pid:
-   1 for pid itself, a thread id's own QNX tid, else 0. */
+   1 for pid itself, a thread id's own QNX tid, else 0 (remembered for
+   the scope too). */
 int procfs_process_qnx_tid(pid_t qnx, int32_t pid, int32_t tid);
 /* A QNX pid as /proc shows it: its guest id (created for a live process
    or group the table hasn't seen), 0 when it has none. */
 int32_t procfs_shown_pid(pid_t qnx);
+/* The same with qnx's start time already read (0: unknown), handed to
+   the table as its identity hint (guest_pid_from_qnx_started). */
+int32_t procfs_shown_pid_started(pid_t qnx, uint64_t start);
 
 /* The per-process files of another process (procfs_is_other()), for the
    row procfs_pid()/procfs_tid() name.  0 or -errno: -ESRCH once the

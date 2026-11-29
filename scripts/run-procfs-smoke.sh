@@ -97,7 +97,7 @@ SCRIPT
     tries=0
     while [ "$tries" -lt 10 ]; do
         "$linuxemu" --linuxemu-exec "$alpine_root" / "$alpine_root/bin/busybox" \
-            sh "$script" 53 59 > "$scratch/first" 2>&1
+            sh "$script" 53 59 > "$scratch/first" 2> "$scratch/first.err"
         if grep -q '^guest=' "$scratch/first" &&
                 grep -q '^native=' "$scratch/first"; then
             break
@@ -106,9 +106,11 @@ SCRIPT
         tries=$((tries + 1))
     done
     "$linuxemu" --linuxemu-exec "$alpine_root" / "$alpine_root/bin/busybox" \
-        sh "$script" 53 59 > "$scratch/second" 2>&1
+        sh "$script" 53 59 > "$scratch/second" 2> "$scratch/second.err"
     echo "first core:"; cat "$scratch/first"
     echo "second core:"; cat "$scratch/second"
+    # stderr is kept apart, so a stray warning can't change the
+    # comparison; it is shown when the step fails.
     guest_id=$(sed -n 's/^guest=//p' "$scratch/first")
     native_id=$(sed -n 's/^native=//p' "$scratch/first")
     if [ -z "$guest_id" ] || [ -z "$native_id" ]; then
@@ -123,6 +125,10 @@ SCRIPT
     else
         two_status=0
     fi
+    if [ "$two_status" -ne 0 ]; then
+        echo "first core stderr:"; cat "$scratch/first.err"
+        echo "second core stderr:"; cat "$scratch/second.err"
+    fi
     kill "$guest_sleep" "$native_sleep" 2>/dev/null
     wait "$guest_sleep" 2>/dev/null
     wait "$native_sleep" 2>/dev/null
@@ -136,6 +142,97 @@ else
     echo "procfs two cores FAILED"
     failures=$((failures + 1))
 fi
+
+# A native multi-threaded process's task/ (Phase 6 part 1): its threads
+# get table tids when task/ is listed.  phase5-others-probe --hold runs
+# natively with three threads besides its main one, one of them named
+# linuxemu-internal-signalfd (a helper's name, so not listed): task/ shows
+# three.  The listings start once pidin shows the four threads (the probe
+# runs its other checks first; a first version that listed at once, while
+# those checks ran, never found it).  One core lists its task/ twice, a
+# second core once: the tids must be the same every time, 2..32767,
+# include the pid (QNX tid 1), and no other tid may be the id of a
+# process /proc lists.
+native_tids_check()
+{
+    echo "=== procfs: a native process's task/ ==="
+    script=/tmp/linuxemu-procfs-native-tids.sh
+    scratch="$project_dir/build/procfs-native-tids.$$"
+    mkdir -p "$scratch" || return 1
+    cat > "$alpine_root$script" <<'SCRIPT'
+# $1 the probe's hold seconds (its marker), $2 how many listings.
+n=0
+while [ "$n" -lt "$2" ]; do
+    for d in /proc/[0-9]*; do
+        c=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
+        case "$c" in
+            *"phase5-others-probe --hold $1 ")
+                echo "pid=${d#/proc/}"
+                echo "tids=$(ls "$d/task" | sort -n | tr '\n' ' ')" ;;
+        esac
+    done
+    echo "pids=$(ls -d /proc/[0-9]* | sed 's|/proc/||' | sort -n | tr '\n' ' ')"
+    n=$((n + 1))
+done
+SCRIPT
+    "$probe" --hold 47 > /dev/null 2>&1 &
+    probe_pid=$!
+    native_status=1
+    tries=0
+    while [ "$(pidin -p "$probe_pid" 2>/dev/null |
+            awk -v p="$probe_pid" '$1 == p' | wc -l)" -lt 4 ] &&
+            [ "$tries" -lt 20 ]; do
+        sleep 1
+        tries=$((tries + 1))
+    done
+    "$linuxemu" --linuxemu-exec "$alpine_root" / "$alpine_root/bin/busybox" \
+        sh "$script" 47 2 > "$scratch/first" 2> "$scratch/first.err"
+    "$linuxemu" --linuxemu-exec "$alpine_root" / "$alpine_root/bin/busybox" \
+        sh "$script" 47 1 > "$scratch/second" 2> "$scratch/second.err"
+    echo "first core (two listings):"; cat "$scratch/first"
+    echo "second core:"; cat "$scratch/second"
+    grep -h '^pid=' "$scratch/first" "$scratch/second" | sort -u \
+        > "$scratch/pid"
+    grep -h '^tids=' "$scratch/first" "$scratch/second" | sort -u \
+        > "$scratch/tids"
+    pid=$(sed -n 's/^pid=//p' "$scratch/pid")
+    tids=$(sed -n 's/^tids=//p' "$scratch/tids")
+    listed=$(grep -c '^tids=' "$scratch/first" "$scratch/second" |
+        awk -F: '{ n += $2 } END { print n }')
+    if [ "$listed" -ne 3 ]; then
+        echo "native tids: the probe was not listed three times" >&2
+    elif [ "$(wc -l < "$scratch/pid")" -ne 1 ] ||
+            [ "$(wc -l < "$scratch/tids")" -ne 1 ]; then
+        echo "native tids: the listings differ" >&2
+    elif [ "$(echo $tids | wc -w)" -ne 3 ]; then
+        echo "native tids: not 3 threads listed" >&2
+    elif ! echo " $tids " | grep -q " $pid "; then
+        echo "native tids: the pid $pid is not among its tids" >&2
+    elif ! echo "$tids" | awk '{ for (i = 1; i <= NF; i++)
+                if ($i < 2 || $i > 32767) exit 1 }'; then
+        echo "native tids: a tid is outside 2..32767" >&2
+    else
+        native_status=0
+        for t in $tids; do
+            [ "$t" = "$pid" ] && continue
+            if grep -h '^pids=' "$scratch/first" "$scratch/second" |
+                    grep -q -e " $t " -e "=$t "; then
+                echo "native tids: tid $t is also a listed process id" >&2
+                native_status=1
+            fi
+        done
+    fi
+    if [ "$native_status" -ne 0 ]; then
+        echo "probe threads (pidin):"; pidin -p "$probe_pid" 2>&1
+        echo "first core stderr:"; cat "$scratch/first.err"
+        echo "second core stderr:"; cat "$scratch/second.err"
+    fi
+    kill "$probe_pid" 2>/dev/null
+    wait "$probe_pid" 2>/dev/null
+    rm -f "$alpine_root$script"
+    rm -rf "$scratch"
+    return "$native_status"
+}
 
 # "names": the fixture names its threads
 # and starts the helper threads; phase5-others-probe --threads reads the
@@ -205,6 +302,14 @@ elif procfs_names_check; then
     echo "procfs-others names ok"
 else
     echo "procfs-others names FAILED"
+    failures=$((failures + 1))
+fi
+if [ ! -x "$probe" ]; then
+    failures=$((failures + 1))
+elif native_tids_check; then
+    echo "procfs native tids ok"
+else
+    echo "procfs native tids FAILED"
     failures=$((failures + 1))
 fi
 

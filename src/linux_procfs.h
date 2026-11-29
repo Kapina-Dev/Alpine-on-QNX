@@ -94,6 +94,9 @@ int procfs_is_other(void);
    call, so every read at offset 0 starts fresh.  Scopes nest. */
 void procfs_scope_enter(void);
 void procfs_scope_leave(void);
+/* The current outermost scope's number (never 0), 0 outside a scope:
+   what a value remembered "for this scope" is keyed by. */
+unsigned procfs_scope_generation(void);
 /* Defined in linux_procfs_system.c. */
 extern const struct procfs_file procfs_files[];
 extern const size_t procfs_file_count;

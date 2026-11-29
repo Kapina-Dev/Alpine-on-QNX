@@ -357,7 +357,12 @@ static __thread unsigned scope_depth, scope_generation;
 
 void procfs_scope_enter(void)
 {
-    if (scope_depth++ == 0) ++scope_generation;
+    if (scope_depth++ == 0 && ++scope_generation == 0) scope_generation = 1;
+}
+
+unsigned procfs_scope_generation(void)
+{
+    return scope_depth != 0 ? scope_generation : 0;
 }
 
 void procfs_scope_leave(void)
