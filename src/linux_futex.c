@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_futex_table.h"
+#include "guest_pid.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -18,6 +19,11 @@
 #define LINUX_FUTEX_CLOCK_REALTIME 256u
 #define LINUX_FUTEX_CMD_MASK 127u
 #define LINUX_FUTEX_BITSET_MATCH_ANY 0xffffffffu
+#define LINUX_FUTEX_WAITERS 0x80000000u
+#define LINUX_FUTEX_OWNER_DIED 0x40000000u
+#define LINUX_FUTEX_TID_MASK 0x3fffffffu
+#define LINUX_ROBUST_LIST_LIMIT 2048
+#define LINUX_ROBUST_HEAD_SIZE 12u
 
 struct futex_waiter {
     uint32_t *address;
@@ -67,11 +73,14 @@ static int shared_route(const uint32_t *address, struct guest_futex_key *key)
     return guest_memory_futex_key((uintptr_t)address, key, 0) == 1;
 }
 
+static volatile int robust_walking;
+
 void linux_futex_after_fork(void)
 {
     pthread_mutex_t fresh_lock = PTHREAD_MUTEX_INITIALIZER;
     futex_lock = fresh_lock;
     futex_waiters = 0;
+    robust_walking = 0;
 }
 
 static int load_linux_timespec(const void *guest_timeout,
@@ -347,4 +356,130 @@ int32_t linux_futex(uint32_t *address, uint32_t operation, uint32_t value,
     default:
         return -38;
     }
+}
+
+/*
+ * Robust futex lists (set_robust_list), walked the way Linux's
+ * exit_robust_list does when a thread dies: struct robust_list_head is
+ * { next, futex_offset, list_op_pending }, each entry's first word is the
+ * next pointer (bit 0 the PI flag), and an entry's futex word is at
+ * entry + futex_offset.  A word whose tid bits name the dying thread
+ * becomes OWNER_DIED, keeping WAITERS, and with WAITERS one waiter is
+ * woken (a wake routed by memory, as Linux's shared-form wake).  At most
+ * 2048 entries; list_op_pending last.  Guest memory is checked against
+ * the mapping registry before every access (it must be mapped read-write
+ * or the CAS would fault the core): a failed check ends the walk
+ * silently, as a fault does on Linux.
+ */
+int32_t linux_set_robust_list(uint32_t head, uint32_t length)
+{
+    if (length != LINUX_ROBUST_HEAD_SIZE) return -EINVAL;
+    guest_thread_robust_set(head, length);
+    return 0;
+}
+
+int32_t linux_get_robust_list(int32_t tid, uint32_t *head_out,
+    uint32_t *length_out)
+{
+    uint32_t head, length;
+    if (tid < 0) return -ESRCH;
+    if (guest_thread_robust_get(tid, &head, &length) != 0) {
+        /* Not ours: another process's (whose core keeps it) or none. */
+        pid_t qnx_pid;
+        int qnx_tid;
+        enum guest_pid_kind kind;
+        return guest_pid_resolve(tid, &qnx_pid, &qnx_tid, &kind) == 0 ?
+            -EPERM : -ESRCH;
+    }
+    if (guest_memory_range_writable((uintptr_t)head_out, 4, 0) != 1 ||
+        guest_memory_range_writable((uintptr_t)length_out, 4, 0) != 1)
+        return -EFAULT;
+    *head_out = head;
+    *length_out = LINUX_ROBUST_HEAD_SIZE;   /* Linux: sizeof(*head) */
+    return 0;
+}
+
+/* One aligned guest word, checked first: 0, or -1 (end the walk). */
+static int robust_read(uint32_t address, uint32_t *value, int from_signal)
+{
+    if ((address & 3u) != 0 ||
+        guest_memory_range_writable(address, 4, from_signal) != 1)
+        return -1;
+    *value = *(volatile uint32_t *)(uintptr_t)address;
+    return 0;
+}
+
+/* Linux's handle_futex_death. */
+static void robust_owner_died(uint32_t address, int32_t tid, int pi,
+    int from_signal)
+{
+    volatile uint32_t *word = (volatile uint32_t *)(uintptr_t)address;
+    uint32_t old;
+    if ((address & 3u) != 0 ||
+        guest_memory_range_writable(address, 4, from_signal) != 1)
+        return;
+    for (;;) {
+        old = *word;
+        if ((old & LINUX_FUTEX_TID_MASK) != (uint32_t)tid) return;
+        if (__sync_bool_compare_and_swap(word, old,
+                (old & LINUX_FUTEX_WAITERS) | LINUX_FUTEX_OWNER_DIED))
+            break;
+    }
+    if (!pi && (old & LINUX_FUTEX_WAITERS) != 0)
+        (void)linux_futex_wake_routed((uint32_t *)(uintptr_t)address, 1,
+            from_signal);
+}
+
+void linux_futex_robust_exit(uint32_t head, int32_t guest_tid,
+    int from_signal)
+{
+    uint32_t entry, next = 0, offset, pending;
+    int entry_pi, next_pi, pending_pi, limit = LINUX_ROBUST_LIST_LIMIT;
+    if (head == 0 || guest_tid <= 0) return;
+    if (robust_read(head, &entry, from_signal) != 0 ||
+        robust_read(head + 4u, &offset, from_signal) != 0 ||
+        robust_read(head + 8u, &pending, from_signal) != 0)
+        return;
+    entry_pi = (int)(entry & 1u);
+    entry &= ~1u;
+    pending_pi = (int)(pending & 1u);
+    pending &= ~1u;
+    while (entry != head) {
+        /* Fetch the next entry before the word is changed: once it is,
+           another thread may free the entry. */
+        int failed = robust_read(entry, &next, from_signal);
+        next_pi = (int)(next & 1u);
+        next &= ~1u;
+        if (entry != pending)
+            robust_owner_died(entry + offset, guest_tid, entry_pi,
+                from_signal);
+        if (failed) return;
+        entry = next;
+        entry_pi = next_pi;
+        if (--limit == 0) break;
+    }
+    if (pending != 0)
+        robust_owner_died(pending + offset, guest_tid, pending_pi,
+            from_signal);
+}
+
+static void robust_visit(uint32_t head, int32_t tid, int from_signal)
+{
+    linux_futex_robust_exit(head, tid, from_signal);
+}
+
+/*
+ * Every guest thread's list, for a whole-process end (exit_group, a fatal
+ * signal) or execve.  Linux stops the other threads first; this walks
+ * their lists while they may still run (a thread could take or release a
+ * lock during the walk).  That race is accepted: the process is ending,
+ * and stopping its threads would cost a round trip per thread.  One walk
+ * at a time: a fault in a walk re-enters through the trap handler's
+ * fatal path, which then finds the flag set and goes on to exit.
+ */
+void linux_futex_robust_exit_all(int from_signal)
+{
+    if (__sync_lock_test_and_set(&robust_walking, 1) != 0) return;
+    guest_thread_robust_for_each(robust_visit, from_signal);
+    __sync_lock_release(&robust_walking);
 }

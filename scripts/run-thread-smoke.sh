@@ -45,6 +45,19 @@ rm -f "$alpine_root$futex_shared_copy"
 echo "futex-shared exit=$status expected=0"
 if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
 
+# Robust mutexes whose owner thread or process dies (Phase 6 part 2).
+# From inside the rootfs: check 14 execs /bin/true.
+echo "=== thread guest: futex-robust ==="
+futex_robust_copy=/tmp/linuxemu-fixture-futex-robust
+cp "$project_dir/guest-tests/fixtures/futex-robust-armhf" \
+    "$alpine_root$futex_robust_copy"
+"$linuxemu" --linuxemu-exec "$alpine_root" / \
+    "$alpine_root$futex_robust_copy" "$futex_robust_copy"
+status=$?
+rm -f "$alpine_root$futex_robust_copy"
+echo "futex-robust exit=$status expected=0"
+if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
+
 echo "=== thread guest: pthread-smoke-musl ==="
 LINUXEMU_ROOT="$alpine_root" "$timeout_command" -s 9 30 \
     "$linuxemu" "$musl_fixture"

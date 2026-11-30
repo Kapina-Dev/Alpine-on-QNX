@@ -61,6 +61,18 @@ int32_t guest_futex_table_requeue(const struct guest_futex_key *key,
     const struct guest_futex_key *key2, int compare,
     volatile uint32_t *word, uint32_t expected);
 
+/* Frees the WAITING and WOKEN slots whose waiter is pid, as a reclaim
+   does (one CAS each).  For execve (Task 3): QNX keeps the pid, so slots
+   of the old image's sleeping threads would read as live to the new
+   image and, until a start-time check, to others.  Nothing if this
+   process hasn't mapped the table.  If the host execve then fails, the
+   old image's waiters have no slot: a wake misses them, and each returns
+   at the first slice end after its word changed (or, if its old slot was
+   claimed again meanwhile, on that slot's wake, freeing it: that
+   slot's waiter then returns as woken, spurious).  Accepted with the
+   other exec-failure residue (decision 5). */
+void guest_futex_table_release_process(pid_t pid);
+
 /* Tests and audits: slots in use / slots held by dead waiters (or dead
    holders).  Reads only, reclaims nothing.  0 / -errno. */
 int guest_futex_table_audit(unsigned *in_use, unsigned *dead);

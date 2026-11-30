@@ -711,6 +711,38 @@ int guest_memory_range_owned(uintptr_t address, size_t length)
     return owned;
 }
 
+/* The end of the read-write run at cursor in table, or cursor. */
+static uintptr_t writable_end_locked(const struct mapping_table *table,
+    uintptr_t cursor)
+{
+    size_t i;
+    for (i = 0; i < table->count; ++i)
+        if (table->items[i].start <= cursor && table->items[i].end > cursor)
+            return (table->items[i].perms & 6u) == 6u ?
+                table->items[i].end : cursor;
+    return cursor;
+}
+
+int guest_memory_range_writable(uintptr_t address, size_t length,
+    int try_only)
+{
+    uintptr_t cursor = address, end;
+    if (length == 0 || length > UINTPTR_MAX - address) return 0;
+    end = address + length;
+    if (try_only) {
+        if (pthread_mutex_trylock(&runtime_mapping_lock) != 0)
+            return -EBUSY;
+    } else pthread_mutex_lock(&runtime_mapping_lock);
+    while (cursor < end) {
+        uintptr_t next = writable_end_locked(&runtime_table, cursor);
+        if (next == cursor) next = writable_end_locked(&load_table, cursor);
+        if (next == cursor) break;
+        cursor = next;
+    }
+    pthread_mutex_unlock(&runtime_mapping_lock);
+    return cursor >= end;
+}
+
 int guest_memory_runtime_owned(uintptr_t address, size_t length)
 {
     int owned;

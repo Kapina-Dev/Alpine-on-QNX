@@ -97,6 +97,12 @@ size_t guest_memory_segment_count(void);
 void guest_memory_rollback(size_t segment_count);
 int guest_memory_range_owned(uintptr_t address, size_t length);
 int guest_memory_runtime_owned(uintptr_t address, size_t length);
+/* 1 when every byte of the range is guest memory mapped readable and
+   writable (runtime or ELF-loaded), else 0; with try_only, -EBUSY when
+   the registry lock is busy (signal context).  The robust-list walk
+   checks each word before it touches it. */
+int guest_memory_range_writable(uintptr_t address, size_t length,
+    int try_only);
 int guest_memory_runtime_map(uintptr_t address, size_t length, int executable);
 /* Records anonymous private read-write memory (read-write-execute when
    executable) with the given kind bits. */
@@ -416,6 +422,25 @@ int32_t linux_futex_wake(uint32_t *address, int count, uint32_t bitset);
 int32_t linux_futex_wake_routed(uint32_t *address, int count,
     int from_signal);
 void linux_futex_after_fork(void);
+/* set_robust_list (338): records head for the calling thread; length
+   must be 12 (-EINVAL).  get_robust_list (339): tid 0 is the caller; a
+   thread of this process gives its head and 12; another process's
+   thread -EPERM; an unknown tid -ESRCH. */
+int32_t linux_set_robust_list(uint32_t head, uint32_t length);
+int32_t linux_get_robust_list(int32_t tid, uint32_t *head_out,
+    uint32_t *length_out);
+/* Linux's exit_robust_list for one thread's list (guest_tid owns the
+   words): each word whose tid bits are guest_tid becomes OWNER_DIED
+   (WAITERS kept) and, with WAITERS, gets a routed wake of 1.  An
+   unreadable entry ends the walk silently.  from_signal: no blocking
+   lock (busy checks end the walk, wakes are skipped as in
+   linux_futex_wake_routed). */
+void linux_futex_robust_exit(uint32_t head, int32_t guest_tid,
+    int from_signal);
+/* The walk for every guest thread of this process (exit_group, execve,
+   fatal signals).  Run once at a time: a walk that faults re-enters
+   through the trap handler's fatal path, which then skips it. */
+void linux_futex_robust_exit_all(int from_signal);
 
 int guest_thread_initialize(void);
 int32_t guest_thread_clone(ucontext_t *context);
@@ -442,6 +467,16 @@ int guest_thread_name_set_tid(int32_t tid, const char *name);
 int guest_thread_signal_words(int32_t tid, uint32_t pending[2],
     uint32_t blocked[2]);
 int32_t guest_thread_set_tid_address(uint32_t *address);
+/* The calling thread's robust list (set_robust_list), and another's by
+   tid (0 the caller): 0, or -ESRCH for a tid not of this process. */
+void guest_thread_robust_set(uint32_t head, uint32_t length);
+int guest_thread_robust_get(int32_t tid, uint32_t *head, uint32_t *length);
+/* visit(head, tid) for every guest thread with a list.  from_signal: the
+   registry is taken with a try-lock; if it is busy only the calling
+   thread is visited. */
+void guest_thread_robust_for_each(
+    void (*visit)(uint32_t head, int32_t tid, int from_signal),
+    int from_signal);
 int guest_thread_defer_active_stack_unmap(uintptr_t address, size_t length);
 void guest_thread_after_fork(void);
 /* Resets the visible-pid cache in a fork child (called from

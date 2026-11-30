@@ -49,6 +49,8 @@ static int guest_oom_adj;
 static char shebang_interpreter[PATH_MAX];
 static char shebang_option[256];
 static char shebang_host_path[PATH_MAX];
+/* read_shebang saw "#!" or an ELF magic at the start of the file. */
+static int exec_image_known;
 extern char **environ;
 
 static int hidden_environment(const char *value)
@@ -269,10 +271,13 @@ static int read_shebang(const char *host_executable)
     ssize_t length;
     int descriptor = open(host_executable, O_RDONLY);
 
+    exec_image_known = 0;
     if (descriptor < 0) return -1;
     length = read(descriptor, buffer, sizeof(buffer) - 1);
     close(descriptor);
     if (length < 0) return -1;
+    exec_image_known = (length >= 2 && buffer[0] == '#' && buffer[1] == '!') ||
+        (length >= 4 && memcmp(buffer, "\177ELF", 4) == 0);
     if (length < 2 || buffer[0] != '#' || buffer[1] != '!') return 0;
     buffer[length] = '\0';
     cursor = buffer + 2;
@@ -454,6 +459,17 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
             sizeof(exec_close_variable)) > 0) {
         host_environment[environment_count++] = exec_close_variable;
         host_environment[environment_count] = 0;
+    }
+    /* Robust lists (decision 5): once every guest-side check has passed
+       (the path resolved, the file read, executable, and a script or an
+       ELF image), every guest thread's list is walked, as Linux does at
+       exec's point of no return.  If the host execve still fails the
+       marks stay (the documented residue).  Then this image's shared
+       futex waiters (sibling threads asleep) give their slots back:
+       QNX keeps the pid, so the new image would count them as live. */
+    if (exec_image_known && access(host_executable, X_OK) == 0) {
+        linux_futex_robust_exit_all(0);
+        guest_futex_table_release_process(getpid());
     }
     /* Marked, our slot is never judged by the start time the execve is
        about to change; the new image re-stamps it (guest_pid_exec_adopt). */

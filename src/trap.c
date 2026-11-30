@@ -40,6 +40,8 @@ static void fatal_signal(int sig, siginfo_t *info, uintptr_t pc)
     length = append_hex32(message, length, (uint32_t)(uintptr_t)info->si_addr);
     message[length++] = '\n';
     write(STDERR_FILENO, message, length);
+    /* Robust lists (decision 4): the signal-context walk (try-locks). */
+    linux_futex_robust_exit_all(1);
     linux_diag_flush_final();
     _exit(125);
 }

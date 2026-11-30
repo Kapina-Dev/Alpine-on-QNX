@@ -109,6 +109,8 @@
 #define LINUX_NR_TKILL 238
 #define LINUX_NR_FCNTL64 221
 #define LINUX_NR_FUTEX 240
+#define LINUX_NR_SET_ROBUST_LIST 338
+#define LINUX_NR_GET_ROBUST_LIST 339
 #define LINUX_NR_CLOCK_SETTIME 262
 #define LINUX_NR_CLOCK_GETTIME 263
 #define LINUX_NR_CLOCK_GETRES 264
@@ -2797,6 +2799,16 @@ void linux_syscall_dispatch(ucontext_t *context)
         result = guest_thread_set_tid_address(
             (uint32_t *)context->uc_mcontext.cpu.gpr[0]);
         break;
+    case LINUX_NR_SET_ROBUST_LIST:
+        result = linux_set_robust_list(context->uc_mcontext.cpu.gpr[0],
+            context->uc_mcontext.cpu.gpr[1]);
+        break;
+    case LINUX_NR_GET_ROBUST_LIST:
+        result = linux_get_robust_list(
+            (int32_t)context->uc_mcontext.cpu.gpr[0],
+            (uint32_t *)context->uc_mcontext.cpu.gpr[1],
+            (uint32_t *)context->uc_mcontext.cpu.gpr[2]);
+        break;
     case LINUX_NR_FUTEX:
         result = linux_futex(
             (uint32_t *)context->uc_mcontext.cpu.gpr[0],
@@ -2924,6 +2936,9 @@ void linux_syscall_dispatch(ucontext_t *context)
             context->uc_mcontext.cpu.gpr[1]);
         break;
     case LINUX_NR_EXIT_GROUP:
+        /* Every thread's robust list, as Linux's do_exit does for each
+           thread exit_group kills. */
+        linux_futex_robust_exit_all(0);
         linux_diag_flush();
         _exit((int)(context->uc_mcontext.cpu.gpr[0] & 0xffu));
         return;

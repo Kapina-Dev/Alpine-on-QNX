@@ -415,6 +415,8 @@ static void apply_default_action(int linux_signal, int from_handler)
     if (host_signal == 0 || (!default_action_terminates(linux_signal) &&
             !default_action_stops(linux_signal))) return;
     if (default_action_terminates(linux_signal)) {
+        /* Robust lists (decision 4): every thread's, before the end. */
+        linux_futex_robust_exit_all(from_handler);
         if (from_handler) linux_diag_flush_final();
         else linux_diag_flush();
     }
@@ -755,17 +757,34 @@ static int default_action_terminates(int linux_signal)
     }
 }
 
+/* 1 when the calling thread's host mask lets host_signal in. */
+static int host_unblocked(int host_signal)
+{
+    sigset_t current;
+    return pthread_sigmask(SIG_SETMASK, 0, &current) == 0 &&
+        sigismember(&current, host_signal) == 0;
+}
+
 /*
  * A signal this process sends itself with the default action may be the
  * last thing it does (abort() does exactly this), and the host kernel ends
  * it without returning here, so write the diagnostics report first. A
  * signal sent by another process cannot be intercepted this way.
+ * reaches_caller: the signal goes to this thread or this process.  If
+ * this thread doesn't block it, the kernel ends the process as the send
+ * returns, so the robust lists are walked first (decision 4).  A blocked
+ * one is walked for when the guest unblocks it (guest_signal_mask): that
+ * is how musl's raise() and abort() send it.
  */
-static void flush_before_self_signal(int linux_signal)
+static void flush_before_self_signal(int linux_signal, int reaches_caller)
 {
     if (default_action_terminates(linux_signal) &&
-        guest_actions[linux_signal].handler == 0)
+        guest_actions[linux_signal].handler == 0) {
         linux_diag_flush();
+        if (reaches_caller &&
+            host_unblocked(linux_signal_to_host(linux_signal)))
+            linux_futex_robust_exit_all(0);
+    }
 }
 
 /*
@@ -784,7 +803,9 @@ static void diagnostics_terminate_handler(int host_signal)
     sigset_t unblock;
 
     /* Only async-signal-safe calls here: the signal may interrupt libc
-       holding a lock (a fork child setting up its exec, for example). */
+       holding a lock (a fork child setting up its exec, for example).
+       The robust walk is the signal-context one (try-locks only). */
+    linux_futex_robust_exit_all(1);
     linux_diag_flush_final();
     memset(&default_action, 0, sizeof(default_action));
     default_action.sa_handler = SIG_DFL;
@@ -906,9 +927,10 @@ int32_t guest_signal_send(pid_t process, int linux_signal, uint32_t number,
         return linux_report_unsupported(number, EINVAL, "signal-unmapped",
             args);
     if ((error = host_target((int32_t)process, &target)) != 0) return error;
+    /* kill(-1) skips the caller on Linux. */
     if (target == 0 || target == -1 || target == getpid() ||
         target == -getpgrp())
-        flush_before_self_signal(linux_signal);
+        flush_before_self_signal(linux_signal, target != -1);
     return kill(target, host_signal) == 0 ? 0 :
         -(int32_t)linux_errno_number(errno);
 }
@@ -925,7 +947,7 @@ int32_t guest_signal_send_thread(int32_t process, int32_t thread,
     if (linux_signal != 0 && host_signal == 0)
         return linux_report_unsupported(number, EINVAL, "signal-unmapped",
             args);
-    flush_before_self_signal(linux_signal);
+    flush_before_self_signal(linux_signal, thread == guest_thread_tid());
     return guest_thread_kill(thread, host_signal);
 }
 
@@ -994,7 +1016,7 @@ int32_t guest_signal_queue_process(pid_t process, int linux_signal,
     /* A process only (Linux: 0 or a negative pid is ESRCH). */
     if (process <= 0) return -ESRCH;
     if ((error = host_target((int32_t)process, &target)) != 0) return error;
-    if (target == getpid()) flush_before_self_signal(linux_signal);
+    if (target == getpid()) flush_before_self_signal(linux_signal, 1);
     if (linux_signal == 0)
         return kill(target, 0) == 0 ? 0 :
             -(int32_t)linux_errno_number(errno);
@@ -1053,6 +1075,39 @@ int guest_signal_host_mask(const void *guest_set, size_t signal_set_size,
     return 0;
 }
 
+/*
+ * A default-fatal signal pending on the host that this mask change lets
+ * in ends the process as the syscall returns (musl's raise() and abort()
+ * send SIGABRT blocked, then unblock it here), so the robust lists are
+ * walked first (decision 4).  Pending on the host means no collector took
+ * it, so the kernel delivers it to its SIG_DFL action (in the
+ * pthread_sigmask below, or at the trap's return through the frame).
+ */
+static void robust_before_unblocked(const uint32_t old_words[2],
+    const uint32_t new_words[2])
+{
+    uint32_t unblocked[2];
+    sigset_t pending;
+    int linux_signal;
+    unblocked[0] = old_words[0] & ~new_words[0];
+    unblocked[1] = old_words[1] & ~new_words[1];
+    if ((unblocked[0] | unblocked[1]) == 0 || sigpending(&pending) != 0)
+        return;
+    for (linux_signal = 1; linux_signal <= LINUX_SIGNAL_COUNT;
+            ++linux_signal) {
+        int host_signal;
+        if ((unblocked[(linux_signal - 1) / 32] &
+                (1u << ((linux_signal - 1) % 32))) == 0 ||
+            !default_action_terminates(linux_signal) ||
+            guest_actions[linux_signal].handler != 0) continue;
+        host_signal = linux_signal_to_host(linux_signal);
+        if (host_signal != 0 && sigismember(&pending, host_signal) == 1) {
+            linux_futex_robust_exit_all(0);
+            return;
+        }
+    }
+}
+
 int32_t guest_signal_mask(int how, const void *guest_set, void *guest_old_set,
     size_t signal_set_size)
 {
@@ -1071,10 +1126,6 @@ int32_t guest_signal_mask(int how, const void *guest_set, void *guest_old_set,
         words[0] &= ~((1u << (9 - 1)) | (1u << (19 - 1)));
         linux_set_to_host(words, &host_set);
         host_set_pointer = &host_set;
-    }
-    error = pthread_sigmask(how, host_set_pointer, &host_old_set);
-    if (error != 0) return -(int32_t)linux_errno_number(error);
-    if (guest_set != 0) {
         if (how == SIG_BLOCK) {
             new_words[0] = old_words[0] | words[0];
             new_words[1] = old_words[1] | words[1];
@@ -1085,8 +1136,13 @@ int32_t guest_signal_mask(int how, const void *guest_set, void *guest_old_set,
             new_words[0] = words[0];
             new_words[1] = words[1];
         }
-        guest_thread_signal_mask_set(new_words);
+        /* Before the host mask changes: the kernel delivers an
+           unblocked pending signal as pthread_sigmask returns. */
+        robust_before_unblocked(old_words, new_words);
     }
+    error = pthread_sigmask(how, host_set_pointer, &host_old_set);
+    if (error != 0) return -(int32_t)linux_errno_number(error);
+    if (guest_set != 0) guest_thread_signal_mask_set(new_words);
     return 0;
 }
 

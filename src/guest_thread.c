@@ -44,6 +44,11 @@ struct guest_thread_state {
     uint32_t guest_tls;
     uint32_t *clear_child_tid;
     uint32_t *child_tid;
+    /* set_robust_list: the guest's struct robust_list_head, 0 for none
+       (a new thread starts with none; a fork child keeps the forking
+       thread's, as on Linux). */
+    uint32_t robust_head;
+    uint32_t robust_length;
     int32_t tid;
     volatile int start;
     sigjmp_buf exit_context;
@@ -404,6 +409,60 @@ int32_t guest_thread_set_tid_address(uint32_t *address)
     return guest_thread_tid();
 }
 
+void guest_thread_robust_set(uint32_t head, uint32_t length)
+{
+    struct guest_thread_state *state = current_thread();
+    if (state == 0) state = &main_thread;
+    state->robust_head = head;
+    state->robust_length = length;
+}
+
+int guest_thread_robust_get(int32_t tid, uint32_t *head, uint32_t *length)
+{
+    struct guest_thread_state *state;
+    int result = -ESRCH;
+    if (tid == 0) {
+        state = current_thread();
+        if (state == 0) state = &main_thread;
+        *head = state->robust_head;
+        *length = state->robust_length;
+        return 0;
+    }
+    pthread_mutex_lock(&thread_registry_lock);
+    for (state = thread_registry; state != 0; state = state->next)
+        if (state->tid == tid) {
+            *head = state->robust_head;
+            *length = state->robust_length;
+            result = 0;
+            break;
+        }
+    pthread_mutex_unlock(&thread_registry_lock);
+    return result;
+}
+
+/* The registry stays locked while the walks run: a visit takes the
+   mapping registry lock and the futex locks, and no path holding one of
+   those takes this one. */
+void guest_thread_robust_for_each(
+    void (*visit)(uint32_t head, int32_t tid, int from_signal),
+    int from_signal)
+{
+    struct guest_thread_state *state;
+    if (from_signal) {
+        if (pthread_mutex_trylock(&thread_registry_lock) != 0) {
+            state = current_thread();
+            if (state == 0) state = &main_thread;
+            if (state->robust_head != 0)
+                visit(state->robust_head, state->tid, from_signal);
+            return;
+        }
+    } else pthread_mutex_lock(&thread_registry_lock);
+    for (state = thread_registry; state != 0; state = state->next)
+        if (state->robust_head != 0)
+            visit(state->robust_head, state->tid, from_signal);
+    pthread_mutex_unlock(&thread_registry_lock);
+}
+
 int guest_thread_defer_active_stack_unmap(uintptr_t address, size_t length)
 {
     volatile unsigned char stack_marker;
@@ -436,6 +495,8 @@ void guest_thread_after_fork(void)
     uint32_t signal_mask[2] = { 0, 0 };
     uint32_t altstack_pointer = state == 0 ? 0 : state->altstack_pointer;
     uint32_t altstack_size = state == 0 ? 0 : state->altstack_size;
+    uint32_t robust_head = state == 0 ? 0 : state->robust_head;
+    uint32_t robust_length = state == 0 ? 0 : state->robust_length;
     char name[16] = { 0 };
     if (state != 0) {
         memcpy(signal_mask, state->signal_mask, sizeof(signal_mask));
@@ -454,6 +515,8 @@ void guest_thread_after_fork(void)
         sizeof(main_thread.signal_mask));
     main_thread.altstack_pointer = altstack_pointer;
     main_thread.altstack_size = altstack_size;
+    main_thread.robust_head = robust_head;
+    main_thread.robust_length = robust_length;
     memcpy(main_thread.name, name, sizeof(main_thread.name));
     main_thread.host_thread = pthread_self();
     /* the QNX thread name is per-thread state the fork kept, but re-apply
@@ -1204,9 +1267,15 @@ void guest_thread_exit(int status)
     struct guest_thread_state *state = current_thread();
     (void)status;
     if (state == 0 || state == &main_thread) {
+        /* The process ends here (all its threads with it). */
+        linux_futex_robust_exit_all(0);
         linux_diag_flush();
         _exit(status & 0xff);
     }
+    /* Linux's order: the robust list, then clear_child_tid (in
+       finish_guest_thread). */
+    if (state->robust_head != 0)
+        linux_futex_robust_exit(state->robust_head, state->tid, 0);
     siglongjmp(state->exit_context, 1);
     linux_diag_flush();
     _exit(126);

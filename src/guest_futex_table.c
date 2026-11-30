@@ -712,6 +712,21 @@ int32_t guest_futex_table_requeue(const struct guest_futex_key *key,
     return scan(key, 0xffffffffu, wake_count, requeue_count, key2, 0);
 }
 
+void guest_futex_table_release_process(pid_t pid)
+{
+    pid_t self = getpid();
+    unsigned i;
+    if (table == NULL) return;
+    for (i = 0; i < SLOTS; ++i) {
+        uint32_t ctl = table->index[i].ctl;
+        struct snap s;
+        int state = ctl_state(ctl);
+        if (state != ST_WAITING && state != ST_WOKEN) continue;
+        read_slot(i, &s);
+        if (s.ctl == ctl && s.waiter == pid) reclaim(i, ctl, self);
+    }
+}
+
 int guest_futex_table_audit(unsigned *in_use, unsigned *dead)
 {
     pid_t self = getpid();
