@@ -15,16 +15,21 @@
  *   guest-pid-test --unrelated-peer PROCESS_ID THREAD_ID QNX_PID
  * is the posix_spawned helper of the "unrelated" case.
  *
- *   guest-pid-test --audit NAME [--no-sweep]
+ *   guest-pid-test --audit NAME [--no-sweep] [--live FILE] [--expect-dead]
  * audits an existing table NAME (scripts/run-pid-gate.sh), with
- * kill(pid, 0) liveness only (no start-time callback).  It reads every id
- * and counts keys (QNX pid, tid) held by two live ids; then, unless
- * --no-sweep, it runs one allocation sweep (thread ids of its own pid
- * until the table is full: the allocator meets every slot and reclaims
- * the dead ones), frees them again, and reads every id once more.  A slot
- * the sweep kept must still resolve (resolve reclaims a dead subject, so
- * one that doesn't was dead and the sweep missed it), and its subject
- * must be alive.  Prints audit_* lines; exit 10+N for failed check N.
+ * kill(pid, 0) liveness only (no start-time callback), reading slots
+ * without reclaiming them: no key may be held by two live ids; with
+ * --live, every live QNX pid listed in FILE must have an id (a live
+ * process whose slot was freed would be missing); unless --no-sweep, with
+ * --expect-dead at least one dead slot must be there before one
+ * allocation sweep (thread ids of its own pid until the table is full,
+ * then freed), after which no dead slot may be left and every slot left
+ * must resolve.  Prints audit_* lines; exit 10+N for failed check N.
+ *
+ *   guest-pid-test --storm-kill NAME SECONDS
+ * kill -9s Linuxemu cores registered in table NAME for SECONDS: claimants
+ * mid-claim first, else the newest fork child not yet exec'd (see
+ * storm_kill).  Prints storm_kill_* counts.
  */
 #include "guest_pid.h"
 
@@ -590,7 +595,8 @@ static void case_group_alive(void)
     CHECK(13, guest_pid_resolve(id, &qp, &qt, &kind) == -ESRCH);
 }
 
-/* --audit: every LIVE id's key; the count of keys on two ids. */
+/* --audit: the table read as it is (guest_pid_inspect: no slot is judged
+   or reclaimed by reading it). */
 struct audit_key { pid_t pid; int tid; int32_t id; };
 
 static int audit_key_cmp(const void *a, const void *b)
@@ -609,21 +615,37 @@ static int audit_alive(pid_t pid, int tid)
     return tid == 0 && (kill(-pid, 0) == 0 || errno != ESRCH);
 }
 
-static int audit_read(struct audit_key *keys, int *duplicates, int *dead)
+struct audit_count {
+    int live;            /* LIVE or EXEC slots */
+    int dead;            /* ...whose subject is gone */
+    int busy;            /* slots not FREE */
+    int duplicates;      /* live keys held by two ids */
+};
+
+/* Reads every slot without reclaiming; keys receives the live ones. */
+static void audit_scan(struct audit_key *keys, struct audit_count *c,
+    int verbose)
 {
-    enum guest_pid_kind kind;
+    struct guest_pid_slot_view v;
     int n = 0, i;
     int32_t id;
-    *duplicates = *dead = 0;
+    memset(c, 0, sizeof(*c));
     for (id = 2; id < GUEST_PID_MAX; ++id) {
-        if (guest_pid_resolve(id, &keys[n].pid, &keys[n].tid, &kind) != 0)
+        if (guest_pid_inspect(id, &v) != 0) continue;
+        if (v.state != GUEST_PID_SLOT_FREE) ++c->busy;
+        if (v.state != GUEST_PID_SLOT_LIVE && v.state != GUEST_PID_SLOT_EXEC)
             continue;
-        keys[n].id = id;
-        if (!audit_alive(keys[n].pid, keys[n].tid)) {
-            fprintf(stderr, "audit: id %d holds dead qnx pid %d tid %d\n",
-                (int)id, (int)keys[n].pid, keys[n].tid);
-            ++*dead;
+        ++c->live;
+        if (!audit_alive(v.pid, v.tid)) {
+            if (verbose)
+                fprintf(stderr, "audit: id %d holds dead qnx pid %d tid %d\n",
+                    (int)id, (int)v.pid, v.tid);
+            ++c->dead;
+            continue;
         }
+        keys[n].pid = v.pid;
+        keys[n].tid = v.tid;
+        keys[n].id = id;
         ++n;
     }
     qsort(keys, n, sizeof(keys[0]), audit_key_cmp);
@@ -632,42 +654,171 @@ static int audit_read(struct audit_key *keys, int *duplicates, int *dead)
             fprintf(stderr, "audit: qnx pid %d tid %d has ids %d and %d\n",
                 (int)keys[i].pid, keys[i].tid, (int)keys[i - 1].id,
                 (int)keys[i].id);
-            ++*duplicates;
+            ++c->duplicates;
         }
-    return n;
 }
 
-static int audit(const char *name, int sweep)
+/* Every live process in the file (one QNX pid per line) has an id: a
+   live process whose slot was freed (and its id reissued) would be
+   missing.  A newborn may not have registered yet: retry for 2 s.
+   Prints audit_live_checked/_gone; returns the number missing. */
+static int audit_live_pids(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    long value;
+    int checked = 0, gone = 0, missing = 0, k;
+    if (f == NULL) return -1;
+    while (fscanf(f, "%ld", &value) == 1) {
+        pid_t pid = (pid_t)value;
+        int32_t id = -ESRCH;
+        if (pid <= 1) continue;
+        for (k = 0; k < 200; ++k) {
+            id = guest_pid_peek(pid, 0);
+            if (id > 0 || (kill(pid, 0) == -1 && errno == ESRCH)) break;
+            napus(10000);
+        }
+        if (id > 0) ++checked;
+        else if (kill(pid, 0) == -1 && errno == ESRCH) ++gone;
+        else {
+            fprintf(stderr, "audit: live qnx pid %d has no id\n", (int)pid);
+            ++missing;
+        }
+    }
+    fclose(f);
+    printf("audit_live_checked=%d\naudit_live_gone=%d\naudit_live_missing=%d\n",
+        checked, gone, missing);
+    return missing;
+}
+
+/* --audit NAME [--no-sweep] [--live FILE] [--expect-dead]
+   1. a scan: live slots, dead ones, keys on two ids (must be none);
+   2. --live: every live pid in FILE has an id;
+   3. unless --no-sweep (the table must be idle): --expect-dead requires a
+      dead slot before the sweep (so the sweep has work); one allocation
+      sweep (thread ids of our pid until the table is full, then freed),
+      which must reclaim every dead slot: afterwards every slot left is
+      live, resolves, and the busy count is what the sweep could not take.
+*/
+static int audit(int argc, char **argv)
 {
     static struct audit_key keys[IDS];
     static int32_t ids[IDS];
-    int live, duplicates, dead, filled = 0, kept, i;
+    struct audit_count before, after;
+    const char *name = argv[2], *live_file = NULL;
+    int sweep = 1, expect_dead = 0, filled, resolving, i;
+    int32_t id;
     case_name = "audit";
     alarm(60);
+    for (i = 3; i < argc; ++i) {
+        if (strcmp(argv[i], "--no-sweep") == 0) sweep = 0;
+        else if (strcmp(argv[i], "--expect-dead") == 0) expect_dead = 1;
+        else if (strcmp(argv[i], "--live") == 0 && i + 1 < argc)
+            live_file = argv[++i];
+        else CHECK(0, 0);
+    }
     CHECK(0, setenv("LINUXEMU_GUEST_PID_TABLE", name, 1) == 0);
     CHECK(0, guest_pid_open() == 0);
-    live = audit_read(keys, &duplicates, &dead);
-    printf("audit_live_before=%d\naudit_duplicates_before=%d\n", live,
-        duplicates);
-    CHECK(1, duplicates == 0);
-    /* (With --no-sweep the table is in use: a subject may die between
-       the read and the kill.) */
-    CHECK(2, !sweep || dead == 0);
+    audit_scan(keys, &before, !sweep ? 0 : 1);
+    printf("audit_live_before=%d\naudit_dead_before=%d\n"
+        "audit_duplicates_before=%d\n", before.live, before.dead,
+        before.duplicates);
+    CHECK(1, before.duplicates == 0);
+    if (live_file != NULL) CHECK(2, audit_live_pids(live_file) == 0);
     if (sweep) {
+        CHECK(3, !expect_dead || before.dead > 0);
         filled = fill(getpid(), 1000000, ids);
-        CHECK(3, filled >= 0);
+        CHECK(4, filled >= 0);
         for (i = 0; i < filled; ++i) guest_pid_release(ids[i]);
-        kept = IDS - filled;
-        live = audit_read(keys, &duplicates, &dead);
+        audit_scan(keys, &after, 1);
+        resolving = 0;
+        for (id = 2; id < GUEST_PID_MAX; ++id) {
+            pid_t qp;
+            int qt;
+            enum guest_pid_kind kind;
+            if (guest_pid_resolve(id, &qp, &qt, &kind) == 0) ++resolving;
+        }
         printf("audit_sweep_free=%d\naudit_sweep_kept=%d\n"
-            "audit_live_after=%d\naudit_duplicates_after=%d\n"
-            "audit_dead_after=%d\n", filled, kept, live, duplicates, dead);
-        /* Slots held by others may die meanwhile (live < kept then means
-           a missed dead slot only when nothing else uses the table). */
-        CHECK(4, live == kept);
-        CHECK(5, duplicates == 0 && dead == 0);
+            "audit_live_after=%d\naudit_dead_after=%d\n"
+            "audit_resolving_after=%d\naudit_duplicates_after=%d\n",
+            filled, IDS - filled, after.live, after.dead, resolving,
+            after.duplicates);
+        CHECK(5, after.dead == 0);                 /* the sweep got them */
+        CHECK(6, after.busy == IDS - filled);
+        CHECK(7, resolving == after.live && after.live == after.busy);
+        CHECK(8, after.duplicates == 0);
     }
     printf("audit=ok\n");
+    fflush(stdout);
+    return 0;
+}
+
+/* --storm-kill NAME SECONDS: kill -9 storm processes where the table is
+   most fragile, for SECONDS: a claimant mid-claim (CLAIMING or PENDING),
+   or else a fork child not yet exec'd (a LIVE process slot with start
+   time 0, among the newest).  Only Linuxemu cores are killed
+   (/proc/<pid>/exefile names linuxemu): a native process holding an id in
+   the table is never touched.  Prints storm_kill_* counts. */
+static int is_core(pid_t pid)
+{
+    char path[64], exe[512];
+    FILE *f;
+    size_t n;
+    snprintf(path, sizeof(path), "/proc/%d/exefile", (int)pid);
+    f = fopen(path, "r");
+    if (f == NULL) return 0;
+    n = fread(exe, 1, sizeof(exe) - 1, f);
+    fclose(f);
+    exe[n] = '\0';
+    return strstr(exe, "linuxemu") != NULL;
+}
+
+static int storm_kill(const char *name, int seconds)
+{
+    struct guest_pid_slot_view v;
+    time_t end = time(NULL) + seconds;
+    unsigned seed = (unsigned)getpid();
+    int claiming = 0, pending = 0, forked = 0, scans = 0;
+    case_name = "storm-kill";
+    CHECK(0, setenv("LINUXEMU_GUEST_PID_TABLE", name, 1) == 0);
+    CHECK(0, guest_pid_open() == 0);
+    while (time(NULL) < end) {
+        pid_t target = 0, newest = 0;
+        uint32_t newest_inc = 0;
+        int kind = 0;
+        int32_t id;
+        ++scans;
+        for (id = 2; id < GUEST_PID_MAX && target == 0; ++id) {
+            if (guest_pid_inspect(id, &v) != 0) continue;
+            if (v.state == GUEST_PID_SLOT_CLAIMING && v.claimant > 1) {
+                target = v.claimant;
+                kind = 1;
+            } else if (v.state == GUEST_PID_SLOT_PENDING && v.claimant > 1) {
+                target = v.claimant;
+                kind = 2;
+            } else if (v.state == GUEST_PID_SLOT_LIVE && v.tid == 0 &&
+                    v.start == 0 && v.pid > 1 &&
+                    (newest == 0 || (int32_t)(v.inc - newest_inc) > 0)) {
+                newest = v.pid;
+                newest_inc = v.inc;
+            }
+        }
+        if (target == 0 && newest != 0) {
+            target = newest;
+            kind = 3;
+        }
+        if (target != 0 && target != getpid() && is_core(target) &&
+                kill(target, SIGKILL) == 0) {
+            if (kind == 1) ++claiming;
+            else if (kind == 2) ++pending;
+            else ++forked;
+        }
+        seed = seed * 1103515245u + 12345u;
+        napus(20000 + (long)(seed >> 16) % 80000);  /* 20-100 ms */
+    }
+    printf("storm_kill_scans=%d\nstorm_kill_claiming=%d\n"
+        "storm_kill_pending=%d\nstorm_kill_fork_children=%d\n"
+        "storm_kill_total=%d\n", scans, claiming, pending, forked,
+        claiming + pending + forked);
     fflush(stdout);
     return 0;
 }
@@ -779,6 +930,41 @@ static void case_lookup_hint(void)
     CHECK(6, reap(kid) == 0);
 }
 
+/* clock-wrap: the start-time hint's age is taken modulo 2^32 ms, so it
+   holds across the clock's wrap (every 49.7 days of uptime) and expires
+   after a second on either side of it. */
+static volatile uint32_t fake_ms;
+static uint32_t fake_clock(void)
+{
+    return fake_ms;
+}
+
+static void case_clock_wrap(void)
+{
+    pid_t kid = fork_child();
+    int32_t id;
+    CHECK(1, kid >= 0);
+    if (kid == 0) {
+        while (!shared->go) napus(1000);
+        _exit(0);
+    }
+    guest_pid_set_clock(fake_clock);
+    set_start(kid, 5000);
+    id = guest_pid_id(kid, 0);
+    CHECK(2, id > 0);
+    count_pid = kid;
+    count_calls = 0;
+    fake_ms = 0xfffffe00u;                 /* 512 ms before the wrap */
+    CHECK(3, guest_pid_lookup(kid, 0) == id && count_calls == 1);
+    fake_ms = 0x100u;                      /* 768 ms later, wrapped */
+    CHECK(4, guest_pid_lookup(kid, 0) == id && count_calls == 1);
+    fake_ms = 0x100u + 400u;               /* 1168 ms after the read */
+    CHECK(5, guest_pid_lookup(kid, 0) == id && count_calls == 2);
+    guest_pid_set_clock(NULL);
+    shared->go = 1;
+    CHECK(6, reap(kid) == 0);
+}
+
 struct test_case {
     const char *name;
     void (*run)(void);
@@ -800,6 +986,7 @@ static const struct test_case cases[] = {
     { "fork-mark", case_fork_mark },
     { "reaped-sender", case_reaped_sender },
     { "lookup-hint", case_lookup_hint },
+    { "clock-wrap", case_clock_wrap },
 };
 
 static int run_case(const struct test_case *test, const char *prefix)
@@ -842,8 +1029,9 @@ int main(int argc, char **argv)
     if (argc == 5 && strcmp(argv[1], "--unrelated-peer") == 0)
         return unrelated_peer(argv);
     if (argc >= 3 && strcmp(argv[1], "--audit") == 0)
-        return audit(argv[2], !(argc >= 4 &&
-            strcmp(argv[3], "--no-sweep") == 0));
+        return audit(argc, argv);
+    if (argc == 4 && strcmp(argv[1], "--storm-kill") == 0)
+        return storm_kill(argv[2], atoi(argv[3]));
     snprintf(default_prefix, sizeof(default_prefix),
         "/linuxemu-pids-test-guestpid-%d", (int)getpid());
     if (argc >= 3 && strcmp(argv[1], "--prefix") == 0) {

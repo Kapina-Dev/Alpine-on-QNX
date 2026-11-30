@@ -333,11 +333,22 @@ static uint64_t identity_of(pid_t pid)
    and a slot it creates stores start time 0 (unknown). */
 #define IDENTITY_NONE (~(uint64_t)1)
 
-static long now_ms(void)
+/* Monotonic milliseconds, modulo 2^32 (wraps every 49.7 days of uptime):
+   compare only differences, (uint32_t)(later - earlier).  A test may
+   substitute the clock (guest_pid_set_clock). */
+static uint32_t (*clock_fn)(void);
+
+void guest_pid_set_clock(uint32_t (*clock)(void))
+{
+    clock_fn = clock;
+}
+
+static uint32_t now_ms(void)
 {
     struct timespec ts;
+    if (clock_fn != NULL) return clock_fn();
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return (uint32_t)ts.tv_sec * 1000u + (uint32_t)(ts.tv_nsec / 1000000);
 }
 
 /* Start times this thread read lately (identity_of costs a /proc/<pid>/as
@@ -354,24 +365,23 @@ static long now_ms(void)
 #define HINTS 16
 #define HINT_MS 1000
 struct hint {
-    pid_t pid;
-    long at;
+    pid_t pid;                         /* 0: empty */
+    uint32_t at;
     uint64_t start;
 };
 static __thread struct hint hints[HINTS];
 static __thread unsigned hint_next;
 
-static uint64_t hint_of(pid_t pid, long at)
+static uint64_t hint_of(pid_t pid, uint32_t at)
 {
     unsigned i;
     for (i = 0; i < HINTS; ++i)
-        if (hints[i].pid == pid && hints[i].at != 0 &&
-                at - hints[i].at < HINT_MS)
+        if (hints[i].pid == pid && (uint32_t)(at - hints[i].at) < HINT_MS)
             return hints[i].start;
     return IDENTITY_UNREAD;
 }
 
-static void hint_store(pid_t pid, uint64_t start, long at)
+static void hint_store(pid_t pid, uint64_t start, uint32_t at)
 {
     unsigned i;
     if (start == 0) return;
@@ -385,17 +395,19 @@ static void hint_store(pid_t pid, uint64_t start, long at)
 
 static int stale(const struct snap *s, uint64_t now)
 {
-    long at = 0;
+    uint32_t at = 0;
+    int hinted = 0;
     if (!subject_alive(s->pid, s->tid)) return 1;
     if (now == IDENTITY_NONE) return 0;
     if (ctl_state(s->ctl) != ST_LIVE || s->start == 0) return 0;
     if (now == IDENTITY_UNREAD) {
         at = now_ms();
+        hinted = 1;
         now = hint_of(s->pid, at);
     }
     if (now == s->start) return 0;
     now = identity_of(s->pid);
-    if (at != 0) hint_store(s->pid, now, at);
+    if (hinted) hint_store(s->pid, now, at);
     return now != 0 && now != s->start;
 }
 
@@ -406,8 +418,9 @@ static int stale(const struct snap *s, uint64_t now)
    "Phase 6 pid layout"), so no other process can have had it since the
    mark.  Such a slot is the child's and needs no identity read (the
    child's start time, if stored, is the child's own).  An older slot
-   predates the child: it is some earlier process's, judged on a fresh read
-   (IDENTITY_UNREAD) like any other.  Without a mark, `now` as given. */
+   predates the child: it is some earlier process's, judged like any other
+   (IDENTITY_UNREAD: on a fresh read if it records a start time, on ESRCH
+   alone if it records none).  Without a mark, `now` as given. */
 static uint64_t judge_now(const struct snap *s, uint64_t now,
     const uint32_t *mark)
 {
@@ -507,9 +520,11 @@ static int32_t find(pid_t pid, int tid, uint64_t now, int create,
     const uint32_t *mark)
 {
     uint32_t window = window_of(pid, tid);
-    long deadline = 0;
+    uint32_t waiting_since = 0;
+    int waiting = 0;
     for (;;) {
-        int pending = 0, expired = deadline != 0 && now_ms() >= deadline;
+        int pending = 0, expired = waiting &&
+            (uint32_t)(now_ms() - waiting_since) > PENDING_WAIT_MS;
         unsigned k;
         for (k = 0; k < WINDOW; ++k) {
             volatile uint32_t *b = bucket_at(window, k);
@@ -537,7 +552,10 @@ static int32_t find(pid_t pid, int tid, uint64_t now, int create,
             return id;
         }
         if (!pending) return -ESRCH;
-        if (deadline == 0) deadline = now_ms() + PENDING_WAIT_MS + 1;
+        if (!waiting) {
+            waiting = 1;
+            waiting_since = now_ms();
+        }
         sched_yield();
     }
 }
@@ -708,6 +726,22 @@ int guest_pid_resolve(int32_t id, pid_t *qnx_pid, int *qnx_tid,
     *qnx_pid = s.pid;
     *qnx_tid = s.tid;
     *kind = s.tid == 0 ? GUEST_PID_PROCESS : GUEST_PID_THREAD;
+    return 0;
+}
+
+int guest_pid_inspect(int32_t id, struct guest_pid_slot_view *view)
+{
+    struct snap s;
+    if (!valid_id(id)) return -EINVAL;
+    if (guest_pid_open() != 0) return -ESRCH;
+    read_slot(id, &s);
+    view->state = ctl_state(s.ctl);
+    view->pid = s.pid;
+    view->tid = s.tid;
+    view->claimant = view->state == ST_CLAIMING ?
+        (pid_t)(s.ctl & ~CTL_CLAIMING) : s.claimant;
+    view->inc = s.inc;
+    view->start = s.start;
     return 0;
 }
 

@@ -45,6 +45,31 @@ int guest_pid_resolve(int32_t id, pid_t *qnx_pid, int *qnx_tid,
    -ESRCH. */
 int32_t guest_pid_peek(pid_t qnx_pid, int qnx_tid);
 
+/* A slot as it is, read without judging or reclaiming it: for audits
+   (guest-pid-test --audit, --storm-kill) only.  state is one of the
+   GUEST_PID_SLOT_ values; pid, tid, inc and start are meaningful for
+   PENDING, LIVE and EXEC; claimant for CLAIMING and PENDING.  0, or
+   -EINVAL for an id outside 2..GUEST_PID_MAX-1, -ESRCH without a table. */
+enum guest_pid_slot_state {
+    GUEST_PID_SLOT_FREE = 0, GUEST_PID_SLOT_PENDING = 1,
+    GUEST_PID_SLOT_LIVE = 2, GUEST_PID_SLOT_EXEC = 3,
+    GUEST_PID_SLOT_RELEASING = 4, GUEST_PID_SLOT_CLAIMING = 8
+};
+struct guest_pid_slot_view {
+    int state;
+    pid_t pid;
+    int tid;
+    pid_t claimant;
+    uint32_t inc;
+    uint64_t start;
+};
+int guest_pid_inspect(int32_t id, struct guest_pid_slot_view *view);
+
+/* Tests only: substitute the millisecond clock (modulo 2^32) the table
+   times its waits and start-time hints with; NULL restores
+   CLOCK_MONOTONIC. */
+void guest_pid_set_clock(uint32_t (*clock)(void));
+
 /* Free an id now (thread exit, child reaped).  Idempotent. */
 void guest_pid_release(int32_t id);
 
@@ -86,8 +111,9 @@ int guest_pid_after_fork(void);
    child, in guest_pid_after_fork, registers with the same mark (it
    inherits the forking thread's copy), again without a read.  Its slot
    gets a start time at its first execve (exec_adopt) and is judged on
-   ESRCH alone until then.  An older slot of the child's pid is judged on
-   a fresh read, as everywhere.  -errno (-EAGAIN when full). */
+   ESRCH alone until then.  An older slot of the child's pid is judged as
+   everywhere: on a fresh read if it records a start time, on ESRCH alone
+   if it records none.  -errno (-EAGAIN when full). */
 uint32_t guest_pid_fork_mark(void);
 int32_t guest_pid_forked(pid_t child, uint32_t mark);
 

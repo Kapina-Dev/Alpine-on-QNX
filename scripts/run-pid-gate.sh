@@ -11,16 +11,21 @@
 #    its guest pid to a pid file.  Session B, an unrelated core started
 #    from this shell, runs `ps` and `cat /proc/<pid>/comm` on that pid
 #    and sees the sleep under it, then `kill <pid>` ends it: session A's
-#    wait reports signal 15 (status 143).
+#    wait reports signal 15 (status 143).  Session B is a separate core
+#    process tree, not a separate ssh login: run the gate from a second
+#    ssh session by hand for that.
 # 2. Storm.  Session A: 3 detached supervisors each rerun a guest
 #    `while :; do /bin/true; done` (a fork and an exec per pass) until
-#    STORM_SECONDS (default 60) pass.  Session B (this shell) kill -9s
-#    random guests of the storm (found by the storm table's name in their
-#    QNX environment) for that time.  A mid-storm audit
-#    (guest-pid-test --audit NAME --no-sweep) checks that no key has two
-#    live ids.  Then, with every storm guest gone, the full audit runs one
-#    allocation sweep: no slot left owned by a dead process, no key on two
-#    ids.
+#    STORM_SECONDS (default 60) pass.  guest-pid-test --storm-kill
+#    kill -9s storm cores where the table is fragile for that time: a
+#    claimant mid-claim, else the newest fork child not yet exec'd (found
+#    in the table itself; a listing takes seconds, so the short-lived fork
+#    children were out of reach of pidin).  A mid-storm audit
+#    (--audit NAME --no-sweep --live FILE) checks that no key has two live
+#    ids and that every live storm core (pidin) has an id.  Then, with
+#    every storm guest gone, the full audit (--expect-dead) needs dead
+#    slots and runs one allocation sweep, which must reclaim them all,
+#    leaving no key on two ids.
 # 3. The user's real table, /dev/shmem/linuxemu-pids-<uid>-v1, is the same
 #    (absent, or the same ls -ln line and cksum) before and after.
 # Each part uses its own test table, removed on exit.  Prints
@@ -41,6 +46,7 @@ guest_tmp=/tmp/linuxemu-pid-gate.$$        # inside the guest root
 failures=0
 supervisors=
 session_a=
+killer=
 
 fail()
 {
@@ -60,7 +66,7 @@ storm_pids()
 
 cleanup()
 {
-    for p in $supervisors $session_a; do kill -9 "$p" 2>/dev/null; done
+    for p in $supervisors $session_a $killer; do kill -9 "$p" 2>/dev/null; done
     for p in $(storm_pids); do kill -9 "$p" 2>/dev/null; done
     rm -f "/dev/shmem$two_table" "/dev/shmem$storm_table"
     rm -rf "$scratch" "$rootfs$guest_tmp"
@@ -155,33 +161,25 @@ for n in 1 2 3; do
     supervise &
     supervisors="$supervisors $!"
 done
-kills=0
-rounds=0
-audited=0
-while [ "$SECONDS" -lt "$storm_seconds" ]; do
-    rounds=$((rounds + 1))
-    # 1 to 3 random storm guests per listing (under the storm's load the
-    # listing takes seconds).
-    list=$(storm_pids)
-    for n in $(awk -v n=$((RANDOM % 3 + 1)) \
-            'BEGIN { for (i = 0; i < n; ++i) print i }'); do
-        set -- $list
-        [ "$#" -gt 0 ] || break
-        shift $((RANDOM % $#))
-        kill -9 "$1" 2>/dev/null && kills=$((kills + 1))
-    done
-    if [ "$audited" -eq 0 ] && [ "$SECONDS" -ge $((storm_seconds / 2)) ]
-    then
-        audited=1
-        "$audit_tool" --audit "$storm_table" --no-sweep \
-            > "$scratch/audit-mid.out" 2>&1
-        status=$?
-        sed 's/^/mid-storm /' "$scratch/audit-mid.out"
-        [ "$status" -eq 0 ] || fail "mid-storm audit exit $status"
-    fi
-    sleep $((RANDOM % 2))
-done
-echo "storm: rounds=$rounds kill -9 sent=$kills"
+sleep 2                                 # let the first cores register
+"$audit_tool" --storm-kill "$storm_table" $((storm_seconds - 2)) \
+    > "$scratch/storm-kill.out" 2>&1 &
+killer=$!
+while [ "$SECONDS" -lt $((storm_seconds / 2)) ]; do sleep 1; done
+storm_pids > "$scratch/live.pids"
+"$audit_tool" --audit "$storm_table" --no-sweep --live "$scratch/live.pids" \
+    > "$scratch/audit-mid.out" 2>&1
+status=$?
+echo "mid-storm live storm cores listed: $(wc -l < "$scratch/live.pids" | tr -d ' ')"
+sed 's/^/mid-storm /' "$scratch/audit-mid.out"
+[ "$status" -eq 0 ] || fail "mid-storm audit exit $status"
+wait "$killer"
+killer=
+cat "$scratch/storm-kill.out"
+kills=$(sed -n 's/^storm_kill_total=//p' "$scratch/storm-kill.out")
+forked=$(sed -n 's/^storm_kill_fork_children=//p' "$scratch/storm-kill.out")
+echo "storm: kill -9 sent=${kills:-0} (fork children ${forked:-0})"
+kills=${kills:-0}
 # The supervisors stop once their current guest dies: kill every storm
 # guest until neither a supervisor nor a guest is left.
 waited=0
@@ -208,7 +206,7 @@ left=$(storm_pids | wc -l | tr -d ' ')
 echo "storm: guests left=$left expected=0"
 [ "$left" -eq 0 ] || fail "$left storm guests still running"
 [ "$kills" -gt 0 ] || fail "the storm killed nothing"
-"$audit_tool" --audit "$storm_table" > "$scratch/audit.out" 2>&1
+"$audit_tool" --audit "$storm_table" --expect-dead > "$scratch/audit.out" 2>&1
 status=$?
 cat "$scratch/audit.out"
 echo "audit exit=$status expected=0"
