@@ -501,7 +501,8 @@ int guest_signal_deliver_pending(ucontext_t *context, uint32_t syscall_number,
         guest_thread_signal_suspend_cancel();
         /* A vfork parent's wait was interrupted by nothing to run: go on. */
         if (context->uc_mcontext.cpu.gpr[0] == (uint32_t)-EINTR &&
-                linux_vfork_resume_pending()) {
+                linux_vfork_rewind(context, syscall_number, original_r0,
+                    instruction_width, 1)) {
             context->uc_mcontext.cpu.gpr[0] = original_r0;
             context->uc_mcontext.cpu.gpr[15] -= instruction_width;
         }
@@ -510,7 +511,8 @@ int guest_signal_deliver_pending(ucontext_t *context, uint32_t syscall_number,
     if (context->uc_mcontext.cpu.gpr[0] == (uint32_t)-EINTR &&
         (((guest_actions[linux_signal].flags & LINUX_SA_RESTART) != 0 &&
         restartable_syscall(syscall_number)) ||
-        linux_vfork_resume_pending())) {
+        linux_vfork_rewind(context, syscall_number, original_r0,
+            instruction_width, 0))) {
         context->uc_mcontext.cpu.gpr[0] = original_r0;
         context->uc_mcontext.cpu.gpr[15] -= instruction_width;
     }
@@ -540,6 +542,7 @@ int guest_signal_return(ucontext_t *context, int realtime)
             guest_thread_altstack_set(guest->stack.pointer,
                 guest->stack.size);
     }
+    linux_vfork_returned(context);
     return 0;
 }
 

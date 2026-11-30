@@ -349,31 +349,94 @@ void linux_fd_replace_unlock(void)
    (the close-on-exec write end of a hidden pipe closes), exits or dies.
    A signal with a guest handler ends the read with EINTR; handlers run
    only at a syscall's return, so the vfork syscall then returns -EINTR
-   with this record set and the signal return rewinds to the svc
-   (guest_signal_deliver_pending asks linux_vfork_resume_pending); the
-   restarted vfork finds the record and goes on reading. */
-static __thread struct {
-    int active;
+   with a record keyed to the call (the svc's pc and the sp) and the
+   signal return rewinds to the svc, but only for that call
+   (linux_vfork_rewind asks).  The record is armed when the handler's
+   sigreturn lands on that svc and sp (linux_vfork_returned), or at once
+   when no handler ran.  The restarted vfork finds its armed record and
+   goes on reading.  A per-thread stack of records covers a handler that
+   itself vforks.  A record still unarmed when its site comes again (the
+   handler left by siglongjmp) is stale: its fd is closed and the vfork
+   forks afresh.  When the stack is full the oldest record is discarded
+   (fd closed). */
+#define VFORK_RECORDS 4
+static __thread struct vfork_record {
+    uint32_t pc, sp;
     int read_fd;
     int32_t id;
-} vfork_resume;
+    int armed;
+} vfork_records[VFORK_RECORDS];
+static __thread int vfork_record_count;
 
-int linux_vfork_resume_pending(void)
+static struct vfork_record *vfork_record_find(uint32_t pc, uint32_t sp)
 {
-    return vfork_resume.active;
+    int index;
+    for (index = vfork_record_count - 1; index >= 0; --index)
+        if (vfork_records[index].pc == pc && vfork_records[index].sp == sp)
+            return &vfork_records[index];
+    return 0;
+}
+
+static void vfork_record_drop(struct vfork_record *record)
+{
+    int index = (int)(record - vfork_records);
+    close(record->read_fd);
+    for (; index + 1 < vfork_record_count; ++index)
+        vfork_records[index] = vfork_records[index + 1];
+    --vfork_record_count;
+}
+
+/* Called by guest_signal_deliver_pending before it rewinds a syscall that
+   returned -EINTR: 1 (and the record armed) only for the vfork call that
+   made a record. */
+int linux_vfork_rewind(ucontext_t *context, uint32_t syscall_number,
+    uint32_t original_r0, uint32_t instruction_width, int arm_now)
+{
+    struct vfork_record *record;
+    if (vfork_record_count == 0) return 0;
+    if (syscall_number != 190u &&
+            !(syscall_number == 120u && original_r0 ==
+            (LINUX_CLONE_VM | LINUX_CLONE_VFORK | LINUX_SIGCHLD)))
+        return 0;
+    record = vfork_record_find(context->uc_mcontext.cpu.gpr[15] -
+        instruction_width, context->uc_mcontext.cpu.gpr[13]);
+    if (record == 0) return 0;
+    if (arm_now) record->armed = 1;
+    return 1;
+}
+
+/* Called by guest_signal_return once a handler's frame is restored: if it
+   returns to a recorded vfork svc at the recorded sp, the restart is a
+   real resume.  A handler left by siglongjmp never gets here, so its
+   record stays unarmed and the next vfork at that site forks afresh. */
+void linux_vfork_returned(ucontext_t *context)
+{
+    struct vfork_record *record;
+    if (vfork_record_count == 0) return;
+    record = vfork_record_find(context->uc_mcontext.cpu.gpr[15],
+        context->uc_mcontext.cpu.gpr[13]);
+    if (record != 0) record->armed = 1;
 }
 
 /* Reads to EOF.  1 when the wait is over (the read end is closed), 0 when
-   a signal interrupted it (the record is kept). */
-static int linux_vfork_wait(int read_fd, int32_t id)
+   a signal interrupted it (a record is kept for this call). */
+static int linux_vfork_wait(ucontext_t *context, int read_fd, int32_t id,
+    struct vfork_record *record)
 {
     char byte;
     for (;;) {
         ssize_t count = read(read_fd, &byte, 1);
         if (count < 0 && errno == EINTR) {
-            vfork_resume.active = 1;
-            vfork_resume.read_fd = read_fd;
-            vfork_resume.id = id;
+            if (record == 0) {
+                if (vfork_record_count == VFORK_RECORDS)
+                    vfork_record_drop(&vfork_records[0]);
+                record = &vfork_records[vfork_record_count++];
+                record->pc = context->uc_mcontext.cpu.gpr[15];
+                record->sp = context->uc_mcontext.cpu.gpr[13];
+                record->read_fd = read_fd;
+                record->id = id;
+            }
+            record->armed = 0;
             return 0;
         }
         if (count < 0 && errno == EAGAIN) {
@@ -382,8 +445,11 @@ static int linux_vfork_wait(int read_fd, int32_t id)
             continue;
         }
         if (count > 0) continue;
-        vfork_resume.active = 0;
-        close(read_fd);
+        if (record != 0) {
+            record->read_fd = -1;
+            vfork_record_drop(record);
+            close(read_fd);
+        } else close(read_fd);
         return 1;
     }
 }
@@ -395,11 +461,16 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack,
     int attempts = 0;
     int wait_pipe[2] = { -1, -1 };
     uint32_t mark;
-    if (vfork_wait && vfork_resume.active) {
-        /* the restart after a guest handler ran */
-        int read_fd = vfork_resume.read_fd;
-        int32_t id = vfork_resume.id;
-        return linux_vfork_wait(read_fd, id) ? id : -EINTR;
+    if (vfork_wait) {
+        struct vfork_record *record = vfork_record_find(
+            context->uc_mcontext.cpu.gpr[15], context->uc_mcontext.cpu.gpr[13]);
+        if (record != 0 && record->armed) {
+            /* the restart after a guest handler ran */
+            int32_t id = record->id;
+            return linux_vfork_wait(context, record->read_fd, id, record) ?
+                id : -EINTR;
+        }
+        if (record != 0) vfork_record_drop(record);   /* stale */
     }
     mark = guest_pid_fork_mark();
     if (vfork_wait) {
@@ -409,7 +480,7 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack,
             if (write_end < 0) {
                 if (read_end >= 0) close(read_end);
                 else close(wait_pipe[0]);
-                if (read_end >= 0) close(wait_pipe[1]);
+                close(wait_pipe[1]);   /* still raw: the hide failed */
                 wait_pipe[0] = wait_pipe[1] = -1;
             } else {
                 wait_pipe[0] = read_end;
@@ -451,12 +522,14 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack,
         if (wait_pipe[0] >= 0) {
             close(wait_pipe[1]);
             if (id < 0) close(wait_pipe[0]);
-            else if (!linux_vfork_wait(wait_pipe[0], id)) return -EINTR;
+            else if (!linux_vfork_wait(context, wait_pipe[0], id, 0))
+                return -EINTR;
         }
         return id;
     }
     if (process == 0) {
-        vfork_resume.active = 0;
+        while (vfork_record_count > 0)   /* the parent's waits are not ours */
+            vfork_record_drop(&vfork_records[0]);
         if (wait_pipe[0] >= 0) close(wait_pipe[0]);
         guest_thread_after_fork();
         linux_diag_after_fork();

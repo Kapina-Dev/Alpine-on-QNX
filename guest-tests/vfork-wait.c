@@ -16,12 +16,21 @@
  *   14 system("exit 3") gives status 3; popen("echo hi") reads hi
  *   15 the child is SIGKILLed by a helper before it execs: the parent
  *      returns (well before the child's own 2 s) and sees SIGKILL
+ *   16 a SIGUSR1 handler calls vfork()+_exit(0) and reaps that child during
+ *      check-13-style wait: its vfork returns a new pid (child code ran),
+ *      the outer vfork returns its own pid, exactly two children exist
+ *   17 a SIGUSR1 handler siglongjmps out of the wait; a later vfork makes a
+ *      new child whose code runs (new pid, status 5), and a sigsuspend woken
+ *      by SIGUSR2 returns EINTR (nothing keeps restarting syscalls)
+ *   18 a SIGUSR1 handler calls sigsuspend while SIGUSR2 arrives: sigsuspend
+ *      returns EINTR after the inner handler, the outer vfork still waits
  *
  * Usage: vfork-wait            all checks, stopping at the first failure
  *        vfork-wait check N    check N alone
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -223,9 +232,157 @@ static int check_killed(void)
     return 0;
 }
 
+static volatile pid_t handler_child;
+static volatile sig_atomic_t suspend_result;
+static sigjmp_buf jump_env;
+
+static void on_usr1_vfork(int signal_number)
+{
+    int status;
+    pid_t pid = vfork();
+    (void)signal_number;
+    if (pid == 0) _exit(0);
+    handler_child = pid;
+    if (pid > 0) waitpid(pid, &status, 0);
+}
+
+static void on_usr1_jump(int signal_number)
+{
+    (void)signal_number;
+    siglongjmp(jump_env, 1);
+}
+
+static void on_usr1_suspend(int signal_number)
+{
+    sigset_t empty;
+    (void)signal_number;
+    sigemptyset(&empty);
+    if (sigsuspend(&empty) == -1 && errno == EINTR) suspend_result = 1;
+}
+
+static void install(int signal_number, void (*handler)(int))
+{
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = handler;
+    sigaction(signal_number, &action, 0);
+}
+
+/* A helper that sends first_signal to the parent after first_ms, and
+   second_signal (when non-zero) after second_ms from the start. */
+static pid_t spawn_signaller(int first_signal, long first_ms,
+    int second_signal, long second_ms)
+{
+    pid_t parent = getpid(), helper = fork();
+    if (helper == 0) {
+        sleep_ms(first_ms);
+        kill(parent, first_signal);
+        if (second_signal != 0) {
+            sleep_ms(second_ms - first_ms);
+            kill(parent, second_signal);
+        }
+        _exit(0);
+    }
+    return helper;
+}
+
+static int check_handler_vfork(void)
+{
+    pid_t helper, child;
+    uint32_t start;
+    int status;
+    install(SIGUSR1, on_usr1_vfork);
+    handler_child = 0;
+    helper = spawn_signaller(SIGUSR1, 100, 0, 0);
+    start = now_ms();
+    child = vfork();
+    if (child == 0) {
+        sleep_ms(300);
+        execl("/bin/true", "true", (char *)0);
+        _exit(9);
+    }
+    if (child < 0) return fail(16, "vfork failed");
+    if (now_ms() - start < 280) return fail(16, "returned early");
+    if (handler_child <= 0) return fail(16, "the handler's vfork failed");
+    if (handler_child == child) return fail(16, "same pid in handler");
+    status = reap(child);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        return fail(16, "wrong child status");
+    reap(helper);
+    if (waitpid(-1, &status, WNOHANG) != -1 || errno != ECHILD)
+        return fail(16, "an extra child exists");
+    return 0;
+}
+
+static int check_longjmp(void)
+{
+    pid_t helper, child, old = 0, fresh;
+    int status;
+    install(SIGUSR1, on_usr1_jump);
+    install(SIGUSR2, on_usr1);
+    helper = spawn_signaller(SIGUSR1, 100, 0, 0);
+    if (sigsetjmp(jump_env, 1) == 0) {
+        child = vfork();
+        if (child == 0) {
+            sleep_ms(300);
+            execl("/bin/true", "true", (char *)0);
+            _exit(9);
+        }
+        return fail(17, "the handler did not jump out");
+    }
+    reap(helper);
+    /* the first child is still running and unreaped, so no pid is reused */
+    child = vfork();
+    if (child == 0) _exit(5);
+    if (child < 0) return fail(17, "second vfork failed");
+    fresh = reap(child);
+    if (!WIFEXITED(fresh) || WEXITSTATUS(fresh) != 5)
+        return fail(17, "the second child's code did not run");
+    old = wait(&status);
+    if (old <= 0 || old == child) return fail(17, "the first child is gone");
+    handled = 0;
+    helper = spawn_signaller(SIGUSR2, 100, 0, 0);
+    {
+        sigset_t empty;
+        sigemptyset(&empty);
+        /* the core has no pause(2); sigsuspend is the same wait */
+        if (sigsuspend(&empty) != -1 || errno != EINTR)
+            return fail(17, "sigsuspend after the jump");
+    }
+    reap(helper);
+    return handled ? 0 : fail(17, "usr2 handler");
+}
+
+static int check_suspend(void)
+{
+    pid_t helper, child;
+    uint32_t start;
+    int status;
+    install(SIGUSR1, on_usr1_suspend);
+    install(SIGUSR2, on_usr1);
+    handled = 0;
+    suspend_result = 0;
+    helper = spawn_signaller(SIGUSR1, 100, SIGUSR2, 200);
+    start = now_ms();
+    child = vfork();
+    if (child == 0) {
+        sleep_ms(300);
+        execl("/bin/true", "true", (char *)0);
+        _exit(9);
+    }
+    if (child < 0) return fail(18, "vfork failed");
+    if (now_ms() - start < 280) return fail(18, "returned early");
+    if (!suspend_result) return fail(18, "sigsuspend did not return EINTR");
+    status = reap(child);
+    reap(helper);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        return fail(18, "wrong child status");
+    return 0;
+}
+
 static int (*const checks[])(void) = {
     check_exec, check_exit, check_spawn, check_signal, check_system,
-    check_killed,
+    check_killed, check_handler_vfork, check_longjmp, check_suspend,
 };
 #define FIRST_CHECK 10
 #define CHECK_COUNT ((int)(sizeof(checks) / sizeof(checks[0])))
