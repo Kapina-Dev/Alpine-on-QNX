@@ -40,6 +40,8 @@
  *      fd count is unchanged afterwards
  *   23 the blocked set survives execve: a fork child (SIGUSR1 blocked)
  *      execs this fixture, whose sigprocmask old set holds SIGUSR1
+ *   24 a SIGCHLD handler (SA_SIGINFO) run only after waitpid reaped the
+ *      child (SIGCHLD blocked until then) sees si_pid = the child's pid
  *
  * Linuxemu moves a process-directed signal into its queue on a collector
  * thread, a few microseconds after the kill returns, so the checks that
@@ -530,6 +532,52 @@ static int check_exec_mask(const char *self)
     return 0;
 }
 
+static volatile pid_t handled_pid;
+static volatile int handled;
+
+static void chld_handler(int signal, siginfo_t *information, void *context)
+{
+    (void)signal;
+    (void)context;
+    handled_pid = information->si_pid;
+    handled = 1;
+}
+
+static int check_reaped_handler(void)
+{
+    struct sigaction action, old_action;
+    sigset_t chld, old;
+    int status, k;
+    pid_t child;
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = chld_handler;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    sigemptyset(&chld);
+    sigaddset(&chld, SIGCHLD);
+    if (sigaction(SIGCHLD, &action, &old_action) != 0)
+        return fail(24, "sigaction");
+    if (sigprocmask(SIG_BLOCK, &chld, &old) != 0)
+        return fail(24, "sigprocmask");
+    handled = 0;
+    child = fork();
+    if (child < 0) return fail(24, "fork");
+    if (child == 0) _exit(0);
+    if (waitpid(child, &status, 0) != child) return fail(24, "waitpid");
+    sleep_ms(SETTLE_MS);
+    if (sigprocmask(SIG_SETMASK, &old, 0) != 0)
+        return fail(24, "unblock");
+    for (k = 0; k < 200 && !handled; ++k) sleep_ms(10);
+    sigaction(SIGCHLD, &old_action, 0);
+    if (!handled) return fail(24, "no SIGCHLD");
+    if (handled_pid != child) {
+        fprintf(stderr, "si_pid %d child %d\n", (int)handled_pid,
+            (int)child);
+        return fail(24, "si_pid is not the reaped child's");
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     sigset_t blocked;
@@ -571,5 +619,7 @@ int main(int argc, char **argv)
     if ((result = check_storm()) != 0) return result;
     arm(23);
     if ((result = check_exec_mask(argv[0])) != 0) return result;
+    arm(24);
+    if ((result = check_reaped_handler()) != 0) return result;
     return 0;
 }

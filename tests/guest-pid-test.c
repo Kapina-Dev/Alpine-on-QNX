@@ -103,9 +103,14 @@ static void park(void)
     for (;;) pause();
 }
 
+/* fake_identity calls per pid (the hint and fork cases count reads). */
+static pid_t count_pid;
+static int count_calls;
+
 static uint64_t fake_identity(pid_t pid)
 {
     int i;
+    if (pid == count_pid) ++count_calls;
     if (park_on && !park_inner) {
         if (pthread_equal(pthread_self(), park_claiming)) {
             if (++park_calls_claiming == 2) park();    /* slot CLAIMING */
@@ -667,6 +672,113 @@ static int audit(const char *name, int sweep)
     return 0;
 }
 
+/* fork-mark: the parent gets a fork child's id without reading the
+   child's start time, and the child, registering itself with the mark
+   it inherits, gets the same id without reading its own; a slot older
+   than the mark is judged on a read. */
+static void case_fork_mark(void)
+{
+    pid_t kid, qp;
+    int qt;
+    enum guest_pid_kind kind;
+    uint32_t mark;
+    int32_t id;
+    shared->race_ids[0][0] = 0;
+    mark = guest_pid_fork_mark();
+    kid = fork_child();
+    CHECK(1, kid >= 0);
+    if (kid == 0) {
+        count_pid = getpid();
+        count_calls = 0;
+        if (guest_pid_after_fork() != 0) _exit(2);
+        if (count_calls != 0) _exit(3);      /* the child reads none */
+        shared->race_ids[0][0] = guest_pid_self();
+        while (!shared->go) napus(1000);
+        _exit(0);
+    }
+    count_pid = kid;
+    count_calls = 0;
+    id = guest_pid_forked(kid, mark);
+    CHECK(2, id > 0);
+    CHECK(3, count_calls == 0);                 /* no start-time read */
+    while (shared->race_ids[0][0] == 0) napus(1000);
+    CHECK(4, shared->race_ids[0][0] == id);
+    CHECK(4, guest_pid_resolve(id, &qp, &qt, &kind) == 0 && qp == kid
+        && qt == 0);
+    CHECK(5, guest_pid_forked(kid, mark) == id);  /* idempotent */
+    CHECK(6, guest_pid_lookup(kid, 0) == id);
+    shared->go = 1;
+    CHECK(7, reap(kid) == 0);
+    guest_pid_release(id);
+    /* A slot older than the mark is judged on a start-time read: a stale
+       one (another start time) is reclaimed, never handed out. */
+    set_start(getpid(), 7000);
+    id = guest_pid_id(getpid(), 0);
+    CHECK(8, id > 0);
+    mark = guest_pid_fork_mark();
+    set_start(getpid(), 7001);                 /* "reused" after the mark */
+    count_pid = getpid();
+    count_calls = 0;
+    CHECK(9, guest_pid_forked(getpid(), mark) != id);
+    CHECK(10, count_calls > 0);
+}
+
+/* reaped-sender: a sender's id stays readable after wait4 reaped and
+   released it (guest_pid_note_reaped), as si_pid does on Linux. */
+static void case_reaped_sender(void)
+{
+    pid_t kid = fork_child(), gone;
+    int32_t id;
+    CHECK(1, kid >= 0);
+    if (kid == 0) _exit(0);
+    id = guest_pid_id(kid, 0);
+    CHECK(2, id > 0);
+    CHECK(3, guest_pid_sender(kid) == id);
+    CHECK(4, reap(kid) == 0);
+    CHECK(5, wait_gone(kid));
+    guest_pid_note_reaped(kid, id);
+    guest_pid_release(id);
+    CHECK(6, guest_pid_lookup(kid, 0) == -ESRCH);
+    CHECK(7, guest_pid_sender(kid) == id);
+    CHECK(8, guest_pid_sender_known(kid) == id);
+    /* Not noted: a gone sender reads 0. */
+    gone = fork_child();
+    CHECK(9, gone >= 0);
+    if (gone == 0) _exit(0);
+    CHECK(10, reap(gone) == 0 && wait_gone(gone));
+    CHECK(11, guest_pid_sender(gone) == 0);
+    CHECK(12, guest_pid_sender_known(gone) == 0);
+}
+
+/* lookup-hint: lookups of one live process within a second read its
+   start time once; a mismatch is still decided on a fresh read. */
+static void case_lookup_hint(void)
+{
+    pid_t kid = fork_child();
+    int32_t id;
+    int k;
+    CHECK(1, kid >= 0);
+    if (kid == 0) {
+        while (!shared->go) napus(1000);
+        _exit(0);
+    }
+    set_start(kid, 5000);
+    id = guest_pid_id(kid, 0);
+    CHECK(2, id > 0);
+    count_pid = kid;
+    count_calls = 0;
+    for (k = 0; k < 20; ++k) CHECK(3, guest_pid_lookup(kid, 0) == id);
+    CHECK(4, count_calls == 1);
+    /* The slot says 5000, the hint 5000, the process now 6000 (as if its
+       pid were reused): the hint stands for a second (QNX can't reuse a
+       pid that fast), then a fresh read finds the mismatch. */
+    set_start(kid, 6000);
+    napus(1100 * 1000);
+    CHECK(5, guest_pid_lookup(kid, 0) == -ESRCH);
+    shared->go = 1;
+    CHECK(6, reap(kid) == 0);
+}
+
 struct test_case {
     const char *name;
     void (*run)(void);
@@ -685,6 +797,9 @@ static const struct test_case cases[] = {
     { "exec-race", case_exec_race },
     { "exec-sweep", case_exec_sweep },
     { "group-alive", case_group_alive },
+    { "fork-mark", case_fork_mark },
+    { "reaped-sender", case_reaped_sender },
+    { "lookup-hint", case_lookup_hint },
 };
 
 static int run_case(const struct test_case *test, const char *prefix)

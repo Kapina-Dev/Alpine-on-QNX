@@ -2923,6 +2923,76 @@ BusyBox `ps`/`top` columns now line up with guest pids.
 missing from a guest's `/proc` listing at its start; the smoke step now
 waits until `pidin` shows its threads. The cause is unknown.
 
+## 2026-11-30 — Phase 6 part 1 gate fixes: reaped senders, bare fork, htop's first screen (Passport, devuser)
+
+The three gate failures of 2026-11-29, root-caused and fixed.
+
+**signalfd `ssi_pid` of a reaped child (check 17).** Confirmed as
+described: `wait4` releases the child's id, and the record's `si_pid` is
+translated only when the guest reads it. Fixed two ways. When a signal is
+queued (the signalfd collector, or a handler that leaves it pending), its
+sender's id is looked up then (lookup only, safe on a helper thread and in
+a handler) and carried in the queued siginfo. And `wait4` notes each child
+it reaps in a small per-process ring (lock-free, sequence-checked, read in
+handlers), which `guest_pid_sender` consults when the table no longer
+knows the pid: that covers a signal still in the QNX kernel at the reap
+and a SIGCHLD handler run after another thread's `wait4`. New
+`signalfd-basic` check 24 (SIGCHLD blocked, child reaped, then unblocked:
+the handler's `si_pid` is the child's). A blocked SIGCHLD read from a
+signalfd never arrives, on the pre-phase core too (with a handler or
+without), so that variant is not a check: a separate, older gap.
+
+**Bare fork +46%.** Measured with `ClockCycles` inside the core (the
+QNX clock has 1 ms ticks). A start-time read (`/proc/<pid>/as` plus
+`DCMD_PROC_INFO`) of a newborn emulator process costs about 1 ms (native
+probe: 0.4 ms parent-side, 0.3 ms child-side for a small process); the
+fork path did two in the parent (`guest_pid_id`: the lookup hint and a
+fresh read before storing) and one in the child. Fixed without any
+start-time read on the fork path: the parent snapshots the table's
+sequence counter before `fork()` and gets the child's id with
+`guest_pid_forked(child, mark)`; the child registers with the same mark.
+A slot made after the mark for the child's pid is the child's (QNX does
+not hand a pid out again before its 19-bit generation wraps); an older
+slot is judged on a fresh read as before. The child's slot keeps start
+time 0 (ESRCH liveness, like a native sender's) until its first `execve`
+re-stamps it. Also: an identity read outside any `/proc` scope now uses a
+transient descriptor instead of a hidden copy.
+
+Per-fork costs after the fix (core counters, µs, pre-phase / new): the
+`fork()` call 885–929 / 952–1001, the child's after-fork work 567–598 /
+683–702, the parent's `guest_pid_forked` 0 / 35, `wait4`'s waitid look-up
+0 / 44–48 and its tail (reap wait, release) 4–7 / 34–38.
+
+| 1000 × bare fork `( : )` | pre-phase6a | new |
+|---|---|---|
+| session 1 (cores alternated) | 4.16, 3.87, 3.98, 4.13 s | 4.67, 4.49, 4.30, 4.33 s |
+| session 2 (order reversed) | 4.01, 3.83, 4.13, 3.99 s | 4.41, 4.27, 4.44, 4.30 s |
+| mean of 8 | 4.01 s | 4.40 s (+9.7%) |
+
+Before the fix the same loop took 5.06–6.01 s on the Task 3–5 cores
+(bisected: all of the slowdown arrived with Task 3, 45d2158). Other
+sessions gave +7% and +15% for single pairs: the device's run-to-run
+spread is about ±5%, so the margin to 10% is thin. 200 × fork + exec
+`/bin/true`: 13.42, 13.22, 13.37 s against 13.08, 13.12, 13.54 s (−0.7%).
+`run-loader-process-stress`: 10.33, 10.51, 10.08 s against 10.75, 10.32,
+10.73 s (+2.8%).
+
+**htop's first screen.** Counted per call site in htop's core: 511
+start-time reads before the first screen, 0.85 s in all, almost all from
+lookups of *other* processes (`stale()` with no start time of its own:
+each row's parent, group and session) that a `/proc` scope's cache does
+not hold, at about 2 ms each under the gate's load. Fixed with a
+per-thread memory of start times read in the last second, used only as
+the shortcut for a match (a mismatch is still decided on a fresh read;
+sound because QNX does not reuse a pid within a second). htop's reads
+before the first screen dropped to about 20 ms. The htop gate then passed
+2 of 2 runs with 0 failures (5 s: 14 and 13 rows; meter 70.3% and 71.2%).
+`procfs-bench` (20 children): pre-phase 198.4 and 206.2 ms, the Task 5
+core 223.3 and 227.2 ms, now 215.6 and 224.5 ms.
+In tmux, htop's first screen comes 4–6 s after `new-session` on both
+cores (without tmux about 1.1 s on both), so the 5 s capture stays close
+to the edge; the busy-meter check at 5 s remains the known flaky one.
+
 ## 2026-11-29 — QNX file mmap returns another file's pages after inode reuse (Phase 6 part 1 gate)
 
 Found by the Android gate (`scripts/run-android-gate.sh`), which used to

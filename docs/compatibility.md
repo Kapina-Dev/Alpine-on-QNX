@@ -768,6 +768,14 @@ processes the caller may inspect, and QNX refuses access to pid 1.
   given an id from inside the signal handler, which can't read start
   times. Its slot is reclaimed only once the process is gone, so if QNX
   reuses its pid while the slot lives, the new process inherits its id.
+- **Fork children** get their id without a start-time read (one costs
+  about 1 ms on a newborn process, most of a bare `fork`'s former
+  slowdown). Their slot records a start time at their first `execve`;
+  until then it is judged on whether the process exists, like a native
+  sender's. The parent and the child agree on the id without reading:
+  a slot made for the child's pid after the `fork` began can only be the
+  child's, since QNX does not hand a pid out again before its 19-bit
+  generation wraps.
 - **Native thread ids** last until their process exits. A new thread that
   reuses a QNX tid of the same process inherits the old thread's guest
   id.
@@ -777,16 +785,13 @@ processes the caller may inspect, and QNX refuses access to pid 1.
   them (rare: a group or session whose leader has gone and that no guest
   has seen).
 - `F_GETLK`'s `l_pid` is the QNX pid, not translated.
-- **A signal from a reaped child, read from a signalfd,** has `ssi_pid`
-  0: the record is built when it is read, and the child's id was freed
-  when it was reaped (a known bug, `FINDINGS.md` 2026-11-29).
 - **Cost.** `getpid` and `gettid` read a per-process copy. Against the
-  v0.1.8 core on the Passport: a `fork` plus `exec` of `/bin/true` costs
-  about 6% more and `run-loader-process-stress` about 3% more, but a bare
-  `fork` (a shell subshell) about 46% more, roughly 1.8 ms per `fork`
-  (3.8 s against 5.6 s for 1000). `/proc` reads that list or look up
-  other processes cost about 12% more (`procfs-bench` 214–225 ms against
-  191 ms), because each lookup checks the process's start time.
+  v0.1.8 core on the Passport: a bare `fork` (a shell subshell) costs
+  about 10% more (4.40 s against 4.01 s for 1000), a `fork` plus `exec`
+  of `/bin/true` the same, and `run-loader-process-stress` about 3% more.
+  `/proc` reads that list or look up other processes cost about 9% more
+  (`procfs-bench` 216–225 ms against 198–206 ms); a lookup of another
+  process checks its start time at most once a second per thread.
 
 Verified on the Passport only (QNX 8.0.0, ordinary user).
 

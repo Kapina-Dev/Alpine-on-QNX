@@ -112,6 +112,28 @@ uint64_t procfs_process_identity(pid_t pid)
     return start;
 }
 
+uint64_t procfs_process_identity_once(pid_t pid)
+{
+    debug_process_t info;
+    char path[64];
+    uint64_t start = 0;
+    int fd;
+
+    if (pid <= 0) return 0;
+    snprintf(path, sizeof(path), "/proc/%d/as", (int)pid);
+    /* A transient fd (read_qnx_file's window): no hidden copy to make
+       and close again, which is half of the read's cost. */
+    guest_fd_transient_begin();
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (devctl(fd, DCMD_PROC_INFO, &info, sizeof(info), 0) == EOK)
+            start = info.start_time;
+        close(fd);
+    }
+    guest_fd_transient_end();
+    return start;
+}
+
 /* ---- QNX files of a process, read inside one window ---- */
 
 /* Appends the whole of /proc/<pid>/<leaf> to b (at most limit bytes).

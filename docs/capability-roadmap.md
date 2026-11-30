@@ -1089,13 +1089,11 @@ gate): Android gate `android_gate_dynamic=main`,
 `scripts/run-pid-gate.sh` `pid_gate_failures=0` (two sessions, a 60 s
 `kill -9` storm, the real table untouched); corpus 10 of 11, the same
 apps (after making nginx's harness check guest pids from a guest).
-**Open:** the full
-regression has one failure (`signalfd-basic` check 17: a reaped child's
-signal reads `ssi_pid` 0), a bare `fork` is about 46% slower than in
-v0.1.8 (fork plus exec +6%, process stress +3%), htop's first screen
-is not drawn by the htop gate's 5 s capture (2 of 2 runs; the 65 s
-checks pass), and bash job control
-in Term49 is still to be run by the user (the SSH pty case passes in
+The gate's three failures were fixed on 2026-11-30 (`FINDINGS.md`):
+a reaped child's signal now reads its id, a bare `fork` costs about 10%
+more than in v0.1.8 (was 46%; fork plus exec the same, process stress
++3%), and the htop gate passes 2 of 2. **Open:** bash job control in
+Term49 is still to be run by the user (the SSH pty case passes in
 `run-terminal-time-smoke`).
 
 **Next:** part 2, process-shared futexes; part 3, guest user and group

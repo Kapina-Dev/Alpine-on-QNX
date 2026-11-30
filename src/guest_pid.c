@@ -332,14 +332,90 @@ static uint64_t identity_of(pid_t pid)
    a descriptor under the fd layer's lock): only ESRCH makes a slot stale,
    and a slot it creates stores start time 0 (unknown). */
 #define IDENTITY_NONE (~(uint64_t)1)
+
+static long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Start times this thread read lately (identity_of costs a /proc/<pid>/as
+   open, 1-2 ms under load).  A lookup without a start time of its own
+   (IDENTITY_UNREAD) takes one younger than HINT_MS as the shortcut for a
+   match, like the hint guest_pid_from_qnx_started passes: /proc readers
+   translate the same few parents, groups and sessions for every row, and
+   a fresh read each time made htop's first screen a second late.  The
+   shortcut is sound because QNX doesn't hand a pid out again within a
+   second (a pid's 19-bit generation wraps only after 524,288 reuses of its
+   slot, FINDINGS "Phase 6 pid layout"), so a pid whose start time matched
+   that recently is still that process (or dead, which kill() tells).  A
+   mismatch is still decided on a fresh read. */
+#define HINTS 16
+#define HINT_MS 1000
+struct hint {
+    pid_t pid;
+    long at;
+    uint64_t start;
+};
+static __thread struct hint hints[HINTS];
+static __thread unsigned hint_next;
+
+static uint64_t hint_of(pid_t pid, long at)
+{
+    unsigned i;
+    for (i = 0; i < HINTS; ++i)
+        if (hints[i].pid == pid && hints[i].at != 0 &&
+                at - hints[i].at < HINT_MS)
+            return hints[i].start;
+    return IDENTITY_UNREAD;
+}
+
+static void hint_store(pid_t pid, uint64_t start, long at)
+{
+    unsigned i;
+    if (start == 0) return;
+    for (i = 0; i < HINTS && hints[i].pid != pid; ++i)
+        ;
+    if (i == HINTS) i = hint_next++ % HINTS;
+    hints[i].pid = pid;
+    hints[i].start = start;
+    hints[i].at = at;
+}
+
 static int stale(const struct snap *s, uint64_t now)
 {
+    long at = 0;
     if (!subject_alive(s->pid, s->tid)) return 1;
     if (now == IDENTITY_NONE) return 0;
     if (ctl_state(s->ctl) != ST_LIVE || s->start == 0) return 0;
+    if (now == IDENTITY_UNREAD) {
+        at = now_ms();
+        now = hint_of(s->pid, at);
+    }
     if (now == s->start) return 0;
     now = identity_of(s->pid);
+    if (at != 0) hint_store(s->pid, now, at);
     return now != 0 && now != s->start;
+}
+
+/* Fork (guest_pid_forked): `mark` is the shared sequence counter read
+   before fork(), so a slot whose incarnation is newer was made after the
+   child's QNX pid was free, and that pid is the child's: QNX never hands a
+   pid out again before its slot's 19-bit generation wraps (FINDINGS,
+   "Phase 6 pid layout"), so no other process can have had it since the
+   mark.  Such a slot is the child's and needs no identity read (the
+   child's start time, if stored, is the child's own).  An older slot
+   predates the child: it is some earlier process's, judged on a fresh read
+   (IDENTITY_UNREAD) like any other.  Without a mark, `now` as given. */
+static uint64_t judge_now(const struct snap *s, uint64_t now,
+    const uint32_t *mark)
+{
+    uint32_t age;
+    if (mark == NULL) return now;
+    age = (s->inc - *mark) & CTL_SEQ_MASK;
+    return age != 0 && age < (CTL_SEQ_MASK >> 1) ? IDENTITY_NONE
+        : IDENTITY_UNREAD;
 }
 
 /* An index entry still belongs to its slot's current incarnation. */
@@ -422,19 +498,13 @@ static int32_t claim(pid_t me, uint64_t identity)
     return -EAGAIN;
 }
 
-static long now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 /* Scan the key's window for its LIVE/EXEC id, clearing garbage and
    reclaiming stale slots on the way.  With create (1), wait (bounded) for
    a rival's PENDING entry of the key, then kill it.  With FIND_PEEK, take
    a LIVE/EXEC slot as it is (no reclaim).  The id, or -ESRCH. */
 #define FIND_PEEK (-1)
-static int32_t find(pid_t pid, int tid, uint64_t now, int create)
+static int32_t find(pid_t pid, int tid, uint64_t now, int create,
+    const uint32_t *mark)
 {
     uint32_t window = window_of(pid, tid);
     long deadline = 0;
@@ -461,7 +531,9 @@ static int32_t find(pid_t pid, int tid, uint64_t now, int create)
                 else pending = 1;
                 continue;
             }
-            if (create != FIND_PEEK && reclaim(id, &s, now)) continue;
+            if (create != FIND_PEEK
+                    && reclaim(id, &s, judge_now(&s, now, mark)))
+                continue;
             return id;
         }
         if (!pending) return -ESRCH;
@@ -482,7 +554,7 @@ static void give_up(int32_t id, uint32_t pending)
 /* Insert entry for our PENDING slot `id` and settle rivals.  The id of
    the key (ours or a rival's LIVE one), 0 to retry, or -EAGAIN. */
 static int32_t settle(int32_t id, uint32_t inc, pid_t pid, int tid,
-    uint64_t now)
+    uint64_t now, const uint32_t *mark)
 {
     uint32_t window = window_of(pid, tid);
     uint32_t entry = entry_of(id, inc);
@@ -516,7 +588,7 @@ static int32_t settle(int32_t id, uint32_t inc, pid_t pid, int tid,
             if (s.pid != pid || s.tid != tid) break;
             state = ctl_state(s.ctl);
             if (state == ST_LIVE || state == ST_EXEC) {
-                if (reclaim(rival, &s, now)) break;
+                if (reclaim(rival, &s, judge_now(&s, now, mark))) break;
                 give_up(id, pending);
                 return rival;
             }
@@ -547,8 +619,11 @@ static int valid_key(pid_t pid, int tid)
 
 /* Get-or-create.  read_identity 0: never call the identity callback
    (IDENTITY_NONE: signal-handler safe); a slot it creates stores start
-   time 0. */
-static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity)
+   time 0.  mark (fork parent, read_identity 0): judge the key's slots by
+   their age (judge_now); the cursor's sweep then judges other slots on
+   ESRCH only. */
+static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity,
+    const uint32_t *mark)
 {
     pid_t me;
     uint64_t now;
@@ -563,7 +638,7 @@ static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity)
         struct slot *slot;
         uint32_t inc;
         uint64_t start = 0;
-        int32_t id = find(qnx_pid, qnx_tid, now, 1);
+        int32_t id = find(qnx_pid, qnx_tid, now, 1, mark);
         if (id > 0) return id;
         id = claim(me, read_identity ? IDENTITY_UNREAD : IDENTITY_NONE);
         if (id < 0) return id;
@@ -581,7 +656,7 @@ static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity)
                 | (uint32_t)me, make_ctl(ST_PENDING, inc))
                 != (CTL_CLAIMING | (uint32_t)me))
             continue;                 /* taken from us: cannot happen */
-        id = settle(id, inc, qnx_pid, qnx_tid, now);
+        id = settle(id, inc, qnx_pid, qnx_tid, now, mark);
         if (id != 0) return id;
         sched_yield();
     }
@@ -590,7 +665,7 @@ static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity)
 
 int32_t guest_pid_id(pid_t qnx_pid, int qnx_tid)
 {
-    return get_or_create(qnx_pid, qnx_tid, 1);
+    return get_or_create(qnx_pid, qnx_tid, 1, NULL);
 }
 
 int32_t guest_pid_lookup(pid_t qnx_pid, int qnx_tid)
@@ -598,7 +673,7 @@ int32_t guest_pid_lookup(pid_t qnx_pid, int qnx_tid)
     if (!valid_key(qnx_pid, qnx_tid)) return -ESRCH;
     if (qnx_pid == 1 && qnx_tid == 0) return 1;
     if (guest_pid_open() != 0) return -ESRCH;
-    return find(qnx_pid, qnx_tid, IDENTITY_UNREAD, 0);
+    return find(qnx_pid, qnx_tid, IDENTITY_UNREAD, 0, NULL);
 }
 
 int32_t guest_pid_peek(pid_t qnx_pid, int qnx_tid)
@@ -606,7 +681,7 @@ int32_t guest_pid_peek(pid_t qnx_pid, int qnx_tid)
     if (!valid_key(qnx_pid, qnx_tid)) return -ESRCH;
     if (qnx_pid == 1 && qnx_tid == 0) return 1;
     if (guest_pid_open() != 0) return -ESRCH;
-    return find(qnx_pid, qnx_tid, IDENTITY_UNREAD, FIND_PEEK);
+    return find(qnx_pid, qnx_tid, IDENTITY_UNREAD, FIND_PEEK, NULL);
 }
 
 static int valid_id(int32_t id)
@@ -764,10 +839,42 @@ int guest_pid_start(int32_t carried, int threaded)
     return 0;
 }
 
+/* The mark of the fork this thread is making: the child (the forking
+   thread, copied) finds it here. */
+static __thread uint32_t fork_mark;
+static __thread int fork_marked;
+
+uint32_t guest_pid_fork_mark(void)
+{
+    if (guest_pid_open() != 0) return 0;
+    __sync_synchronize();
+    fork_mark = table->seq & CTL_SEQ_MASK;
+    fork_marked = 1;
+    return fork_mark;
+}
+
+int32_t guest_pid_forked(pid_t child, uint32_t mark)
+{
+    fork_marked = 0;
+    if (!valid_key(child, 0) || child == 1) return -EINVAL;
+    return get_or_create(child, 0, 0, &mark);
+}
+
 int guest_pid_after_fork(void)
 {
     int32_t parent = self_id;
-    int32_t id = guest_pid_id(getpid(), 0);
+    pid_t me = getpid();
+    int32_t id;
+    /* Judged like the parent's guest_pid_forked, with the same mark: no
+       start-time read here either (a fork child's own read costs about
+       as much as the parent's).  The slot keeps start time 0 until an
+       exec re-stamps it, so until then it is judged on ESRCH alone, like
+       a native sender's (QNX doesn't reuse its pid before the slot's
+       generation wraps, and the allocator reclaims a dead slot long
+       before that). */
+    if (fork_marked) id = get_or_create(me, 0, 0, &fork_mark);
+    else id = guest_pid_id(me, 0);
+    fork_marked = 0;
     if (id < 0) return (int)id;
     self_id = id;
     parent_id = parent;
@@ -830,7 +937,7 @@ int32_t guest_pid_from_qnx_started(pid_t qnx, uint64_t start)
     if (qnx == 1) return 1;
     if (guest_pid_open() == 0) {
         /* now = the hint: a matching slot needs no identity read. */
-        id = find(qnx, 0, start, 0);
+        id = find(qnx, 0, start, 0, NULL);
         if (id > 0) return id;
     }
     if (!subject_alive(qnx, 0)) return -ESRCH;
@@ -844,6 +951,65 @@ int guest_pid_qnx_alive(pid_t qnx)
     return result;
 }
 
+/* ---- children this process reaped (signal senders after the reap) ----
+ *
+ * On Linux a signal's si_pid stays the sender's pid after the sender is
+ * reaped.  wait4 frees a reaped child's id at once, so a signal the child
+ * sent (or its SIGCHLD) that is translated later (a signalfd read, a
+ * handler run after another thread's wait4) would find no slot.  wait4
+ * notes each child it reaps here first; guest_pid_sender looks here when
+ * the table no longer knows the pid.  A ring of the last REAPED children,
+ * written by guest threads, read in signal handlers: each entry has a
+ * sequence word (odd while written), so a reader never takes a torn one.
+ * QNX doesn't hand a pid out again soon (19-bit generations), so an entry
+ * names that child for far longer than the ring keeps it.
+ */
+#define REAPED 32
+struct reaped {
+    volatile uint32_t seq;
+    volatile int32_t qnx;
+    volatile int32_t id;
+};
+static struct reaped reaped_ring[REAPED];
+static volatile uint32_t reaped_next;
+
+void guest_pid_note_reaped(pid_t qnx, int32_t id)
+{
+    unsigned n;
+    if (qnx <= 0 || !valid_id(id)) return;
+    for (n = 0; n < REAPED; ++n) {
+        struct reaped *r = &reaped_ring[__sync_fetch_and_add(&reaped_next,
+            1u) % REAPED];
+        uint32_t seq = r->seq;
+        if ((seq & 1u) != 0 ||
+                __sync_val_compare_and_swap(&r->seq, seq, seq + 1) != seq)
+            continue;                       /* another writer has it */
+        r->qnx = qnx;
+        r->id = id;
+        __sync_synchronize();
+        r->seq = seq + 2;
+        return;
+    }
+}
+
+/* The id a reaped child had, or 0.  Async-signal-safe. */
+static int32_t reaped_id(pid_t qnx)
+{
+    unsigned i;
+    for (i = 0; i < REAPED; ++i) {
+        struct reaped *r = &reaped_ring[i];
+        uint32_t seq = r->seq;
+        int32_t found_qnx, found_id;
+        if ((seq & 1u) != 0 || seq == 0) continue;
+        __sync_synchronize();
+        found_qnx = r->qnx;
+        found_id = r->id;
+        __sync_synchronize();
+        if (r->seq == seq && found_qnx == qnx) return found_id;
+    }
+    return 0;
+}
+
 int32_t guest_pid_sender(pid_t qnx)
 {
     int32_t id;
@@ -853,9 +1019,21 @@ int32_t guest_pid_sender(pid_t qnx)
     /* A reaped child's slot may look stale already: peek, no reclaim. */
     id = guest_pid_peek(qnx, 0);
     if (id <= 0) {
-        if (!subject_alive(qnx, 0)) id = 0;                     /* gone */
-        else id = get_or_create(qnx, 0, 0);
+        if (!subject_alive(qnx, 0)) id = reaped_id(qnx);    /* gone */
+        else id = get_or_create(qnx, 0, 0, NULL);
     }
+    errno = saved_errno;
+    return id > 0 ? id : 0;
+}
+
+int32_t guest_pid_sender_known(pid_t qnx)
+{
+    int32_t id;
+    int saved_errno = errno;
+    if (qnx <= 0) return 0;
+    if (qnx == getpid() && self_id > 0) return self_id;
+    id = guest_pid_peek(qnx, 0);
+    if (id <= 0) id = reaped_id(qnx);
     errno = saved_errno;
     return id > 0 ? id : 0;
 }

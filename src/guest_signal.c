@@ -153,6 +153,47 @@ static int restore_vfp(ucontext_t *host, const struct linux_ucontext *guest)
 /* Host si_signo tag for siginfo queued by the guest itself
    (rt_tgsigqueueinfo): the other fields already hold Linux values. */
 #define GUEST_NATIVE_SIGINFO (-1)
+/* Host si_signo tag for a host siginfo whose si_pid already holds the
+   sender's guest id: pinned when the signal was queued (pin_sender), while
+   the sender's id was still in the table. */
+#define GUEST_SENDER_SIGINFO (-2)
+
+/* Whether si_pid is a sender (fault signals from the kernel carry
+   si_addr there instead). */
+static int carries_sender(int linux_signal, const siginfo_t *source)
+{
+    if (source->si_code == SI_NOINFO) return 0;
+    if (linux_signal == 4 || linux_signal == 7 || linux_signal == 8 ||
+            linux_signal == 11)
+        return source->si_code <= 0;
+    return 1;
+}
+
+static int32_t sender_of(const siginfo_t *source)
+{
+    return source->si_signo == GUEST_SENDER_SIGINFO ? source->si_pid :
+        guest_pid_sender(source->si_pid);
+}
+
+/* A host siginfo about to wait in a queue: pin its sender's guest id now
+   (lookup only: a helper thread may call it, and so may a handler), so a
+   sender reaped before the guest takes the signal still reads as its id,
+   as on Linux.  An unknown sender stays a QNX pid, translated when taken.
+   Async-signal-safe. */
+static const siginfo_t *pin_sender(int linux_signal, const siginfo_t *source,
+    siginfo_t *copy)
+{
+    int32_t id;
+    if (source == 0 || source->si_signo < 0 || source->si_pid <= 0 ||
+            !carries_sender(linux_signal, source))
+        return source;
+    id = guest_pid_sender_known(source->si_pid);
+    if (id <= 0) return source;
+    *copy = *source;
+    copy->si_signo = GUEST_SENDER_SIGINFO;
+    copy->si_pid = id;
+    return copy;
+}
 
 static void fill_siginfo(unsigned char destination[128], int linux_signal,
     const siginfo_t *source)
@@ -175,8 +216,7 @@ static void fill_siginfo(unsigned char destination[128], int linux_signal,
         linux_signal == 11)
         words[3] = (int32_t)(uintptr_t)source->si_addr;
     else {
-        words[3] = source->si_code == SI_NOINFO ? 0 :
-            guest_pid_sender(source->si_pid);
+        words[3] = source->si_code == SI_NOINFO ? 0 : sender_of(source);
         words[4] = (int32_t)source->si_uid;
         /* A user-sent signal (sigqueue) carries its value, as the
            signalfd record does. */
@@ -537,7 +577,11 @@ static void host_signal_handler(int host_signal, siginfo_t *information,
         guest_signal_apply_frame_mask(information);
         return;
     }
-    guest_thread_signal_pending(linux_signal, information);
+    {
+        siginfo_t pinned;
+        guest_thread_signal_pending(linux_signal,
+            pin_sender(linux_signal, information, &pinned));
+    }
 }
 
 /*
@@ -596,8 +640,10 @@ int guest_signal_poke_install(void)
 int guest_signal_collected(int host_signal, const siginfo_t *information)
 {
     int linux_signal = guest_signal_from_host(host_signal);
+    siginfo_t pinned;
     if (linux_signal == 0 || linux_signal == 9 || linux_signal == 19)
         return 0;
+    information = pin_sender(linux_signal, information, &pinned);
     if (guest_thread_route_signal(linux_signal, information,
             guest_actions[linux_signal].handler > 1u ? 0 : host_signal,
             GUEST_SIGNAL_POKE))
@@ -679,7 +725,7 @@ void guest_signal_signalfd_record(unsigned char record[128], int linux_signal,
             return;
         }
     }
-    put32(record, 12, (uint32_t)guest_pid_sender(source->si_pid));
+    put32(record, 12, (uint32_t)sender_of(source));
     if (linux_signal == 17 && source->si_code > 0) {
         /* SIGCHLD from the kernel: status and the child's times; the
            child runs as this user. */

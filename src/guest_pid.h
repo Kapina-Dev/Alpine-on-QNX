@@ -77,6 +77,20 @@ void guest_pid_set_identity(uint64_t (*identity)(pid_t));
 int guest_pid_start(int32_t carried, int threaded);
 int guest_pid_after_fork(void);
 
+/* Fork without start-time reads (a /proc/<pid>/as read of a newborn
+   emulator process costs about 1 ms on the Passport).
+   guest_pid_fork_mark, just before fork(), snapshots the table's sequence
+   counter; guest_pid_forked(child, mark) is then the child's id,
+   get-or-create: a slot made after the mark is the child's (QNX doesn't
+   reuse a pid that soon), and one it creates stores start time 0.  The
+   child, in guest_pid_after_fork, registers with the same mark (it
+   inherits the forking thread's copy), again without a read.  Its slot
+   gets a start time at its first execve (exec_adopt) and is judged on
+   ESRCH alone until then.  An older slot of the child's pid is judged on
+   a fresh read, as everywhere.  -errno (-EAGAIN when full). */
+uint32_t guest_pid_fork_mark(void);
+int32_t guest_pid_forked(pid_t child, uint32_t mark);
+
 /* The cached own pid (no table access; the main thread's tid too). */
 int32_t guest_pid_self(void);
 
@@ -112,5 +126,13 @@ int32_t guest_pid_from_qnx(pid_t qnx);
 int32_t guest_pid_from_qnx_started(pid_t qnx, uint64_t start);
 int guest_pid_qnx_alive(pid_t qnx);
 int32_t guest_pid_sender(pid_t qnx);
+/* guest_pid_sender for a helper thread, and for pinning a sender's id
+   when a signal is queued: look up only (the table, then the reaped
+   ring), never create; 0 when unknown.  Async-signal-safe. */
+int32_t guest_pid_sender_known(pid_t qnx);
+/* wait4 reaped QNX child qnx, whose id was id: remember the pair for
+   guest_pid_sender (a signal from the child read after the reap), as on
+   Linux, where si_pid stays the sender's pid. */
+void guest_pid_note_reaped(pid_t qnx, int32_t id);
 
 #endif

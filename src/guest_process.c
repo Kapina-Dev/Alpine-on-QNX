@@ -103,13 +103,18 @@ static uint64_t pid_identity(pid_t pid)
         __sync_synchronize();
         return identity_start;
     }
-    /* Its own scope: a hidden fd, closed again unless an outer procfs
-       scope holds the cache.  procfs_process_identity never replaces a
-       cached process, so a table call made inside a scope can't swap the
-       process a /proc generator holds. */
-    procfs_scope_enter();
-    start = procfs_process_identity(pid);
-    procfs_scope_leave();
+    /* Outside any procfs scope: one transient read (the fork child's
+       stamp, a lookup).  Inside one: its own nested scope, which fills an
+       empty cache for a get that follows; procfs_process_identity never
+       replaces a cached process, so a table call made inside a scope
+       can't swap the process a /proc generator holds. */
+    if (procfs_scope_generation() == 0) {
+        start = procfs_process_identity_once(pid);
+    } else {
+        procfs_scope_enter();
+        start = procfs_process_identity(pid);
+        procfs_scope_leave();
+    }
     if (self && start != 0) {
         identity_start = start;
         __sync_synchronize();

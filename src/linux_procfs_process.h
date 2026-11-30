@@ -117,6 +117,9 @@ uint64_t procfs_process_start_time(int32_t pid);
    on its own (a hidden fd opened and closed) so the cached process a
    caller may hold is never replaced. */
 uint64_t procfs_process_identity(pid_t pid);
+/* The same start time, read through a transient descriptor and never
+   cached: for a caller outside any procfs scope, with no get to follow. */
+uint64_t procfs_process_identity_once(pid_t pid);
 /* The QNX process group (session 0) or session (1) of pid, read from
    DCMD_PROC_INFO in its own scope; -1 when it can't be read.  For
    getsid/getpgid across sessions, which QNX refuses (EPERM) and Linux

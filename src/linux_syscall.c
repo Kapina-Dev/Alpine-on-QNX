@@ -346,6 +346,7 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack)
 {
     pid_t process;
     int attempts = 0;
+    uint32_t mark = guest_pid_fork_mark();
     /* No transient fd (procfs's own, below the hidden base) is open across
        the fork; the child's copy of the lock is reset in guest_fd_after_fork
        (guest_thread_after_fork). */
@@ -356,8 +357,9 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack)
     if (process < 0) return -(int32_t)linux_errno_number(errno);
     if (process > 0) {
         /* The child's guest pid: the child registers itself too
-           (guest_thread_after_fork), and the table gives both one id. */
-        int32_t id = guest_pid_id(process, 0);
+           (guest_thread_after_fork), and the table gives both one id.
+           Neither reads the child's start time (guest_pid_forked). */
+        int32_t id = guest_pid_forked(process, mark);
         if (id < 0) {
             /* A full table: Linux creates no child.  Ours exits on its
                own if it found no id either; make sure, and reap it. */
@@ -1515,6 +1517,7 @@ static int32_t linux_wait4(int pid, int *guest_status, uint32_t linux_options,
         /* Gone, as on Linux once wait returns: the id may be reused,
            unless the child led a process group that still has members
            (the group keeps the id; liveness reclaims it once empty). */
+        guest_pid_note_reaped(result, id);
         if (kill(-result, 0) != 0 && errno == ESRCH) guest_pid_release(id);
         errno = saved_errno;
     }

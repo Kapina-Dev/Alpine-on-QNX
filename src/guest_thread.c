@@ -473,8 +473,8 @@ void guest_thread_after_fork(void)
     linux_resource_after_fork();
     linux_procfs_process_after_fork();
     linux_netlink_after_fork();
-    /* The child's own pid, last: the table's start-time read opens a
-       hidden fd through the transient lock and procfs state reset above.
+    /* The child's own pid, last, after the fd and procfs state is reset
+       (an older slot of our pid is judged on a start-time read).
        The child finds it by itself, so its getpid() is right even before
        the parent's fork returns.  A full table: no child, as on Linux (the
        parent sees EAGAIN and reaps us). */
