@@ -344,11 +344,79 @@ void linux_fd_replace_unlock(void)
     pthread_mutex_unlock(&fd_replace_lock);
 }
 
-static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack)
+/* vfork's wait (Phase 6 part 2): QNX cannot share the address space, so
+   the child is a copy, but the parent still stops until the child execs
+   (the close-on-exec write end of a hidden pipe closes), exits or dies.
+   A signal with a guest handler ends the read with EINTR; handlers run
+   only at a syscall's return, so the vfork syscall then returns -EINTR
+   with this record set and the signal return rewinds to the svc
+   (guest_signal_deliver_pending asks linux_vfork_resume_pending); the
+   restarted vfork finds the record and goes on reading. */
+static __thread struct {
+    int active;
+    int read_fd;
+    int32_t id;
+} vfork_resume;
+
+int linux_vfork_resume_pending(void)
+{
+    return vfork_resume.active;
+}
+
+/* Reads to EOF.  1 when the wait is over (the read end is closed), 0 when
+   a signal interrupted it (the record is kept). */
+static int linux_vfork_wait(int read_fd, int32_t id)
+{
+    char byte;
+    for (;;) {
+        ssize_t count = read(read_fd, &byte, 1);
+        if (count < 0 && errno == EINTR) {
+            vfork_resume.active = 1;
+            vfork_resume.read_fd = read_fd;
+            vfork_resume.id = id;
+            return 0;
+        }
+        if (count < 0 && errno == EAGAIN) {
+            struct timespec pause = { 0, 1000000 };
+            nanosleep(&pause, 0);
+            continue;
+        }
+        if (count > 0) continue;
+        vfork_resume.active = 0;
+        close(read_fd);
+        return 1;
+    }
+}
+
+static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack,
+    int vfork_wait)
 {
     pid_t process;
     int attempts = 0;
-    uint32_t mark = guest_pid_fork_mark();
+    int wait_pipe[2] = { -1, -1 };
+    uint32_t mark;
+    if (vfork_wait && vfork_resume.active) {
+        /* the restart after a guest handler ran */
+        int read_fd = vfork_resume.read_fd;
+        int32_t id = vfork_resume.id;
+        return linux_vfork_wait(read_fd, id) ? id : -EINTR;
+    }
+    mark = guest_pid_fork_mark();
+    if (vfork_wait) {
+        if (pipe(wait_pipe) == 0) {
+            int read_end = guest_fd_hide(wait_pipe[0]);
+            int write_end = read_end < 0 ? -1 : guest_fd_hide(wait_pipe[1]);
+            if (write_end < 0) {
+                if (read_end >= 0) close(read_end);
+                else close(wait_pipe[0]);
+                if (read_end >= 0) close(wait_pipe[1]);
+                wait_pipe[0] = wait_pipe[1] = -1;
+            } else {
+                wait_pipe[0] = read_end;
+                wait_pipe[1] = write_end;
+            }
+        } else wait_pipe[0] = wait_pipe[1] = -1;
+    }
     /* No transient fd (procfs's own, below the hidden base) is open across
        the fork; the child's copy of the lock is reset in guest_fd_after_fork
        (guest_thread_after_fork). */
@@ -356,7 +424,12 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack)
     do process = fork();
     while (process < 0 && errno == EBADF && ++attempts < FORK_EBADF_RETRIES);
     if (process != 0) guest_fd_transient_exclusive_end();
-    if (process < 0) return -(int32_t)linux_errno_number(errno);
+    if (process < 0) {
+        int saved_errno = errno;
+        if (wait_pipe[0] >= 0) { close(wait_pipe[0]); close(wait_pipe[1]); }
+        errno = saved_errno;
+        return -(int32_t)linux_errno_number(errno);
+    }
     if (process > 0) {
         /* The child's guest pid: the child registers itself too
            (guest_thread_after_fork), and the table gives both one id.
@@ -375,9 +448,16 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack)
             stray = guest_pid_peek(process, 0);
             if (stray > 0) guest_pid_release(stray);
         }
+        if (wait_pipe[0] >= 0) {
+            close(wait_pipe[1]);
+            if (id < 0) close(wait_pipe[0]);
+            else if (!linux_vfork_wait(wait_pipe[0], id)) return -EINTR;
+        }
         return id;
     }
     if (process == 0) {
+        vfork_resume.active = 0;
+        if (wait_pipe[0] >= 0) close(wait_pipe[0]);
         guest_thread_after_fork();
         linux_diag_after_fork();
         /* another thread may have held it at fork; its owner is gone here */
@@ -2045,7 +2125,7 @@ void linux_syscall_dispatch(ucontext_t *context)
     trace_call(number, context);
     switch (number) {
     case LINUX_NR_FORK:
-        result = linux_fork_process(context, 0);
+        result = linux_fork_process(context, 0, 0);
         break;
     case LINUX_NR_READ:
         if (!guest_fd_dispatch_read((int)context->uc_mcontext.cpu.gpr[0],
@@ -2596,11 +2676,11 @@ void linux_syscall_dispatch(ucontext_t *context)
             (context->uc_mcontext.cpu.gpr[0] & 0xffu) != 17u))
             result = -EINVAL;
         else if ((context->uc_mcontext.cpu.gpr[0] & ~0xffu) == 0)
-            result = linux_fork_process(context, 0);
+            result = linux_fork_process(context, 0, 0);
         else if (context->uc_mcontext.cpu.gpr[0] ==
                 (LINUX_CLONE_VM | LINUX_CLONE_VFORK | LINUX_SIGCHLD)) {
             result = linux_fork_process(context,
-                context->uc_mcontext.cpu.gpr[1]);
+                context->uc_mcontext.cpu.gpr[1], 1);
         }
         else result = guest_thread_clone(context);
         break;
@@ -2623,7 +2703,7 @@ void linux_syscall_dispatch(ucontext_t *context)
         if (result < 0) result = -linux_errno_number(errno);
         break;
     case LINUX_NR_VFORK:
-        result = linux_fork_process(context, 0);
+        result = linux_fork_process(context, 0, 1);
         break;
     case LINUX_NR_STAT64:
         result = linux_stat_path(LINUX_AT_FDCWD,

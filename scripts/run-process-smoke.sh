@@ -100,6 +100,7 @@ run_rootfs_fixture fd-exec-carry
 run_rootfs_fixture fd-stress
 run_rootfs_fixture dup3-race
 run_rootfs_fixture prctl-exec
+run_rootfs_fixture vfork-wait
 
 # Guest pids from the device-wide table (Phase 6 part 1).  Check 15 has a
 # host side: the guest's /dev/shmem is inside the rootfs, so only here can

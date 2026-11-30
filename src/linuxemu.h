@@ -313,6 +313,8 @@ int guest_signal_host_mask(const void *guest_set, size_t signal_set_size,
     sigset_t *host_set);
 int guest_signal_deliver(ucontext_t *context, int linux_signal,
     const siginfo_t *host_info);
+/* A vfork parent's wait was interrupted: the signal return restarts it. */
+int linux_vfork_resume_pending(void);
 int guest_signal_deliver_pending(ucontext_t *context, uint32_t syscall_number,
     uint32_t original_r0, uint32_t instruction_width);
 int guest_signal_return(ucontext_t *context, int realtime);

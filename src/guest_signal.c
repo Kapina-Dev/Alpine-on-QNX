@@ -499,11 +499,18 @@ int guest_signal_deliver_pending(ucontext_t *context, uint32_t syscall_number,
         /* A masked wait that ended with nothing to deliver goes back to
            the guest's own mask. */
         guest_thread_signal_suspend_cancel();
+        /* A vfork parent's wait was interrupted by nothing to run: go on. */
+        if (context->uc_mcontext.cpu.gpr[0] == (uint32_t)-EINTR &&
+                linux_vfork_resume_pending()) {
+            context->uc_mcontext.cpu.gpr[0] = original_r0;
+            context->uc_mcontext.cpu.gpr[15] -= instruction_width;
+        }
         return 0;
     }
     if (context->uc_mcontext.cpu.gpr[0] == (uint32_t)-EINTR &&
-        (guest_actions[linux_signal].flags & LINUX_SA_RESTART) != 0 &&
-        restartable_syscall(syscall_number)) {
+        (((guest_actions[linux_signal].flags & LINUX_SA_RESTART) != 0 &&
+        restartable_syscall(syscall_number)) ||
+        linux_vfork_resume_pending())) {
         context->uc_mcontext.cpu.gpr[0] = original_r0;
         context->uc_mcontext.cpu.gpr[15] -= instruction_width;
     }
