@@ -38,5 +38,14 @@ status=$?
 echo "pthread-smoke-musl exit=$status expected=0"
 if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
 
+# The device-wide shared futex waiter table (Phase 6 part 2), natively.
+# It names its own per-run tables (/linuxemu-futex-test-unit-<pid>-<case>)
+# and removes them.
+echo "=== native: guest-futex-test ==="
+"$project_dir/build/guest-futex-test"
+status=$?
+echo "guest-futex-test exit=$status expected=0"
+if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
+
 echo "linuxemu_thread_smoke_failures=$failures"
 test "$failures" -eq 0
