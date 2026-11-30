@@ -719,7 +719,9 @@ reaches `main()` (`docs/FINDINGS.md`, 2026-11-29 part 1 gate).
   `/proc`, as a signal sender, a parent, a socket peer or a group).
   Native processes themselves are unchanged and still see QNX pids.
 - `/proc/sys/kernel/pid_max` reads `32768`. With 32766 ids in use,
-  `fork` and `clone` fail with `EAGAIN`.
+  `fork` and `clone` fail with `EAGAIN`. QNX has already made the child
+  by then: the core kills and reaps it, so the guest sees no child, but
+  its `SIGCHLD` may still reach the guest (Linux sends none).
 - An unknown id gives `ESRCH` (`ECHILD` for `wait4`).
 
 **Id 1.** Id 1 is QNX's process manager (`procnto`, QNX pid 1), not
@@ -744,8 +746,10 @@ processes the caller may inspect, and QNX refuses access to pid 1.
   own version.
 - The table has no locks: a process killed at any point (even `kill -9`
   in the middle of a `fork`) leaves it usable, and its slot is reclaimed
-  once QNX reports the process gone. A slot is also reclaimed when its
-  QNX pid now names a process with another start time. QNX moves a
+  once QNX reports the process gone. A slot is also reclaimed when a
+  lookup of its QNX pid finds that pid now names a process with another
+  start time (the allocator, passing busy slots, checks only whether
+  their process is gone: a start-time read costs about 1 ms). QNX moves a
   process's start time on `execve`, so the core marks its slot before an
   `execve` and the new image records its new start time: a
   `LINUXEMU_GUEST_PID` that a guest puts in its own environment is
@@ -792,11 +796,18 @@ processes the caller may inspect, and QNX refuses access to pid 1.
   them (rare: a group or session whose leader has gone and that no guest
   has seen).
 - `F_GETLK`'s `l_pid` is the QNX pid, not translated.
+- `SO_PEERCRED`'s pid reads 0 once the peer has exited (Linux keeps the
+  pid it recorded at `connect`); also 0 if the table is full.
 - **Cost.** `getpid` and `gettid` read a per-process copy. Against the
   v0.1.8 core on the Passport: a bare `fork` (a shell subshell) costs
   about 8.5% more (4.62 s against 4.27 s for 1000, mean of 24 interleaved
   pairs; 95% interval +4.8% to +12.2%), a `fork` plus `exec` of
-  `/bin/true` the same, and `run-loader-process-stress` about 3% more.
+  `/bin/true` −0.7% (within noise), and `run-loader-process-stress` about
+  3% more. The plan's budget was 10% over v0.1.8; the bare-fork cost was
+  accepted on 2026-11-30 (mean +8.5%, interval up to +12%) because
+  `fork` plus `exec` and the process stress, the real workloads, are
+  inside it and only an isolated `fork` micro-benchmark straddles 10%
+  (it may be about 2% over).
   `/proc` reads that list or look up other processes cost about 9% more
   (`procfs-bench` 216–225 ms against 198–206 ms). A lookup of another
   process reuses a start time the same thread read less than a second

@@ -3032,6 +3032,46 @@ to the edge; the busy-meter check at 5 s remains the known flaky one.
   24.8 days of uptime); `guest-pid-test` case `clock-wrap` drives a test
   clock across the wrap.
 
+**Final review fixes (same day, core cksum 2969719747).**
+
+- A `fork` that finds the table full no longer yields a child that
+  exits: a fork child that finds no free id now waits for the parent's
+  `guest_pid_forked` and takes the id the parent got, or is killed by
+  the parent, which returns `EAGAIN` (its `SIGCHLD` may still reach the
+  guest). `guest-pid-test` case `fork-full`.
+- The allocator, passing busy slots, now judges them on ESRCH only: no
+  start-time read per passed slot on every claim and thread creation. A
+  key's own lookup still decides a start-time mismatch on a fresh read.
+  `guest-pid-test` case `sweep-no-read`. Both new cases fail on the
+  previous `guest_pid.c` and pass now.
+- Gates on core cksum 2969719747 (`guest-pid-test` cksum 2670294593):
+  `guest-pid-test` 18 of 18; `run-process-smoke`, `run-signal-smoke`,
+  `run-event-smoke`, `run-procfs-smoke` 0 failures; `run-pid-gate.sh`
+  `pid_gate_failures=0` (session A status 143; storm 352 kills of fork
+  children; mid-storm `audit_live_missing=0`; after it
+  `audit_dead_before=9`, `audit_dead_after=0`, `audit_duplicates_after=0`);
+  full regression (`ssh -tt … run-full-regression.sh`) every suite ok,
+  `rootfs_world_restore=ok`, `rootfs_resolver_restore=ok`,
+  `linuxemu_full_regression_failures=0`.
+- htop gate, 6 runs on this core: 3 clean, 1 failing only the known-flaky
+  busy-meter check at 5 s (69.2%), and 2 with the pane still empty at 5 s
+  (9 failures each; every 65 s check passed). The previous core
+  (1223528375, rebuilt from 6ac0341 with the same cksum), interleaved
+  with this one: 1 clean, 1 empty at 5 s; this core 2 clean in the same
+  session. The empty first capture comes from tmux starting htop near
+  the 5 s edge (above), on both cores; this wave only removes
+  start-time reads from htop's path.
+
+**Watch item (final review).** A hidden `/proc/<pid>/as` descriptor
+(`scan_visible`'s per-pid start-time read, `procfs_process_identity`
+outside a `/proc` scope) that is open while another thread forks is
+inherited by the child until its `execve` or exit (the descriptor is
+`O_CLOEXEC`). It is hidden (above the guest's range), so no
+guest-visible descriptor crosses a fork, and it is read-only and closed
+at once in the parent; the same class as the hidden netlink and netif
+sockets. Fork only excludes transient descriptors
+(`guest_fd_transient_exclusive_begin`), not hidden ones.
+
 ## 2026-11-29 — QNX file mmap returns another file's pages after inode reuse (Phase 6 part 1 gate)
 
 Found by the Android gate (`scripts/run-android-gate.sh`), which used to

@@ -1100,9 +1100,23 @@ cksum 506653227, which differs from 1223528375 only by the wrap-safe
 clock and the audit tooling). A reaped child's signal now reads its id.
 A bare `fork` costs +8.5% against v0.1.8 (24 interleaved pairs, 95%
 interval +4.8% to +12.2%: "within 10%" is not shown; was +46%); fork
-plus exec the same, process stress +3%. **Open:** the bare-fork budget
-ruling; bash job control in Term49 is still to be run by the user (the
-SSH pty case passes in `run-terminal-time-smoke`).
+plus exec of `/bin/true` −0.7% (within noise), process stress +3%. The
+bare-fork cost was accepted on 2026-11-30 (Ruling 13: mean +8.5%, 95%
+interval up to +12%; fork plus exec and the process stress are inside
+the 10% budget, only the isolated fork micro-benchmark straddles it;
+`docs/compatibility.md`). Bash job control in Term49 passed, run by the
+user on core cksum 1223528375 on 2026-11-30: `sleep 100 &` gave `[1] 8`,
+`jobs -l` showed 8 Running, `fg`, Ctrl-Z Stopped, `bg`, `jobs -l` 8
+Running, `kill %1`, `jobs` Terminated.
+**Final review fixes** (core cksum 2969719747, 2026-11-30; `FINDINGS.md`,
+final review fixes): a full-table `fork` now gives `EAGAIN` with no
+surviving child; the allocator no longer reads start times. On that
+core: full regression `linuxemu_full_regression_failures=0`;
+`run-pid-gate.sh` `pid_gate_failures=0`; `guest-pid-test` 18 of 18;
+process, signal, event and procfs smokes 0 failures; htop gate 3 of 6
+runs clean, the rest failing only at the 5 s capture (an empty pane
+twice, the flaky busy meter once), as the previous core also did when
+run alongside (65 s checks pass on every run).
 
 **Next:** part 2, process-shared futexes; part 3, guest user and group
 ids (both outlined in the design).
