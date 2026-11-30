@@ -19,6 +19,10 @@
  * is the posix_spawned helper of the "unrelated" case (it finds the
  * table through the inherited LINUXEMU_GUEST_FUTEX_TABLE).
  *
+ *   guest-futex-test --exec-sweep
+ * is the exec'd image of the "exec-sweep" case: it sweeps the slots its
+ * old image (same pid) left and exits 0 if the table is then empty.
+ *
  *   guest-futex-test --audit
  * reads the table LINUXEMU_GUEST_FUTEX_TABLE names (required: it never
  * opens the user's real table) and prints
@@ -34,6 +38,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -596,6 +601,105 @@ static void case_storm(void)
     CHECK(13, shared->long_waits <= STORM_LONG_ALLOWED);
 }
 
+/* A thread of this process waiting on key `object`, word w. */
+struct thread_wait {
+    pthread_t thread;
+    uint64_t object;
+    int w;
+    volatile int32_t rc;
+    volatile int done;
+};
+
+static void *thread_wait_main(void *argument)
+{
+    struct thread_wait *t = argument;
+    struct guest_futex_key key = key_of(t->object);
+    t->rc = guest_futex_table_wait(&key, &shared->word[t->w],
+        shared->word[t->w], ANY, NULL);
+    t->done = 1;
+    return NULL;
+}
+
+/* release-reclaimed (finding 1): exec frees a sleeping sibling's slot
+   (release_process), the exec fails, another process claims the same
+   slot; the sibling's release at its slice end must leave that slot to
+   its new owner, whose wake must still find it. */
+static void case_release_reclaimed(void)
+{
+    struct guest_futex_key k2 = key_of(2);
+    struct thread_wait t;
+    uint32_t start;
+    pid_t other;
+    shared->word[0] = 0;
+    shared->word[1] = 0;
+    guest_futex_table_set_limit(1);   /* everyone uses slot 0 */
+    memset(&t, 0, sizeof(t));
+    t.object = 1;
+    t.w = 0;
+    CHECK(1, pthread_create(&t.thread, NULL, thread_wait_main, &t) == 0);
+    CHECK(2, wait_in_use(1));
+    guest_futex_table_release_process(getpid());
+    CHECK(3, in_use() == 0);
+    other = waiter(2, 1, ANY);
+    CHECK(4, other > 0);
+    CHECK(5, wait_in_use(1));
+    /* the sibling sees its word change at its slice end and releases */
+    shared->word[0] = 1;
+    start = now_ms();
+    while (!t.done) {
+        CHECK(6, (uint32_t)(now_ms() - start) < 3000);
+        napus(5000);
+    }
+    CHECK(7, pthread_join(t.thread, NULL) == 0);
+    CHECK(8, t.rc == 0);
+    CHECK(9, in_use() == 1);           /* the other's slot is still there */
+    shared->word[1] = 1;
+    CHECK(10, guest_futex_table_wake(&k2, 1, ANY, 0) == 1);
+    CHECK(11, reap_within(other, 300) == 0);
+    CHECK(12, in_use() == 0);
+}
+
+/* exec-sweep (finding 4): a process leaves a HELD slot (a claim the exec
+   interrupted) and a WAITING one (a thread that published after
+   release_process), then execs; the new image must free both. */
+static void case_exec_sweep(void)
+{
+    pid_t kid;
+    shared->word[0] = 0;
+    kid = fork_child();
+    if (kid == 0) {
+        char *argv[] = { self_path, "--exec-sweep", NULL };
+        struct thread_wait t;
+        memset(&t, 0, sizeof(t));
+        t.object = 1;
+        t.w = 0;
+        if (guest_futex_table_test_claim() < 0) _exit(20);
+        if (pthread_create(&t.thread, NULL, thread_wait_main, &t) != 0)
+            _exit(21);
+        if (!wait_in_use(2)) _exit(22);
+        execv(self_path, argv);
+        _exit(23);
+    }
+    CHECK(1, kid > 0);
+    CHECK(2, reap(kid) == 0);
+    CHECK(3, in_use() == 0);
+}
+
+static int exec_sweep_image(void)
+{
+    unsigned used = 9, dead = 9;
+    case_name = "exec-sweep-image";
+    alarm(20);
+    guest_futex_table_set_identity(fake_identity);
+    guest_futex_table_exec_sweep();
+    CHECK(1, guest_futex_table_audit(&used, &dead) == 0);
+    if (used != 0)
+        fprintf(stderr, "guest-futex-test: exec-sweep used=%u dead=%u\n",
+            used, dead);
+    CHECK(2, used == 0 && dead == 0);
+    return 0;
+}
+
 struct test_case {
     const char *name;
     void (*run)(void);
@@ -614,6 +718,8 @@ static const struct test_case cases[] = {
     { "full", case_full },
     { "prompt-wake", case_prompt_wake },
     { "storm", case_storm },
+    { "release-reclaimed", case_release_reclaimed },
+    { "exec-sweep", case_exec_sweep },
 };
 
 static int run_case(const struct test_case *test, const char *prefix)
@@ -673,6 +779,8 @@ int main(int argc, char **argv)
         snprintf(self_path, sizeof(self_path), "%s", argv[0]);
     if (argc == 2 && strcmp(argv[1], "--unrelated-peer") == 0)
         return unrelated_peer();
+    if (argc == 2 && strcmp(argv[1], "--exec-sweep") == 0)
+        return exec_sweep_image();
     if (argc == 2 && strcmp(argv[1], "--audit") == 0)
         return audit_table();
     snprintf(default_prefix, sizeof(default_prefix),

@@ -67,11 +67,25 @@ int32_t guest_futex_table_requeue(const struct guest_futex_key *key,
    image and, until a start-time check, to others.  Nothing if this
    process hasn't mapped the table.  If the host execve then fails, the
    old image's waiters have no slot: a wake misses them, and each returns
-   at the first slice end after its word changed (or, if its old slot was
-   claimed again meanwhile, on that slot's wake, freeing it: that
-   slot's waiter then returns as woken, spurious).  Accepted with the
+   at the first slice end after its word changed.  If its old slot was
+   claimed again meanwhile it leaves it to the new owner (the owner token,
+   see the protocol comment); at most a post meant for that owner wakes
+   it instead, and the owner returns at its slice end.  Accepted with the
    other exec-failure residue (decision 5). */
 void guest_futex_table_release_process(pid_t pid);
+
+/* For an exec'd image at start-up, while it is single-threaded: frees
+   the slots the old image (same QNX pid) left behind after
+   release_process ran, a thread killed by the exec mid-claim (HELD by
+   this pid) or one that published after the release (WAITING/WOKEN with
+   this pid as waiter).  Maps the table only if it already exists. */
+void guest_futex_table_exec_sweep(void);
+
+#ifdef GUEST_FUTEX_TESTING
+/* Tests only: claim a slot and leave it HELD by this pid; its index or
+   -1. */
+int guest_futex_table_test_claim(void);
+#endif
 
 /* Tests and audits: slots in use / slots held by dead waiters (or dead
    holders).  Reads only, reclaims nothing.  0 / -errno. */

@@ -893,8 +893,9 @@ this. Gate results: `docs/FINDINGS.md`, 2026-11-30 Phase 6 part 2 gate.
 
 **Robust futex lists.** `set_robust_list` (length 12, else `EINVAL`) and
 `get_robust_list` (the caller's own threads; a thread of another process
-`EPERM`, an unknown tid `ESRCH`) are per thread; a `fork` child keeps the
-forking thread's registration and a new thread starts with none. When a
+`EPERM`, an unknown tid `ESRCH`) are per thread; a new thread and a
+`fork` child start with none (as on Linux, whose fork clears the
+registration; glibc registers again in the child). When a
 thread dies in a way the core sees, the core walks its list as Linux
 does (at most 2048 entries, `list_op_pending` last): a word whose tid
 bits are the dying thread's gets `FUTEX_OWNER_DIED` (keeping
@@ -935,14 +936,20 @@ a plain lock):
   frees the process's shared waiter slots first (QNX keeps the pid across
   `execve`); after a failed exec, a sibling thread that was in a shared
   wait has no slot: a wake misses it, and it returns at the first 1 s
-  slice end after its word changed.
+  slice end after its word changed (if another waiter has taken its old
+  slot meanwhile, it leaves that slot alone). Shared waiter slots the old
+  image's threads left behind after that (a thread that was claiming or
+  publishing one as the exec ran) are freed when the new image starts.
 - When the main thread calls `exit` (not `exit_group`), every thread's
   list is walked, because the core ends the whole process there.
 
 **fork with a tid word.** bionic's and glibc's `fork()` is
 `clone(CLONE_CHILD_SETTID|CLONE_CHILD_CLEARTID|SIGCHLD, 0, 0, 0, ctid)`;
 it was `EINVAL` before this part and is now a fork whose child stores its
-tid at `ctid` and clears and wakes it at exit, as a new thread does.
+tid at `ctid` and registers it as its `clear_child_tid`, which is cleared
+and woken when a non-main thread exits, as on Linux; the process's own
+exit skips it (Linux does too when the last thread of the process
+exits).
 Other flag sets without `CLONE_VM` stay `EINVAL`.
 
 **vfork.** `vfork` and `clone(CLONE_VM|CLONE_VFORK|SIGCHLD)` (musl's

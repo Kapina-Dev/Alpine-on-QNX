@@ -556,8 +556,11 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack,
 
 /* bionic's and glibc's fork: clone(CHILD_SETTID | CHILD_CLEARTID |
    SIGCHLD, 0, 0, 0, ctid).  A fork whose child stores its tid at ctid (r4)
-   and clears it and wakes it at exit, like a new thread's.  A ctid that
-   isn't writable guest memory is skipped, as Linux ignores the fault. */
+   and registers it as its clear_child_tid: cleared and woken when a
+   non-main thread of the child exits, as on Linux; the process's own exit
+   skips it (Linux's mm_release does too for a single-threaded exit).  A
+   ctid that isn't writable guest memory is skipped, as Linux ignores the
+   fault. */
 static int32_t linux_fork_tid(ucontext_t *context)
 {
     uint32_t *child_tid = (uint32_t *)context->uc_mcontext.cpu.gpr[4];

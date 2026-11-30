@@ -3155,8 +3155,10 @@ argument)`. What the gate found on the way:
   &tid)` (glibc's is the same); the core took flags above the signal
   byte only with `CLONE_VM` (a thread) or as the vfork form. **Fixed:**
   that exact flag set is now a fork whose child stores its tid at `ctid`
-  and keeps it as its `clear_child_tid` (`linux_fork_tid`,
-  `src/linux_syscall.c`).
+  and registers it as its `clear_child_tid` (`linux_fork_tid`,
+  `src/linux_syscall.c`): cleared and woken at a non-main thread's exit,
+  as on Linux; the process's own exit skips it, as Linux's `mm_release`
+  does for a single-threaded exit.
 - **Android 6's 32-bit `sigaction()` is the legacy call 67, which the
   core doesn't implement (`ENOSYS`).** So no bionic program installs a
   handler. The brief's `system("/system/bin/sh -c 'exit 4'")` hung: the

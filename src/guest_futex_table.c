@@ -11,8 +11,10 @@
  *            carries state; hash is the slot's key hash.  Kept dense so a
  *            wake scans 8 KiB, not every slot.
  *   slots    SLOTS waiter records: key (8 words), bitset, waiter QNX pid,
- *            the waiter's start time (two words), sem_ready, and a
- *            process-shared sem_t the waiter sleeps on.  Written only
+ *            the waiter's start time (two words), sem_ready, the owner
+ *            token (a nonce from the shared counter, fresh per wait, so
+ *            two threads of one pid differ), and a process-shared sem_t
+ *            the waiter sleeps on.  Written only
  *            while the writer holds the slot (HELD), read as a snapshot.
  * Every change is one __sync CAS or atomic add on one aligned 32-bit word
  * (ARMv7 ldrex/strex).  The semaphore is not a lock: posting it and dying
@@ -41,7 +43,8 @@
  *   claim     FREE -> HELD(me) at the slot the cursor gives (atomic add
  *             on header.next, cyclic over the usable slots); busy slots it
  *             passes are judged and reclaimed if dead (see LIVENESS).
- *   publish   me writes key, hash, bitset, waiter=me, start; initialises
+ *   publish   me writes key, hash, bitset, waiter=me, start, owner=my
+ *             token; initialises
  *             the semaphore once per slot lifetime (sem_ready) or drains
  *             stray posts; HELD(me) -> WAITING(s).
  *   wake      WAITING(s) of a live waiter with the key and a common bitset
@@ -53,9 +56,20 @@
  *   release   the waiter: WAITING/WOKEN(s) -> HELD(me) (woken if it was
  *             WOKEN), clear the waiter field, HELD(me) -> FREE.  If it
  *             finds HELD(R) (a requeuer at work) it waits for R, or, if R
- *             is dead, takes the slot over and counts as woken.
+ *             is dead, takes the slot over and counts as woken.  Only its
+ *             own slot: the owner token in a snapshot must be its own
+ *             before the CAS, and is checked again once HELD(me) (a
+ *             mismatch then: HELD(me) -> the ctl it saw, nothing else
+ *             touched).  Its slot can have become another's when exec
+ *             freed it (release_process) and the exec failed; a slot not
+ *             its own is left alone (a dead requeuer's: recovered) and
+ *             the release counts as not woken.
  *   reclaim   anyone, for a dead waiter's WAITING/WOKEN(s): -> HELD(me),
  *             clear, -> FREE.
+ *   sweep     an exec'd image at start-up (single-threaded), for its own
+ *             pid: every HELD(me) is left by the old image (a thread
+ *             killed by the exec mid-claim or mid-requeue): recovered as
+ *             below; every WAITING/WOKEN(s) whose waiter is me: reclaimed.
  *   recover   anyone, for HELD(X) with X dead: -> HELD(me); if the waiter
  *             field names a live process other than X (X was a requeuer)
  *             -> WOKEN(s') and post (a spurious wake: the key may be half
@@ -146,7 +160,8 @@ struct slot {
     volatile uint32_t start_lo;
     volatile uint32_t start_hi;
     volatile uint32_t sem_ready;
-    uint32_t reserved[3];
+    volatile uint32_t owner;             /* the waiter's token, 0 if FREE */
+    uint32_t reserved[2];
     sem_t sem;
 };
 
@@ -166,6 +181,7 @@ struct snap {
     uint32_t bitset;
     pid_t waiter;
     uint64_t start;
+    uint32_t owner;
 };
 
 static struct table *table;
@@ -191,7 +207,7 @@ void guest_futex_table_set_limit(unsigned slots)
     limit = slots == 0 ? 1 : slots > SLOTS ? SLOTS : slots;
 }
 
-int guest_futex_table_open(void)
+static int open_table(int create)
 {
     char name[256];
     const char *env = getenv("LINUXEMU_GUEST_FUTEX_TABLE");
@@ -208,9 +224,13 @@ int guest_futex_table_open(void)
         snprintf(name, sizeof(name), "/linuxemu-futex-%u-v1",
             (unsigned)getuid());
     }
-    fd = shm_open(name, O_RDWR | O_CREAT, 0600);
+    fd = shm_open(name, O_RDWR | (create ? O_CREAT : 0), 0600);
     if (fd < 0) return -errno;
     if (fstat(fd, &st) != 0) goto fail;
+    if (st.st_size == 0 && !create) {
+        close(fd);
+        return -ENOENT;
+    }
     if (st.st_size == 0 && ftruncate(fd, sizeof(struct table)) != 0)
         goto fail;
     if (st.st_size != 0 && (size_t)st.st_size < sizeof(struct table)) {
@@ -235,6 +255,11 @@ fail:
         close(fd);
         return -error;
     }
+}
+
+int guest_futex_table_open(void)
+{
+    return open_table(1);
 }
 
 static int ctl_state(uint32_t ctl)
@@ -298,6 +323,7 @@ static void read_slot(unsigned i, struct snap *s)
         s->bitset = slot->bitset;
         s->waiter = slot->waiter;
         s->start = (uint64_t)slot->start_hi << 32 | slot->start_lo;
+        s->owner = slot->owner;
         __sync_synchronize();
         again = table->index[i].ctl;
     } while (again != s->ctl);
@@ -365,6 +391,7 @@ static int waiter_alive(pid_t waiter, uint64_t start, pid_t self,
 static void free_held(unsigned i, pid_t self)
 {
     table->slots[i].waiter = 0;
+    table->slots[i].owner = 0;
     table->index[i].hash = 0;
     __sync_synchronize();
     cas(&table->index[i].ctl, held_by(self), 0u);
@@ -482,28 +509,47 @@ static int32_t poll_wait(volatile uint32_t *word, uint32_t expected,
     return result;
 }
 
-/* The waiter gives its slot back: 1 if it had been woken (or its slot
-   recovered from a dead requeuer, a spurious wake), else 0. */
-static int release(unsigned i, pid_t self)
+/* The waiter (token) gives its slot back: 1 if it had been woken (or its
+   slot recovered from a dead requeuer, a spurious wake), else 0.  A slot
+   that is no longer its own (freed by release_process at an exec that
+   then failed, and maybe claimed again) is left to its new owner: 0. */
+static int release(unsigned i, pid_t self, uint32_t token)
 {
     for (;;) {
         uint32_t ctl = table->index[i].ctl;
         int state = ctl_state(ctl);
         if (state == ST_WAITING || state == ST_WOKEN) {
+            struct snap s;
+            read_slot(i, &s);
+            if (s.ctl != ctl) continue;
+            if (s.owner != token) return 0;
             if (cas(&table->index[i].ctl, ctl, held_by(self))) {
+                /* ctl carries a fresh seq per publish, so the snapshot
+                   was this slot's; check again for a seq that wrapped */
+                if (table->slots[i].owner != token) {
+                    cas(&table->index[i].ctl, held_by(self), ctl);
+                    return 0;
+                }
                 free_held(i, self);
                 return state == ST_WOKEN;
             }
         } else if (state == ST_HELD) {
             pid_t holder = ctl_holder(ctl);
-            if (holder != self && !pid_alive(holder, self) &&
-                cas(&table->index[i].ctl, ctl, held_by(self))) {
-                free_held(i, self);
-                return 1;
+            if (holder != self && !pid_alive(holder, self)) {
+                /* a dead holder's fields stay put */
+                if (table->slots[i].owner != token) {
+                    recover(i, ctl, self, 0);
+                    return 0;
+                }
+                if (cas(&table->index[i].ctl, ctl, held_by(self))) {
+                    free_held(i, self);
+                    return 1;
+                }
+                continue;
             }
-            napus(100);                /* a requeuer at work */
+            napus(100);                /* a requeuer, or a new claimer */
         } else {
-            return 1;                  /* not ours any more: never happens */
+            return 0;                  /* freed by release_process */
         }
     }
 }
@@ -518,6 +564,7 @@ int32_t guest_futex_table_wait(const struct guest_futex_key *key,
     uint64_t start;
     pid_t self = getpid();
     int32_t result;
+    uint32_t token;
     unsigned k;
     int i, ended = 0;
 
@@ -532,6 +579,8 @@ int32_t guest_futex_table_wait(const struct guest_futex_key *key,
     slot->waiter = self;
     slot->start_lo = (uint32_t)start;
     slot->start_hi = (uint32_t)(start >> 32);
+    do token = __sync_add_and_fetch(&table->seq, 1u); while (token == 0);
+    slot->owner = token;
     table->index[i].hash = hash_of(words);
     if (slot->sem_ready != SEM_READY) {
         if (sem_init(&slot->sem, 1, 0) != 0) {
@@ -545,7 +594,7 @@ int32_t guest_futex_table_wait(const struct guest_futex_key *key,
     cas(&table->index[i].ctl, held_by(self), make_ctl(ST_WAITING, new_seq()));
     __sync_synchronize();
     if (*word != expected)
-        return release((unsigned)i, self) ? 0 : -EAGAIN;
+        return release((unsigned)i, self, token) ? 0 : -EAGAIN;
 
     if (begin_fn != NULL) begin_fn(&slot->sem);
     for (;;) {
@@ -576,7 +625,7 @@ int32_t guest_futex_table_wait(const struct guest_futex_key *key,
         if (deadline_passed(deadline)) { result = -ETIMEDOUT; break; }
     }
     if (!ended && end_fn != NULL) end_fn();
-    return release((unsigned)i, self) ? 0 : result;
+    return release((unsigned)i, self, token) ? 0 : result;
 }
 
 #ifdef GUEST_FUTEX_TESTING
@@ -726,6 +775,34 @@ void guest_futex_table_release_process(pid_t pid)
         if (s.ctl == ctl && s.waiter == pid) reclaim(i, ctl, self);
     }
 }
+
+void guest_futex_table_exec_sweep(void)
+{
+    pid_t self = getpid();
+    unsigned i;
+    if (open_table(0) != 0) return;    /* no table: nothing left behind */
+    for (i = 0; i < SLOTS; ++i) {
+        uint32_t ctl = table->index[i].ctl;
+        int state = ctl_state(ctl);
+        if (ctl == 0) continue;
+        if (state == ST_HELD) {
+            /* nothing of this image holds a slot yet: the old image's */
+            if (ctl_holder(ctl) == self) recover(i, ctl, self, 0);
+        } else {
+            struct snap s;
+            read_slot(i, &s);
+            if (s.ctl == ctl && s.waiter == self) reclaim(i, ctl, self);
+        }
+    }
+}
+
+#ifdef GUEST_FUTEX_TESTING
+int guest_futex_table_test_claim(void)
+{
+    if (guest_futex_table_open() != 0) return -1;
+    return claim(getpid());
+}
+#endif
 
 int guest_futex_table_audit(unsigned *in_use, unsigned *dead)
 {

@@ -11,12 +11,37 @@
 # and SO_DOMAIN, which the core answers with ENOPROTOOPT
 # (docs/FINDINGS.md, 2026-11-30 Phase 6 part 2 gate).  spawn passes, in
 # about 150 s on the Passport; fork in about 20 s.
+#
+# Watchdog (it runs in run-full-regression.sh): SIGALRM after
+# WATCHDOG_SECONDS kills every child and exits 1, and faulthandler dumps
+# the tracebacks and exits 30 s later if that handler can't run.  A
+# failed check kills the children before exiting, so a hung worker can't
+# hang the atexit join.
+import faulthandler
 import multiprocessing as mp
+import os
+import signal
 import sys
 
 ROUNDS = 1000
 WORKERS = 4
 ITEMS = 1000
+WATCHDOG_SECONDS = {"fork": 300}   # others (spawn) 900
+
+
+def kill_children():
+    for child in mp.active_children():
+        try:
+            child.kill()
+        except Exception:
+            pass
+
+
+def watchdog_fired(signum, frame):
+    print("mp_watchdog=fired", flush=True)
+    faulthandler.dump_traceback(all_threads=True)
+    kill_children()
+    os._exit(1)
 
 
 def add(lock, total):
@@ -35,7 +60,23 @@ def square(x):
 
 
 def main():
-    mp.set_start_method(sys.argv[1] if len(sys.argv) > 1 else "fork")
+    method = sys.argv[1] if len(sys.argv) > 1 else "fork"
+    seconds = WATCHDOG_SECONDS.get(method, 900)
+    signal.signal(signal.SIGALRM, watchdog_fired)
+    signal.alarm(seconds)
+    faulthandler.dump_traceback_later(seconds + 30, exit=True)
+    try:
+        return run(method)
+    except BaseException:
+        kill_children()
+        raise
+    finally:
+        signal.alarm(0)
+        faulthandler.cancel_dump_traceback_later()
+
+
+def run(method):
+    mp.set_start_method(method)
     print(f"mp_start_method={mp.get_start_method()}", flush=True)
 
     lock = mp.Lock()
@@ -64,7 +105,7 @@ def main():
     print("mp_queue=ok", flush=True)
 
     with mp.Pool(WORKERS) as pool:
-        squares = pool.map(square, range(100))
+        squares = pool.map_async(square, range(100)).get(120)
     assert squares == [x * x for x in range(100)], "pool squares"
     print("mp_pool=ok", flush=True)
 

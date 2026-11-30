@@ -159,6 +159,10 @@ int guest_process_pid_initialize(void)
         errno = -error;
         return -1;
     }
+    /* An exec'd image: shared futex slots the old image's threads left
+       (QNX kept the pid) are stale; only now is nothing of ours in a
+       wait.  Costs one failed shm_open when no table exists. */
+    if (carried != 0) guest_futex_table_exec_sweep();
     return 0;
 }
 

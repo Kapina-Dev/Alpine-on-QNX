@@ -20,7 +20,10 @@
  *   16 set_robust_list with length 8 -> EINVAL; get_robust_list(0)
  *      returns the head musl set (an empty list: it points to itself),
  *      length 12; a thread's own head, by 0 and by its tid; a tid in
- *      another process -> EPERM; an unknown tid -> ESRCH
+ *      another process -> EPERM; an unknown tid -> ESRCH; a fork child
+ *      starts with no head (get_robust_list(0): NULL, length 12, as
+ *      Linux clears it at fork) and musl registers again at its first
+ *      process-shared robust lock
  *   17 a thread with a hand-built list (a word owned by the live main
  *      thread, a word it owns with FUTEX_WAITERS, and a list_op_pending
  *      word it owns) ends with SYS_exit: the main thread's word is
@@ -430,6 +433,30 @@ static int check_syscalls(void)
     waitpid(child, &status, 0);
     if (error != EPERM)
         return fail_with(16, "another process's tid is not EPERM", error);
+    /* A fork child has no robust list until it registers one. */
+    child = fork();
+    if (child < 0) return fail(16, "fork");
+    if (child == 0) {
+        void *child_head = &child_head;
+        size_t child_length = 0;
+        alarm(20);
+        if (syscall(SYS_get_robust_list, 0, &child_head, &child_length) != 0)
+            _exit(1);
+        if (child_head != 0 || child_length != 12) _exit(2);
+        if (pthread_mutex_lock(&mutex) != 0) _exit(3);
+        pthread_mutex_unlock(&mutex);
+        if (syscall(SYS_get_robust_list, 0, &child_head, &child_length) != 0)
+            _exit(4);
+        if (child_head == 0 || *(void **)child_head != child_head) _exit(5);
+        _exit(0);
+    }
+    if (waitpid(child, &status, 0) != child) return fail(16, "waitpid");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "futex-robust: fork child head step %d\n",
+            WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+        return fail_with(16, "a fork child's head (not NULL, or no "
+            "re-registration)", EINVAL);
+    }
     child = fork();
     if (child < 0) return fail(16, "fork");
     if (child == 0) _exit(0);

@@ -10,8 +10,9 @@
 # 2. Guest storm: 6 futex-shared storm roles (3 ping-pong pairs, each pair
 #    on one word of a MAP_SHARED file in the rootfs's /tmp; non-private
 #    FUTEX_WAIT/FUTEX_WAKE) run under the core for FUTEX_GATE_SECONDS
-#    (default 20) while this script SIGKILLs one core every 200 ms, round
-#    robin, and restarts it.  Then every role is told to stop and must
+#    (default 20) while this script SIGKILLs one core, round robin, and
+#    restarts it, sleeping 200 ms between kills (about 2 kills a second
+#    with the restart's cost, Ruling E).  Then every role is told to stop and must
 #    exit 0, the pairs must have made FUTEX_GATE_MIN_ROUNDS rounds (default
 #    3000; a core whose wakes don't cross processes manages only one round
 #    per 100 ms wait timeout, about 600 in 20 s), and after a drain wake
