@@ -768,6 +768,13 @@ processes the caller may inspect, and QNX refuses access to pid 1.
   given an id from inside the signal handler, which can't read start
   times. Its slot is reclaimed only once the process is gone, so if QNX
   reuses its pid while the slot lives, the new process inherits its id.
+- **A blocked SIGCHLD read through a signalfd** never arrives (with or
+  without a handler installed); the same on the pre-phase core.
+- **Senders reaped long ago.** A signal still waiting in the QNX kernel
+  when its sender is reaped is translated through a ring of the last 32
+  children the process reaped: if more than 32 are reaped before it is
+  taken, its `si_pid`/`ssi_pid` reads 0. Signals the core queues itself
+  carry their sender's id from the moment they are queued.
 - **Fork children** get their id without a start-time read (one costs
   about 1 ms on a newborn process, most of a bare `fork`'s former
   slowdown). Their slot records a start time at their first `execve`;
@@ -787,11 +794,14 @@ processes the caller may inspect, and QNX refuses access to pid 1.
 - `F_GETLK`'s `l_pid` is the QNX pid, not translated.
 - **Cost.** `getpid` and `gettid` read a per-process copy. Against the
   v0.1.8 core on the Passport: a bare `fork` (a shell subshell) costs
-  about 10% more (4.40 s against 4.01 s for 1000), a `fork` plus `exec`
-  of `/bin/true` the same, and `run-loader-process-stress` about 3% more.
+  about 8.5% more (4.62 s against 4.27 s for 1000, mean of 24 interleaved
+  pairs; 95% interval +4.8% to +12.2%), a `fork` plus `exec` of
+  `/bin/true` the same, and `run-loader-process-stress` about 3% more.
   `/proc` reads that list or look up other processes cost about 9% more
-  (`procfs-bench` 216–225 ms against 198–206 ms); a lookup of another
-  process checks its start time at most once a second per thread.
+  (`procfs-bench` 216–225 ms against 198–206 ms). A lookup of another
+  process reuses a start time the same thread read less than a second
+  before (each thread remembers its last 16), so a scan that touches
+  more than 16 other processes may still read some again.
 
 Verified on the Passport only (QNX 8.0.0, ordinary user).
 

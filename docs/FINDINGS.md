@@ -2953,7 +2953,8 @@ sequence counter before `fork()` and gets the child's id with
 `guest_pid_forked(child, mark)`; the child registers with the same mark.
 A slot made after the mark for the child's pid is the child's (QNX does
 not hand a pid out again before its 19-bit generation wraps); an older
-slot is judged on a fresh read as before. The child's slot keeps start
+slot with a recorded start time is judged on a fresh read as before (one
+with start time 0 on ESRCH alone). The child's slot keeps start
 time 0 (ESRCH liveness, like a native sender's) until its first `execve`
 re-stamps it. Also: an identity read outside any `/proc` scope now uses a
 transient descriptor instead of a hidden copy.
@@ -2986,12 +2987,50 @@ per-thread memory of start times read in the last second, used only as
 the shortcut for a match (a mismatch is still decided on a fresh read;
 sound because QNX does not reuse a pid within a second). htop's reads
 before the first screen dropped to about 20 ms. The htop gate then passed
+(core cksum 506653227, as was the full regression, 0 failures)
 2 of 2 runs with 0 failures (5 s: 14 and 13 rows; meter 70.3% and 71.2%).
 `procfs-bench` (20 children): pre-phase 198.4 and 206.2 ms, the Task 5
 core 223.3 and 227.2 ms, now 215.6 and 224.5 ms.
 In tmux, htop's first screen comes 4–6 s after `new-session` on both
 cores (without tmux about 1.1 s on both), so the 5 s capture stays close
 to the edge; the busy-meter check at 5 s remains the known flaky one.
+
+**Review round (same day).**
+
+- *Bare fork, 24 interleaved pairs* (one session, core cksum 1223528375,
+  1000 × `( : )` each, alternating which core runs first): pre-phase
+  mean 4.27 s, new 4.62 s; per-pair change mean +8.5%, standard
+  deviation 8.8 points, 95% interval +4.8% to +12.2%. So the 8-round
+  +9.7% above was not evidence of "within 10%": the interval reaches past
+  it. Pairs ranged from −10% to +25%.
+- *The pid gate's audit was weaker than it read.* Its first pass called
+  `guest_pid_resolve` on every id, which reclaims a dead subject's slot,
+  so the allocation sweep never met a dead slot (`audit_live_before=0`,
+  `audit_sweep_kept=0`), and it counted keys on two ids but never a live
+  process without one (the failure that matters: a live process's slot
+  freed and its id reissued). The audit now reads slots with
+  `guest_pid_inspect` (no judging, no reclaim); `--live FILE` requires an
+  id for every live storm core; `--expect-dead` requires dead slots
+  before the sweep, which must reclaim every one. And the storm's kills
+  rarely reached a fork child (a `pidin` listing takes about 3 s), so
+  `guest-pid-test --storm-kill` now picks targets from the table: a
+  claimant mid-claim first, else the newest fork child not yet exec'd
+  (a process slot with start time 0), Linuxemu cores only.
+- *Gates on core cksum 1223528375:* `run-pid-gate.sh`
+  `pid_gate_failures=0`: two sessions pass (pid 4, comm sleep, status
+  143); `storm_kill_fork_children=329`, `storm_kill_claiming=0`,
+  `storm_kill_pending=0` (no kill landed inside the claim window itself);
+  mid-storm `audit_live_checked=3 audit_live_gone=1
+  audit_live_missing=0 audit_duplicates_before=0`; after the storm
+  `audit_dead_before=9`, the sweep reclaimed all (`audit_dead_after=0`,
+  `audit_sweep_kept=0`, `audit_duplicates_after=0`); real table absent
+  before and after. Android gate 3 of 3 `android_gate_dynamic=main`,
+  `android_gate_failures=0`. Corpus `apps=11 compatible=10` in one run
+  (Node.js fails at start-up as before).
+- The table's millisecond clock is now `uint32_t`, compared by
+  difference (a signed 32-bit `long` of milliseconds overflowed after
+  24.8 days of uptime); `guest-pid-test` case `clock-wrap` drives a test
+  clock across the wrap.
 
 ## 2026-11-29 — QNX file mmap returns another file's pages after inode reuse (Phase 6 part 1 gate)
 

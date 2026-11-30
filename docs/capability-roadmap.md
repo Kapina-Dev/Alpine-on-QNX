@@ -1089,12 +1089,20 @@ gate): Android gate `android_gate_dynamic=main`,
 `scripts/run-pid-gate.sh` `pid_gate_failures=0` (two sessions, a 60 s
 `kill -9` storm, the real table untouched); corpus 10 of 11, the same
 apps (after making nginx's harness check guest pids from a guest).
-The gate's three failures were fixed on 2026-11-30 (`FINDINGS.md`):
-a reaped child's signal now reads its id, a bare `fork` costs about 10%
-more than in v0.1.8 (was 46%; fork plus exec the same, process stress
-+3%), and the htop gate passes 2 of 2. **Open:** bash job control in
-Term49 is still to be run by the user (the SSH pty case passes in
-`run-terminal-time-smoke`).
+**Gate results after the fixes** (core cksum 1223528375, 2026-11-30;
+`FINDINGS.md`, 2026-11-30 gate fixes): Android gate 3 of 3
+`android_gate_dynamic=main`, `android_gate_failures=0`;
+`scripts/run-pid-gate.sh` `pid_gate_failures=0` (the storm now kills
+fork children in the table: 329 kills; the audit needs and reclaims dead
+slots and checks every live storm core has an id); corpus 10 of 11 in one
+run; full regression 0 failures and the htop gate 2 of 2 (both on core
+cksum 506653227, which differs from 1223528375 only by the wrap-safe
+clock and the audit tooling). A reaped child's signal now reads its id.
+A bare `fork` costs +8.5% against v0.1.8 (24 interleaved pairs, 95%
+interval +4.8% to +12.2%: "within 10%" is not shown; was +46%); fork
+plus exec the same, process stress +3%. **Open:** the bare-fork budget
+ruling; bash job control in Term49 is still to be run by the user (the
+SSH pty case passes in `run-terminal-time-smoke`).
 
 **Next:** part 2, process-shared futexes; part 3, guest user and group
 ids (both outlined in the design).
