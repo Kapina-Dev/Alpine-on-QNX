@@ -1040,8 +1040,9 @@ just achieved where possible:
 - **Process-shared futexes across fork** on `MAP_SHARED` memory. The property
   area and its waits depend on them. If QNX can't support them correctly, the
   Android track is blocked, so find out early.
-- Robust futex lists (`set_robust_list`). Bionic registers them for pthread
-  mutexes.
+- Robust futex lists (`set_robust_list`), for musl and glibc robust
+  mutexes. (Android 6's bionic never calls `set_robust_list`: checked in
+  the disassembly of its `libc.so`, 2026-11-30.)
 - `vfork` and `clone(CLONE_VM|CLONE_VFORK)`, correct enough for bionic's
   `posix_spawn` and `system()`.
 - **Guest credentials.** Zygote calls `setresuid`/`setresgid`/`setgroups` to
@@ -1059,7 +1060,7 @@ just achieved where possible:
   `/proc`, `SCM_CREDENTIALS`/`SO_PEERCRED` and binder sender pids. Binder
   prerequisite B0 in `docs/binder-plan.md`.
 
-### Phase 6 part 1 status: built, gate open (2026-11-29)
+### Phase 6 part 1 status: done (2026-11-30)
 
 Device-wide small pids, on branch `phase6a-device-wide-pids`. Design and
 plan: `docs/superpowers/specs/2026-11-29-phase6-process-depth-design.md`
@@ -1118,8 +1119,70 @@ runs clean, the rest failing only at the 5 s capture (an empty pane
 twice, the flaky busy meter once), as the previous core also did when
 run alongside (65 s checks pass on every run).
 
-**Next:** part 2, process-shared futexes; part 3, guest user and group
-ids (both outlined in the design).
+**Next:** part 2, process-shared futexes (done, below); part 3, guest
+user and group ids (both outlined in the design).
+
+### Phase 6 part 2 status: done (2026-11-30)
+
+Shared futexes, robust lists and vfork, on branch
+`phase6b-shared-futexes`. Design and plan:
+`docs/superpowers/specs/2026-11-30-phase6b-shared-futexes-design.md` and
+`docs/superpowers/plans/2026-11-30-phase6b-shared-futexes.md`.
+
+**What landed.**
+
+- Futex calls without `FUTEX_PRIVATE_FLAG` on `MAP_SHARED` memory (files,
+  `/dev/shmem` objects, shared anonymous memory across `fork`) meet across
+  Linuxemu processes, keyed as Linux keys them, through one lock-free
+  waiter table per user (`/dev/shmem/linuxemu-futex-<uid>-v1`, 1024
+  slots, `LINUXEMU_GUEST_FUTEX_TABLE` to override). The private-flag
+  path is unchanged. Wait, wake, the bitset forms, requeue, timeouts and
+  `EINTR`; dead waiters never absorb a wake; a waker killed mid-wake
+  delays its waiter by at most 1 s.
+- `set_robust_list`/`get_robust_list`, and Linux's dead-owner walk on
+  thread exit, `exit_group`, `execve`, guest faults and the self-sent
+  fatal signals the core sees (`raise`, `abort`). Android 6's bionic
+  never calls `set_robust_list` (the roadmap's earlier "bionic registers
+  them" was wrong): robust lists serve musl and glibc programs.
+- `vfork` and `clone(CLONE_VM|CLONE_VFORK|SIGCHLD)` return in the parent
+  only after the child's exec or exit; handlers that run meanwhile resume
+  the wait; a fork by the vfork child doesn't extend it (BusyBox
+  `timeout`, found by the corpus's nginx stage). The child is still a
+  copy.
+- bionic's and glibc's `fork()` (`clone(CHILD_SETTID|CHILD_CLEARTID|
+  SIGCHLD)`), `EINVAL` before, is a fork (found by the Android gate).
+
+**Gate results** (core cksum 2375650180; `FINDINGS.md`, 2026-11-30
+Phase 6 part 2 gate): Android gate 3 of 3 `android_gate_dynamic=main`,
+`android_futex=ok`, `android_gate_failures=0` (a bionic program shares a
+futex word in a `MAP_SHARED` file with a fork child and runs `system()`;
+the pre-phase core fails it at `fork`); `scripts/run-futex-gate.sh`
+`futex_gate_failures=0` (the native table storm, then 6 guest ping-pong
+processes under `kill -9` for 20 s leaving 0 slots in use and 0 dead, the
+real table untouched; the pre-phase core makes too few rounds); Python
+`multiprocessing` `Lock`, `Queue` and `Pool(4)` pass with the `fork` and
+`spawn` start methods on `/dev/shm` disk-file mappings (the pre-phase
+core hangs in the lock workers); full regression
+`linuxemu_full_regression_failures=0`; corpus 10 of 11, the same apps
+(9 of 11 before the vfork fix: BusyBox `timeout` held nginx's stage).
+Speed against the
+pre-phase core: the private futex and thread suites within noise
+(medians 0.66 against 0.71 s, 0.68 against 0.80 s), fork plus exec
++3.7%, a bare fork −3.7%, process stress +0.2% (medians).
+
+**Known gaps** (`docs/compatibility.md`): a robust lock stays held after
+`kill -9` or an outside default-fatal signal, and after some self-signal
+deaths the core doesn't see (`tgkill` to a sibling, a process-directed
+`kill` the caller blocks, unblocking by `sigreturn`, `sigsuspend` or
+`ppoll`); a failed host `execve` leaves locks marked `FUTEX_OWNER_DIED`
+and the process's shared waiter slots released; the `vfork` child is a
+copy and a handler during the wait runs before the child execs (Linux
+runs it after). Found and not fixed: `pause(2)` and the legacy
+`sigaction` (67) are `ENOSYS` (the latter blocks every bionic signal
+handler), `SO_PROTOCOL`/`SO_DOMAIN` give `ENOPROTOOPT` (Python's default
+`forkserver`), `LINUXEMU_VERBOSE` does not cross a guest `execve`.
+
+**Next:** part 3, guest user and group ids.
 
 ## Phase 7: filesystem and networking depth
 

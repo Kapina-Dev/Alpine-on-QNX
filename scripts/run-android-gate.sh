@@ -5,7 +5,12 @@
 # directory as the guest root:
 #   /data/android-syscall  static, stripped, Thumb, own entry point;
 #   /data/android-gate     dynamic: Android 6.0's /system/bin/linker loads
-#                          libc, libm, libutils and their 7 dependencies.
+#                          libc, libm, libutils and their 7 dependencies;
+#   /data/android-futex    dynamic (Phase 6 part 2): a futex word in a
+#                          MAP_SHARED file shared with a fork child, waited
+#                          on and woken without the private flag (bionic's
+#                          __futex_wait), then bionic's system() through
+#                          /system/bin/sh (exit 4).
 # Checks: no file refused (undecodable-code), no "CANNOT LINK EXECUTABLE",
 # each file's patch sites as the laptop counted them (expected-sites.txt;
 # the largest patch-sites line per file: the linker also maps small
@@ -173,6 +178,25 @@ else
         sed 's/.*syscall=\(0x[0-9a-f]*\).*/\1/')
     echo "dynamic stop=unexpected (exit $status, last call $last_call)"
     echo "android_gate_dynamic=failed"
+    failures=$((failures + 1))
+fi
+
+echo "=== dynamic bionic program: shared futex across fork, system() ==="
+run futex /data/android-futex
+status=$(cat "$work/futex.status")
+check_common futex
+# (not system/bin/sh: LINUXEMU_VERBOSE doesn't cross the guest execve, so
+# sh's patch-sites lines never print; its exit status 4 shows it ran)
+check_sites futex data/android-futex
+echo "futex exit=$status expected=0"
+if [ "$status" -eq 0 ] && grep -qx "android_futex=ok" "$work/futex.out"; then
+    echo "android_futex=ok"
+else
+    echo "--- futex stdout"
+    cat "$work/futex.out"
+    echo "--- futex stderr (last 20 lines)"
+    tail -20 "$work/futex.err"
+    echo "android_futex=failed"
     failures=$((failures + 1))
 fi
 

@@ -226,6 +226,8 @@
 #define LINUX_WCONTINUED 0x00000008u
 #define LINUX_CLONE_VM 0x00000100u
 #define LINUX_CLONE_VFORK 0x00004000u
+#define LINUX_CLONE_CHILD_CLEARTID 0x00200000u
+#define LINUX_CLONE_CHILD_SETTID 0x01000000u
 #define LINUX_SIGCHLD 17u
 
 struct linux_flock64 {
@@ -454,6 +456,10 @@ static int linux_vfork_wait(ucontext_t *context, int read_fd, int32_t id,
     }
 }
 
+/* In a vfork child until it execs: the write end its parent waits on
+   (close-on-exec), else -1. */
+static int vfork_notify_fd = -1;
+
 static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack,
     int vfork_wait)
 {
@@ -530,6 +536,12 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack,
     if (process == 0) {
         while (vfork_record_count > 0)   /* the parent's waits are not ours */
             vfork_record_drop(&vfork_records[0]);
+        /* A vfork child's own fork: the parent's wait ends at that child's
+           exec or exit, as on Linux, so its write end is not passed on
+           (BusyBox timeout's vfork child forks a long-lived watcher and
+           exits). */
+        if (vfork_notify_fd >= 0) close(vfork_notify_fd);
+        vfork_notify_fd = wait_pipe[1];
         if (wait_pipe[0] >= 0) close(wait_pipe[0]);
         guest_thread_after_fork();
         linux_diag_after_fork();
@@ -540,6 +552,23 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack,
             context->uc_mcontext.cpu.gpr[13] = child_stack;
     }
     return 0;
+}
+
+/* bionic's and glibc's fork: clone(CHILD_SETTID | CHILD_CLEARTID |
+   SIGCHLD, 0, 0, 0, ctid).  A fork whose child stores its tid at ctid (r4)
+   and clears it and wakes it at exit, like a new thread's.  A ctid that
+   isn't writable guest memory is skipped, as Linux ignores the fault. */
+static int32_t linux_fork_tid(ucontext_t *context)
+{
+    uint32_t *child_tid = (uint32_t *)context->uc_mcontext.cpu.gpr[4];
+    int32_t result = linux_fork_process(context, 0, 0);
+    if (result == 0 && child_tid != 0 &&
+            guest_memory_range_writable((uintptr_t)child_tid,
+            sizeof(*child_tid), 0) == 1) {
+        *child_tid = (uint32_t)guest_thread_tid();
+        guest_thread_set_tid_address(child_tid);
+    }
+    return result;
 }
 
 int32_t linux_writev_compat(int descriptor, const struct iovec *vectors,
@@ -2750,6 +2779,10 @@ void linux_syscall_dispatch(ucontext_t *context)
             result = -EINVAL;
         else if ((context->uc_mcontext.cpu.gpr[0] & ~0xffu) == 0)
             result = linux_fork_process(context, 0, 0);
+        else if (context->uc_mcontext.cpu.gpr[0] ==
+                (LINUX_CLONE_CHILD_SETTID | LINUX_CLONE_CHILD_CLEARTID |
+                LINUX_SIGCHLD))
+            result = linux_fork_tid(context);
         else if (context->uc_mcontext.cpu.gpr[0] ==
                 (LINUX_CLONE_VM | LINUX_CLONE_VFORK | LINUX_SIGCHLD)) {
             result = linux_fork_process(context,

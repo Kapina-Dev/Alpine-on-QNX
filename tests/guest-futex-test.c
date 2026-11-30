@@ -19,6 +19,13 @@
  * is the posix_spawned helper of the "unrelated" case (it finds the
  * table through the inherited LINUXEMU_GUEST_FUTEX_TABLE).
  *
+ *   guest-futex-test --audit
+ * reads the table LINUXEMU_GUEST_FUTEX_TABLE names (required: it never
+ * opens the user's real table) and prints
+ * "guest_futex_audit used=U dead=D"; exit 0 when both are 0, 1 when not,
+ * 2 when it can't read the table (scripts/run-futex-gate.sh).  Liveness
+ * is kill(pid, 0) only.
+ *
  * Built with -DGUEST_FUTEX_TESTING (scripts/build-native-probes.sh), so
  * the table honours GUEST_FUTEX_TEST_DIE_AFTER_MARK=1 ("waker-dies").
  */
@@ -637,6 +644,24 @@ static int run_case(const struct test_case *test, const char *prefix)
     return status;
 }
 
+static int audit_table(void)
+{
+    unsigned used = 0, dead = 0;
+    const char *name = getenv("LINUXEMU_GUEST_FUTEX_TABLE");
+    if (name == NULL || name[0] != '/') {
+        fprintf(stderr, "guest-futex-test: --audit needs "
+            "LINUXEMU_GUEST_FUTEX_TABLE\n");
+        return 2;
+    }
+    if (guest_futex_table_open() != 0 ||
+        guest_futex_table_audit(&used, &dead) != 0) {
+        fprintf(stderr, "guest-futex-test: can't read %s\n", name);
+        return 2;
+    }
+    printf("guest_futex_audit used=%u dead=%u\n", used, dead);
+    return used == 0 && dead == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     char default_prefix[64];
@@ -648,6 +673,8 @@ int main(int argc, char **argv)
         snprintf(self_path, sizeof(self_path), "%s", argv[0]);
     if (argc == 2 && strcmp(argv[1], "--unrelated-peer") == 0)
         return unrelated_peer();
+    if (argc == 2 && strcmp(argv[1], "--audit") == 0)
+        return audit_table();
     snprintf(default_prefix, sizeof(default_prefix),
         "/linuxemu-futex-test-unit-%d", (int)getpid());
     if (argc >= 3 && strcmp(argv[1], "--prefix") == 0) {

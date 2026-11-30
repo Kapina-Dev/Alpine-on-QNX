@@ -3109,3 +3109,194 @@ reproduced at will.
   tarball changes, next to the old tree. **Not fixed:** reading the file
   with `pread` in the decoder (as the loader already does for code) would
   remove this case; left for a follow-up.
+
+## 2026-11-30 — Phase 6 part 2 gate: shared futexes, robust lists, vfork (Passport, devuser)
+
+Branch `phase6b-shared-futexes` at 895a80d plus Task 5: the gate and two
+core fixes it forced (bionic's `fork`, and a vfork child's own fork, both
+below). Final dev core cksum `2375650180` (404939 bytes); the Android,
+futex and Python results below were first taken on `2779287599` (the
+`fork` fix only) and the gates rerun on the final core. The pre-phase
+core is `build/linuxemu-pre-phase6b` (cksum `2969719747`, local master
+a604404's core). Battery 85% to 46%, not charging. The user's real futex
+table (`/dev/shmem/linuxemu-futex-<uid>-v1`) was absent
+before and after every run: each harness names its own.
+
+**Android gate** (`scripts/run-android-gate.sh`; tarball built on the
+laptop by `scripts/build-android-gate.sh`, which now also builds
+`/data/android-futex` and copies Android's `/system/bin/sh`): 3 of 3 on
+2779287599 and 3 of 3 on the final core, each
+
+```text
+static exit=0 expected=0
+static sites data/android-syscall reported=3 expected=3
+dynamic sites system/bin/linker reported=60 expected=60
+dynamic sites system/lib/libc.so reported=232 expected=232
+dynamic patch-sites total=292
+android_gate_dynamic=main
+=== dynamic bionic program: shared futex across fork, system() ===
+futex refused=no expected=no
+futex sites data/android-futex reported=0 expected=0
+futex exit=0 expected=0
+android_futex=ok
+android_gate_failures=0
+```
+
+`android-futex` (bionic, through Android 6's linker) maps a file
+`MAP_SHARED`, forks; the child waits with `syscall(__NR_futex, w,
+FUTEX_WAIT, 0, NULL)` (no private flag, as bionic's `__futex_wait`); the
+parent stores 1 and `FUTEX_WAKE` must report 1 woken; then
+`system("exit 4")` must give 4. On the pre-phase core it fails at
+`fork`: `android-futex: check 11 failed: fork (errno 22 Invalid
+argument)`. What the gate found on the way:
+
+- **bionic's `fork()` was `EINVAL`** (both cores). Android 6's `fork()`
+  is `clone(CLONE_CHILD_SETTID|CLONE_CHILD_CLEARTID|SIGCHLD, 0, 0, 0,
+  &tid)` (glibc's is the same); the core took flags above the signal
+  byte only with `CLONE_VM` (a thread) or as the vfork form. **Fixed:**
+  that exact flag set is now a fork whose child stores its tid at `ctid`
+  and keeps it as its `clear_child_tid` (`linux_fork_tid`,
+  `src/linux_syscall.c`).
+- **Android 6's 32-bit `sigaction()` is the legacy call 67, which the
+  core doesn't implement (`ENOSYS`).** So no bionic program installs a
+  handler. The brief's `system("/system/bin/sh -c 'exit 4'")` hung: the
+  outer `sh` forks, blocks SIGCHLD and waits in `rt_sigsuspend` for a
+  SIGCHLD whose handler was never installed (a bionic test program doing
+  the same — SIGCHLD handler, fork, `sigsuspend` — hangs on both cores;
+  the same program built with musl returns at once). The gate therefore
+  runs `system("exit 4")` (bionic runs `/system/bin/sh -c 'exit 4'`,
+  which needs no fork). **Not fixed**: an Android-track item.
+  The diagnostics also list `madvise` `ENOSYS` and `prctl(PR_SET_VMA)`
+  `EINVAL` from bionic's allocator, harmless here.
+- `LINUXEMU_VERBOSE` does not cross a guest `execve`, so the exec'd
+  `sh`'s patch-sites lines never print; the gate checks only
+  `android-futex`'s sites, and the exit status 4 shows `sh` ran.
+
+**Futex gate** (`scripts/run-futex-gate.sh`, new, also in the full
+regression; it always names its own table):
+
+```text
+real table before: absent
+=== native storm ===
+guest_futex_test.storm_kills=112 waits=4258 long_waits=0
+guest_futex_test.storm=ok
+guest-futex-test storm exit=0 expected=0
+=== guest storm (20s, 6 roles) ===
+storm: kill -9 sent=40
+futex_storm role=0 rounds=559 timeouts=4
+futex_storm role=1 rounds=437 timeouts=0
+futex_storm role=2 rounds=175 timeouts=13
+futex_storm role=3 rounds=63 timeouts=0
+futex_storm role=4 rounds=844 timeouts=29
+futex_storm role=5 rounds=747 timeouts=0
+futex_storm_drain rounds=38131 woken=0
+guest_futex_audit used=0 dead=0 (after 0 retries)
+storm: rounds=38131 expected>=3000
+=== real table ===
+real table after: absent
+futex_gate_failures=0
+```
+
+Six `futex-shared storm` roles (3 ping-pong pairs, one word each in a
+`MAP_SHARED` file in the rootfs's `/tmp`) run under the core while the
+script `kill -9`s one every 200 ms (round robin) and restarts it; then all
+stop, a drain wake scans each word, and `guest-futex-test --audit` must
+read 0 slots in use and 0 dead. The script sleeps 200 ms between kills,
+but each kill, reap and restart costs about 300 ms more under the storm's
+load (it was 14 kills in 20 s before the roles slept 1 ms per round), so
+the pace is about 2 kills a second. The per-role lines are the survivors'
+counts since their last restart. On the pre-phase core the table is never
+used (audit 0/0), but wakes don't cross processes, every wait runs to its
+100 ms timeout, and the pairs make `rounds=1206` (`futex_gate_failures=1`,
+"too few rounds"). An earlier run on the Task 4 core (cksum 1581142443,
+before the roles slept) gave the same verdicts: 26960 rounds, 14 kills,
+audit 0/0.
+
+**Python `multiprocessing`** (`guest-tests/python-multiprocessing.py`, in
+`scripts/run-python-smoke.sh`): a `Lock` shared by 4 processes adding to
+a `Value` 1,000 times each (4000), a `Queue` of 1,000 items from two
+producers, `Pool(4).map` of 100 squares. With the `fork` start method
+`mp=ok` in 21.6 s; with `spawn` `mp=ok` in 151 s. The pre-phase core
+hangs: `AssertionError: lock worker exit None` (the workers were still
+blocked after `join(60)`). The `/dev/shm` question of the design: musl's
+`sem_open` files in a rootfs disk directory, mapped `MAP_SHARED`, work;
+no QNX file-mapping fault showed. Three things stood in the way first,
+none in this part's code:
+
+- The rootfs has no `/dev/shm`, so `sem_open` gave `ENOENT`
+  (`FileNotFoundError` from `SemLock`). The smoke makes the directory for
+  its run (mode 1777) and removes it.
+- Python started by a host path (`linuxemu ROOT/usr/bin/python3`) has
+  that host path as `sys.executable`
+  (`b'//test-rootfs/usr/bin/python3'` in a probe), so the resource
+  tracker's exec fails (it exits 255; `BrokenPipeError` in the parent).
+  The smoke starts it with `--linuxemu-exec ROOT / ROOT/usr/bin/python3
+  /usr/bin/python3`.
+- Python 3.14's default start method, `forkserver`, fails at
+  `socket.socket(fileno=...)`: `OSError: [Errno 92] Protocol not
+  available`. A probe: `getsockopt(SO_TYPE)` gives 1, `SO_PROTOCOL` and
+  `SO_DOMAIN` give `ENOPROTOOPT`. **Not fixed.** The test sets `fork`.
+
+**vfork: a child's own fork held the parent's wait (Task 4 bug, found by
+the corpus).** On core 2779287599 the corpus scored nginx `basic=fail`,
+`idle client not closed within 2-6s (took 10s)`, 3 of 3 runs. The stage
+runs `timeout 10 nc …`: BusyBox `timeout 10 sleep 1` took 10.4 s and
+ended `Terminated` (the pre-phase core: 1.3 s, status 0). BusyBox's
+`timeout` vforks a child that forks a watcher (which daemonizes and
+lives until the timeout) and exits; the watcher inherited the vfork
+wait pipe's write end, so the parent's `vfork` returned only when the
+watcher ended. Linux ends the wait at the vfork child's own exec or
+exit. **Fixed** (`vfork_notify_fd`, `src/linux_syscall.c`): a fork's
+child closes the write end its parent inherited as a vfork child.
+New `vfork-wait` check 19 (the vfork child forks a 2 s grandchild and
+`_exit`s: the parent must return within 1 s) fails on 2779287599
+(`returned after 2012 ms`) and passes on 2375650180 (full fixture 3 of
+3); the pre-phase core passes it (it never waits). After the fix
+`timeout 10 sleep 1` takes 1.28 s with status 0 and nginx passes
+every stage.
+
+**Full regression** (`ssh -tt … run-full-regression.sh`) on the final
+core 2375650180: every suite `ok`, including the new `run-futex-gate`
+(`storm: kill -9 sent=37`, `rounds=36916`, `guest_futex_audit used=0
+dead=0`, real table absent before and after), `run-process-smoke`
+(`vfork-wait: all checks passed`, check 19 included) and
+`run-python-smoke` (`mp_start_method=fork`, `mp=ok`);
+`rootfs_world_restore=ok`, `rootfs_resolver_restore=ok`,
+`rootfs_package_count=16`, `linuxemu_full_regression_failures=0`. On
+2779287599 it had also passed (futex gate 41 kills, 38349 rounds, audit
+0/0), after a first run that failed only `run-terminal-time-smoke`'s
+bash-job-control check: it needs `guest-tests/fixtures/pty-drive-armhf`
+executable, and on the device that file had lost its execute bit in a
+sync earlier in the day (git stores the fixtures as mode 644). Restored
+with `chmod 755`.
+
+**Corpus** (`sh scripts/run-corpus.sh`, final core): `corpus apps=11
+compatible=10`, the same apps as before: Node.js fails at start-up as
+before (`fatal signal=0x0000000b … address=0x00000000`). On 2779287599 it
+was 9 of 11 (nginx, the vfork bug above).
+
+**Speed** against the pre-phase core (new core 2779287599), cores
+alternated, 5 rounds
+(`build/guest-tests/*` directly; `test-rootfs` BusyBox `sh` loops):
+
+| Measure | pre-phase6b | new | change (medians) |
+|---|---|---|---|
+| 20 × `futex-contention-stress` | 0.84, 0.64, 0.71, 0.65, 0.73 s | 0.71, 0.66, 0.65, 0.69, 0.66 s | −7% |
+| `thread-lifecycle-stress` | 0.68, 0.80, 0.68, 1.03, 0.81 s | 0.81, 0.80, 0.67, 0.67, 0.68 s | −15% |
+| 200 × fork + exec `/bin/true` | 12.95, 13.21, 13.05, 13.41, 13.09 s | 13.59, 13.26, 13.48, 13.58, 16.66 s | +3.7% |
+| 1000 × bare fork `( : )` | 4.41, 4.37, 4.13, 4.31, 4.06 s | 4.07, 4.29, 4.04, 4.15, 4.36 s | −3.7% |
+| `run-loader-process-stress` (3 rounds) | 10.33, 10.62, 10.58 s | 10.85, 10.60, 10.49 s | +0.2% |
+
+The private futex path and the thread suites are within 5% (the
+differences are noise at this resolution: QNX's clock has 1 ms ticks and
+a 20-run futex sample takes 0.7 s); fork, exec and process stress within
+10% (fork plus exec by mean +7.4%, the one 16.66 s round included).
+
+On the final core (a vfork child's fork now closes one descriptor),
+3 more alternated rounds; the first round of both cores ran while the
+device was still busy (pre-phase 31.28 s and 6.11 s, new 21.91 s and
+4.11 s) and is left out: fork plus exec 13.11, 12.87 s against 13.71,
+13.25 s (+3.8%), bare fork 4.17, 4.08 s against 4.19, 4.20 s (+1.6%),
+futex-contention and thread-lifecycle the same to 0.01 s.
+
+**Not run:** `scripts/run-iopkt-stress.sh` (excluded by the constraints).

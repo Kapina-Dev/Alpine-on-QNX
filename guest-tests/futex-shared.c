@@ -42,6 +42,19 @@
  * Usage: futex-shared             all checks, stopping at the first failure
  *        futex-shared check N     check N alone
  * (and the role the fixture re-execs itself with for check 13).
+ *
+ * Storm roles for scripts/run-futex-gate.sh (not checks):
+ *        futex-shared storm FILE N
+ *   maps FILE (4096 bytes, created if missing) MAP_SHARED; role N plays
+ *   side N % 2 of pair N / 2 on word N / 2: while the word's parity is its
+ *   side it increments the word, wakes INT_MAX and sleeps 1 ms (so the
+ *   gate's killer keeps its pace on four CPUs), else it waits on the
+ *   value with a 100 ms timeout.  It stops when FILE.stop exists and
+ *   prints "futex_storm role=N rounds=R timeouts=T".  Exit 30: the map;
+ *   31: a wait or wake error; 130: its 120 s watchdog.
+ *        futex-shared storm-drain FILE PAIRS
+ *   wakes INT_MAX on each pair's word (a scan that reclaims the slots of
+ *   killed waiters) and prints "futex_storm_drain rounds=SUM woken=W".
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -798,6 +811,73 @@ static int (*const checks[])(void) = {
 #define FIRST_CHECK 10
 #define CHECK_COUNT ((int)(sizeof(checks) / sizeof(checks[0])))
 
+/* The storm roles (see the top). */
+static volatile uint32_t *storm_map(const char *path)
+{
+    void *page;
+    int fd = open(path, O_RDWR | O_CREAT, 0600);
+    if (fd < 0) return NULL;
+    if (ftruncate(fd, 4096) != 0) { close(fd); return NULL; }
+    page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    return page == MAP_FAILED ? NULL : page;
+}
+
+static int storm_role(const char *path, int role)
+{
+    char stop[PATH_MAX];
+    volatile uint32_t *word = storm_map(path);
+    uint32_t side = (uint32_t)role & 1u, rounds = 0, timeouts = 0, n = 0;
+    current_check = 30;
+    alarm(120);
+    if (word == NULL || role < 0 || role >= 64) {
+        fprintf(stderr, "futex-shared: storm role %d: map (errno %d %s)\n",
+            role, errno, strerror(errno));
+        return 30;
+    }
+    word += role / 2;
+    snprintf(stop, sizeof(stop), "%s.stop", path);
+    for (;;) {
+        uint32_t value = *word;
+        if ((value & 1u) == side) {
+            if (__sync_bool_compare_and_swap(word, value, value + 1u)) {
+                ++rounds;
+                if (futex(word, FUTEX_WAKE, INT_MAX, NULL, NULL, 0) < 0)
+                    return fail(31, "storm wake");
+                sleep_ms(1);    /* leave the killer some CPU */
+            }
+        } else {
+            struct futex_timeout timeout = relative(100);
+            if (futex(word, FUTEX_WAIT, value, &timeout, NULL, 0) != 0) {
+                if (errno == ETIMEDOUT) ++timeouts;
+                else if (errno != EAGAIN && errno != EINTR)
+                    return fail(31, "storm wait");
+            }
+        }
+        if ((++n & 63u) == 0 && access(stop, F_OK) == 0) break;
+    }
+    printf("futex_storm role=%d rounds=%u timeouts=%u\n", role, rounds,
+        timeouts);
+    return 0;
+}
+
+static int storm_drain(const char *path, int pairs)
+{
+    volatile uint32_t *word = storm_map(path);
+    unsigned long sum = 0;
+    long woken = 0, w;
+    int i;
+    if (word == NULL || pairs < 1 || pairs > 32) return fail(32, "drain map");
+    for (i = 0; i < pairs; ++i) {
+        sum += word[i];
+        w = futex(&word[i], FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+        if (w < 0) return fail(32, "drain wake");
+        woken += w;
+    }
+    printf("futex_storm_drain rounds=%lu woken=%ld\n", sum, woken);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int first = FIRST_CHECK, last = FIRST_CHECK + CHECK_COUNT - 1, n;
@@ -805,6 +885,10 @@ int main(int argc, char **argv)
     signal(SIGALRM, timed_out);
     if (argc == 4 && strcmp(argv[1], "peer13") == 0)
         return peer_13(argv[2], argv[3]);
+    if (argc == 4 && strcmp(argv[1], "storm") == 0)
+        return storm_role(argv[2], atoi(argv[3]));
+    if (argc == 4 && strcmp(argv[1], "storm-drain") == 0)
+        return storm_drain(argv[2], atoi(argv[3]));
     if (argc == 3 && strcmp(argv[1], "check") == 0) {
         first = last = atoi(argv[2]);
         if (first < FIRST_CHECK || first >= FIRST_CHECK + CHECK_COUNT) {

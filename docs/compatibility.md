@@ -816,6 +816,165 @@ processes the caller may inspect, and QNX refuses access to pid 1.
 
 Verified on the Passport only (QNX 8.0.0, ordinary user).
 
+## Shared futexes, robust lists and vfork (Phase 6 part 2)
+
+Futex waits and wakes work between processes that share memory, as on
+Linux. musl's process-shared mutexes, condition variables and semaphores
+(`pthread_*attr_setpshared`, `sem_init(pshared=1)`, `sem_open`), Python
+`multiprocessing` locks and queues, and Android's bionic (its property
+area waits use non-private futex calls on a shared file mapping) rely on
+this. Gate results: `docs/FINDINGS.md`, 2026-11-30 Phase 6 part 2 gate.
+
+**Which futex calls are shared.** The same rules as Linux:
+
+- A call **with** `FUTEX_PRIVATE_FLAG` is keyed by process and address,
+  whatever the memory: the per-process waiter list, unchanged and with no
+  extra cost. A private-flag waiter on a shared word is not woken by
+  another process's wake without the flag (as on Linux).
+- A call **without** the flag on memory that isn't shared (private
+  anonymous memory, `MAP_PRIVATE` files, the stack, the program's own
+  segments) uses the same per-process list.
+- A call without the flag on a `MAP_SHARED` file mapping (a file in the
+  rootfs, or a QNX `/dev/shmem` object) is keyed by the file: device,
+  inode and the word's file offset. Two processes that map the file at
+  different addresses, or from different offsets, meet.
+- A call without the flag on `MAP_SHARED|MAP_ANONYMOUS` memory is keyed
+  by the mapping: the process that created it (QNX pid and start time),
+  a serial and the offset in it. `fork` children share the key.
+- `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAIT_BITSET`, `FUTEX_WAKE_BITSET`,
+  `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`, timeouts and `FUTEX_CLOCK_REALTIME`
+  work across processes. A requeue between a private-routed and a
+  shared-routed word gives `EINVAL`. Priority-inheritance operations and
+  `FUTEX_WAKE_OP` stay `ENOSYS`.
+- A thread's exit wake of its `clear_child_tid` word is a shared-form
+  wake, so a waiter in another process sees it when the word is shared.
+- `FUTEX_WAKE` counts only live waiters: a waiter whose process has died
+  is never counted and never absorbs a wake. Signals interrupt a shared
+  wait as they interrupt a private one (`EINTR`, the same restart rules).
+- Futexes are not shared with native QNX programs.
+
+**The table.**
+
+- Shared waiters are kept in one lock-free table per user, the
+  shared-memory object `/dev/shmem/linuxemu-futex-<uid>-v1` (mode 0600,
+  1024 waiter slots, 81984 bytes), created and mapped by the first
+  Linuxemu process that makes a shared futex call. It lives in RAM.
+- `LINUXEMU_GUEST_FUTEX_TABLE=/name` chooses another object. Like
+  `LINUXEMU_GUEST_PID_TABLE` it is hidden from guests and carried across
+  every guest `execve`; the test harnesses use it so that no test touches
+  the real table. Processes under different tables don't meet.
+- `v1` is the layout version: a Linuxemu with another layout uses another
+  object, so its shared futexes don't meet this version's.
+- Every change is a single compare-and-swap, so a process killed at any
+  point, `kill -9` included, leaves the table usable; a dead waiter's slot
+  is reclaimed by the next wake of its word (or by the next waiter that
+  passes it). A waker killed between marking a waiter and posting its
+  semaphore delays that waiter by at most 1 s: shared waits sleep in
+  slices of at most 1 s and return when they find themselves marked, or
+  their word changed (a spurious-looking return Linux also allows).
+- With all 1024 slots in use, a further waiter polls its word every
+  1 ms instead of sleeping (correct, slower) and records the diagnostic
+  `futex_table_full`; wakes don't count it.
+- Guest `/dev/shm` is the rootfs's directory, a disk directory, not QNX
+  `/dev/shmem`: musl's `shm_open` and `sem_open` objects there are disk
+  file mappings, keyed by file like any other. The Alpine rootfs has no
+  `/dev/shm`, so `sem_open` (and Python's `multiprocessing.Lock`) fails
+  with `ENOENT` until one is made (`mkdir -m 1777 /dev/shm` in the
+  rootfs; the Python smoke makes one for its run).
+- **Python `multiprocessing`.** `Lock`, `Value`, `Queue` and `Pool`
+  work with the `fork` and `spawn` start methods (spawn is slow: about
+  150 s for the gate's script against 20 s with fork). Python 3.14's
+  default, `forkserver`, fails: `socket.socket(fileno=...)` asks
+  `getsockopt` for `SO_PROTOCOL` and `SO_DOMAIN`, which give
+  `ENOPROTOOPT`. Start Python as `/usr/bin/python3` from inside the
+  rootfs (`--linuxemu-exec ROOT / ROOT/usr/bin/python3 /usr/bin/python3`):
+  started by a host path, its `sys.executable` is that host path, and the
+  resource tracker (and spawn) can't exec it.
+
+**Robust futex lists.** `set_robust_list` (length 12, else `EINVAL`) and
+`get_robust_list` (the caller's own threads; a thread of another process
+`EPERM`, an unknown tid `ESRCH`) are per thread; a `fork` child keeps the
+forking thread's registration and a new thread starts with none. When a
+thread dies in a way the core sees, the core walks its list as Linux
+does (at most 2048 entries, `list_op_pending` last): a word whose tid
+bits are the dying thread's gets `FUTEX_OWNER_DIED` (keeping
+`FUTEX_WAITERS`), and one waiter is woken if `FUTEX_WAITERS` was set, so
+the next locker of a musl robust mutex gets `EOWNERDEAD` and
+`pthread_mutex_consistent` works. An unreadable entry ends the walk. The
+core walks on:
+
+- a thread's exit, and `exit_group` (every thread);
+- `execve`, every thread, after the checks that can fail on the guest
+  side (path, permission, a known image format) and just before the host
+  `execve`;
+- a guest fault that kills the process (SIGSEGV, SIGILL, ...), the
+  diagnostics mode's fatal handler;
+- a default-fatal signal the process sends itself and that reaches the
+  core: `raise` and `abort` (musl blocks the signal, sends it and
+  unblocks it), and a self-sent signal the calling thread doesn't block.
+
+Android 6's bionic never calls `set_robust_list`; robust lists matter for
+musl and glibc programs.
+
+Robust-list limits (deaths the core does not see leave the lock held, as
+a plain lock):
+
+- **`kill -9`**, and **a default-fatal signal from outside** (`kill PID`'s
+  SIGTERM, SIGINT, SIGHUP, SIGQUIT): the host kills the process without
+  the core running. A robust lock the process held stays held; its next
+  locker waits.
+- **Self-signals the core misses:** a `tgkill` of a default-fatal signal
+  to another thread of the same process; a process-directed
+  `kill(getpid(), sig)` while the calling thread blocks the signal and
+  another thread doesn't; a pending fatal signal unblocked by
+  `sigreturn`, `sigsuspend` or `ppoll`'s mask rather than
+  `rt_sigprocmask`. These deaths join `kill -9`.
+- **A failed host `execve`.** The walk runs before the host `execve`; if
+  that still fails (rare: `ENOMEM`, `E2BIG` at host level), the locks
+  stay marked `FUTEX_OWNER_DIED` though their owners live. The exec also
+  frees the process's shared waiter slots first (QNX keeps the pid across
+  `execve`); after a failed exec, a sibling thread that was in a shared
+  wait has no slot: a wake misses it, and it returns at the first 1 s
+  slice end after its word changed.
+- When the main thread calls `exit` (not `exit_group`), every thread's
+  list is walked, because the core ends the whole process there.
+
+**fork with a tid word.** bionic's and glibc's `fork()` is
+`clone(CLONE_CHILD_SETTID|CLONE_CHILD_CLEARTID|SIGCHLD, 0, 0, 0, ctid)`;
+it was `EINVAL` before this part and is now a fork whose child stores its
+tid at `ctid` and clears and wakes it at exit, as a new thread does.
+Other flag sets without `CLONE_VM` stay `EINVAL`.
+
+**vfork.** `vfork` and `clone(CLONE_VM|CLONE_VFORK|SIGCHLD)` (musl's
+`posix_spawn`, `system()`, `popen`; bionic's `system()`) return in the
+parent only once the child has called `execve` successfully, exited or
+died, as on Linux.
+
+- **The child is a copy.** QNX can't share an address space with a
+  child, so a child that writes the parent's memory before `exec` (POSIX
+  calls it undefined) writes its own copy.
+- **Signals during the wait.** A handled signal that reaches the parent
+  while it waits runs its handler, and the wait resumes afterwards (with
+  or without `SA_RESTART`). Linux holds the parent's signals until the
+  child execs or exits, so there the handler runs after the child's exec;
+  here it can run before. A handler that leaves by `siglongjmp` abandons
+  the wait.
+- A vfork child that forks before it execs (BusyBox `timeout` does: its
+  child forks a watcher and exits) does not hand the wait on: the parent
+  returns at the child's own exec or exit, as on Linux.
+
+**Not implemented** (found in this part; both predate it):
+
+- The `pause` system call gives `ENOSYS`; musl's `pause()` makes it on
+  32-bit ARM. `sigsuspend` works.
+- The legacy `sigaction` call (67) gives `ENOSYS`. Android 6's 32-bit
+  bionic `sigaction()` uses it, so no bionic program can install a signal
+  handler: Android's `/system/bin/sh` running a command that forks waits
+  in `sigsuspend` for a SIGCHLD whose handler never got installed, and
+  hangs. musl uses `rt_sigaction` and is not affected.
+
+Verified on the Passport only (QNX 8.0.0, ordinary user).
+
 ## Deliberate limits
 
 Limits of the Phase 2 calls:
@@ -1187,8 +1346,10 @@ Other limits:
   are refused by the loader and not patched when mapped at run time.
 - Thumb entry points and Thumb signal handlers (address bit 0 set) run in
   Thumb state.
-- Priority-inheritance and robust-list futex operations are unsupported.
-  Process-shared futexes do not synchronize separate Linuxemu host processes.
+- Priority-inheritance futex operations and `FUTEX_WAKE_OP` are
+  unsupported. Process-shared futexes and robust lists work across
+  Linuxemu processes, with the limits in "Shared futexes, robust lists
+  and vfork".
 - Socket ancillary data other than `SCM_RIGHTS`, unlisted options, arbitrary
   ioctls, graphics, kernel modules, and Linux service management are
   outside the v0.1 surface.

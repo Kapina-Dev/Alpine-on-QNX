@@ -12,12 +12,15 @@ linuxemu="$project_dir/build/linuxemu"
 apk="$alpine_root/sbin/apk"
 staging="$alpine_root/tmp/linuxemu-python-apks"
 guest_test=/tmp/python-runtime-smoke.py
+guest_mp_test=/tmp/python-multiprocessing.py
 world_before="$alpine_root/tmp/linuxemu-python-world.before"
 resolver="$alpine_root/etc/resolv.conf"
 resolver_before="$alpine_root/tmp/linuxemu-python-resolv.before"
 virtual=.linuxemu-python-runtime
 resolver_existed=0
 installed=0
+shm_dir="$alpine_root/dev/shm"
+shm_made=0
 
 run_apk()
 {
@@ -33,7 +36,8 @@ cleanup()
     fi
     guest_pid_table_cleanup
     rm -rf "$staging"
-    rm -f "$alpine_root$guest_test"
+    rm -f "$alpine_root$guest_test" "$alpine_root$guest_mp_test"
+    if [ "$shm_made" -eq 1 ]; then rm -rf "$shm_dir"; fi
     if [ "$resolver_existed" -eq 1 ]; then
         cp "$resolver_before" "$resolver"
     else
@@ -78,6 +82,8 @@ mkdir -p "$staging"
 cp "$archive_dir"/*.apk "$staging"/
 cp "$project_dir/guest-tests/python-runtime-smoke.py" \
     "$alpine_root$guest_test"
+cp "$project_dir/guest-tests/python-multiprocessing.py" \
+    "$alpine_root$guest_mp_test"
 echo "nameserver ${DNS_SERVER:-192.168.0.1}" > "$resolver"
 
 installed=1
@@ -92,3 +98,15 @@ run_apk info -e 'python3=3.14.7-r1'
 run_apk info -e 'py3-certifi=2026.2.25-r1'
 LINUXEMU_ROOT="$alpine_root" "$linuxemu" \
     "$alpine_root/usr/bin/python3" "$guest_test"
+# multiprocessing Lock, Queue and Pool across processes (Phase 6 part 2:
+# shared futexes).  musl's sem_open keeps its semaphores in /dev/shm, a
+# tmpfs on Linux; the rootfs has none, so it gets a plain directory for
+# the run (guest /dev/shm stays a disk directory: no redirection to QNX
+# /dev/shmem).  Started as /usr/bin/python3 from inside the rootfs, so
+# sys.executable is a guest path: the resource tracker execs it.
+if [ ! -d "$shm_dir" ]; then
+    mkdir -p "$shm_dir" && chmod 1777 "$shm_dir"
+    shm_made=1
+fi
+"$linuxemu" --linuxemu-exec "$alpine_root" / \
+    "$alpine_root/usr/bin/python3" /usr/bin/python3 "$guest_mp_test"

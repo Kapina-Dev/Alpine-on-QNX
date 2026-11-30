@@ -24,6 +24,9 @@
  *      by SIGUSR2 returns EINTR (nothing keeps restarting syscalls)
  *   18 a SIGUSR1 handler calls sigsuspend while SIGUSR2 arrives: sigsuspend
  *      returns EINTR after the inner handler, the outer vfork still waits
+ *   19 BusyBox timeout's shape: the vfork child forks a grandchild that
+ *      lives 2 s, then _exits at once: the parent returns well before the
+ *      grandchild ends (< 1 s; the grandchild doesn't hold the wait)
  *
  * Usage: vfork-wait            all checks, stopping at the first failure
  *        vfork-wait check N    check N alone
@@ -380,9 +383,35 @@ static int check_suspend(void)
     return 0;
 }
 
+static int check_grandchild(void)
+{
+    uint32_t start = now_ms(), elapsed;
+    pid_t child = vfork();
+    int status;
+    if (child == 0) {
+        if (fork() == 0) {
+            sleep_ms(2000);
+            _exit(0);
+        }
+        _exit(0);
+    }
+    elapsed = now_ms() - start;
+    if (child < 0) return fail(19, "vfork failed");
+    if (elapsed >= 1000) {
+        fprintf(stderr, "vfork-wait: returned after %u ms\n",
+            (unsigned)elapsed);
+        return fail(19, "the grandchild held the parent");
+    }
+    status = reap(child);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        return fail(19, "wrong child status");
+    return 0;
+}
+
 static int (*const checks[])(void) = {
     check_exec, check_exit, check_spawn, check_signal, check_system,
     check_killed, check_handler_vfork, check_longjmp, check_suspend,
+    check_grandchild,
 };
 #define FIRST_CHECK 10
 #define CHECK_COUNT ((int)(sizeof(checks) / sizeof(checks[0])))
