@@ -476,8 +476,10 @@ void guest_thread_after_fork(void)
     /* The child's own pid, last, after the fd and procfs state is reset
        (an older slot of our pid is judged on a start-time read).
        The child finds it by itself, so its getpid() is right even before
-       the parent's fork returns.  A full table: no child, as on Linux (the
-       parent sees EAGAIN and reaps us). */
+       the parent's fork returns.  A full table: it waits for the parent's
+       verdict, and either has the id the parent got or is killed by the
+       parent, which returns EAGAIN (no child, as on Linux).  It fails
+       only if the parent is gone. */
     if (guest_pid_after_fork() != 0) _exit(1);
     main_thread.tid = guest_pid_self();
 }

@@ -361,12 +361,17 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack)
            Neither reads the child's start time (guest_pid_forked). */
         int32_t id = guest_pid_forked(process, mark);
         if (id < 0) {
-            /* A full table: Linux creates no child.  Ours exits on its
-               own if it found no id either; make sure, and reap it. */
+            /* A full table: Linux creates no child.  Ours, if it found
+               no id either, waits for this verdict (guest_pid_after_fork):
+               kill and reap it, and free an id it may have got after our
+               lookup.  The guest may still see this child's SIGCHLD. */
             int status;
+            int32_t stray;
             kill(process, SIGKILL);
             while (waitpid(process, &status, 0) < 0 && errno == EINTR)
                 ;
+            stray = guest_pid_peek(process, 0);
+            if (stray > 0) guest_pid_release(stray);
         }
         return id;
     }

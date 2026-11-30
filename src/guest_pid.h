@@ -30,7 +30,11 @@ int guest_pid_open(void);
    the timerfd manager) uses guest_pid_lookup/peek only, an unknown pid
    then reading as 0.  The exec path skips sweeping half-done claims when
    no other guest thread lives (guest_process_exec), which is only sound
-   while no helper thread can be mid-claim. */
+   while no helper thread can be mid-claim.
+   RULE: never call a guest_pid_* function inside a guest_fd transient
+   window or with the fd table lock held: the identity callback
+   (procfs_process_start_time) opens /proc/<pid>/as under the transient
+   lock, so a call there can deadlock on it. */
 int32_t guest_pid_id(pid_t qnx_pid, int qnx_tid);
 
 /* Look up without creating: the id, or -ESRCH.  1 for QNX pid 1. */
@@ -97,7 +101,17 @@ void guest_pid_set_identity(uint64_t (*identity)(pid_t));
  * that may have died mid-claim, so the adoption sweeps (exec_adopt).
  * guest_pid_after_fork does the same in a fork child (single-threaded
  * too) and remembers the parent's id.  Both: 0 / -errno (-EAGAIN when the
- * table is full).
+ * table is full).  A fork child that finds the table full waits for the
+ * parent's guest_pid_forked: it takes the id the parent got, or is killed
+ * by the parent, which returns EAGAIN (-EAGAIN here only if the parent is
+ * gone), so a fork never succeeds with a child that then has no id.
+ *
+ * Between fork() and guest_pid_after_fork the child's cached ids (self,
+ * parent) are still its parent's: guest_pid_self() and the self shortcuts
+ * of guest_pid_to_qnx/from_qnx/sender answer for the wrong process there.
+ * No code runs there that asks (the resets guest_thread_after_fork makes
+ * before it call no guest_pid_ function, and no other process can send
+ * a signal whose sender is the child's own pid); keep it so.
  */
 int guest_pid_start(int32_t carried, int threaded);
 int guest_pid_after_fork(void);
@@ -135,9 +149,6 @@ int32_t guest_pid_parent(void);
  * hasn't seen it (a native process), but only while a process or a
  * process group with that pid lives; -errno (-ESRCH for neither, -EINVAL
  * for qnx <= 0).
- * guest_pid_qnx_alive: 1 while a process or a process group with that
- * QNX pid exists, the liveness the table uses for process slots: a
- * group keeps its reaped leader's id until it is empty (errno kept).
  * guest_pid_sender: a received siginfo's si_pid as a guest id.  Safe in
  * a signal handler (never calls the identity callback, so a native
  * sender's slot stores start time 0) and errno-preserving; 0 stays 0,
@@ -150,7 +161,6 @@ int32_t guest_pid_from_qnx(pid_t qnx);
    hint only: a slot whose stored start time differs is still judged on a
    fresh read, and a new entry still stores a fresh read. */
 int32_t guest_pid_from_qnx_started(pid_t qnx, uint64_t start);
-int guest_pid_qnx_alive(pid_t qnx);
 int32_t guest_pid_sender(pid_t qnx);
 /* guest_pid_sender for a helper thread, and for pinning a sender's id
    when a signal is queued: look up only (the table, then the reaped

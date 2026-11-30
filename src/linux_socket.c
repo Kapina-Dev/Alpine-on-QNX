@@ -960,7 +960,8 @@ static int32_t socket_option_call(uint32_t number, uint32_t *arguments)
                 &host_peer, &length) != 0)
             return -(int32_t)linux_errno_number(errno);
         /* The peer as a guest id (a native peer gets one); 0 if the
-           table is full. */
+           table is full or the peer has exited (Linux keeps the pid it
+           recorded at connect; docs/compatibility.md). */
         linux_pid = host_peer.unp_pid > 0 ?
             guest_pid_from_qnx(host_peer.unp_pid) : 0;
         if (linux_pid < 0) linux_pid = 0;

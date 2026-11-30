@@ -114,6 +114,22 @@
  * thread that exits is released explicitly).  An exited, unreaped child
  * still answers kill(pid, 0) and keeps its id.
  *
+ * THE CURSOR'S SWEEP
+ *
+ * The allocator (claim) judges the busy slots the cursor passes on ESRCH
+ * alone, never on a start-time read: a read costs a /proc/<pid>/as open
+ * (1-2 ms on the Passport) for each LIVE slot with a start time it
+ * passes, on every thread creation and every claim.  Skipping it is
+ * sound: the liveness rule says when a slot MAY be reclaimed, and the
+ * sweep only reclaims less.  A slot whose pid was reused by another
+ * process (start-time mismatch, subject alive) is then reclaimed by its
+ * key's own find(), which every get-or-create and lookup of that pid
+ * runs first and which judges a mismatch on a fresh read, before any new
+ * slot is made for the key; so the key still never gets two ids.  Until
+ * that lookup, or until the new process is gone (ESRCH), the stale slot
+ * only holds one id out of the allocator's reach (QNX reuses a pid only
+ * after its 19-bit generation wraps, so such slots are rare).
+ *
  * WHY ONE KEY NEVER HAS TWO IDS, AND ONE ID NEVER TWO KEYS
  *
  * One id is one slot holding one key per incarnation, so an id has one
@@ -492,8 +508,10 @@ static int reclaim(int32_t id, struct snap *s, uint64_t now)
 }
 
 /* Claim a slot with the cursor: the id (CLAIMING(me)), or -EAGAIN.
-   identity: IDENTITY_UNREAD, or IDENTITY_NONE (judge slots by ESRCH). */
-static int32_t claim(pid_t me, uint64_t identity)
+   The sweep judges the busy slots it passes on ESRCH alone
+   (IDENTITY_NONE), never on a start-time read: see "THE CURSOR'S SWEEP"
+   at the top. */
+static int32_t claim(pid_t me)
 {
     uint32_t claiming = CTL_CLAIMING | (uint32_t)me;
     int n;
@@ -504,7 +522,7 @@ static int32_t claim(pid_t me, uint64_t identity)
         struct snap s;
         if (*ctl != 0) {
             read_slot(id, &s);
-            if (!reclaim(id, &s, identity)) continue;
+            if (!reclaim(id, &s, IDENTITY_NONE)) continue;
         }
         if (__sync_val_compare_and_swap(ctl, 0u, claiming) == 0) return id;
     }
@@ -637,9 +655,9 @@ static int valid_key(pid_t pid, int tid)
 
 /* Get-or-create.  read_identity 0: never call the identity callback
    (IDENTITY_NONE: signal-handler safe); a slot it creates stores start
-   time 0.  mark (fork parent, read_identity 0): judge the key's slots by
-   their age (judge_now); the cursor's sweep then judges other slots on
-   ESRCH only. */
+   time 0.  mark (fork, read_identity 0): judge the key's slots by their
+   age (judge_now).  The cursor's sweep judges other keys' slots on ESRCH
+   only, whatever read_identity says (claim). */
 static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity,
     const uint32_t *mark)
 {
@@ -658,7 +676,7 @@ static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity,
         uint64_t start = 0;
         int32_t id = find(qnx_pid, qnx_tid, now, 1, mark);
         if (id > 0) return id;
-        id = claim(me, read_identity ? IDENTITY_UNREAD : IDENTITY_NONE);
+        id = claim(me);
         if (id < 0) return id;
         slot = &table->slots[id];
         inc = new_seq();
@@ -894,10 +912,29 @@ int32_t guest_pid_forked(pid_t child, uint32_t mark)
     return get_or_create(child, 0, 0, &mark);
 }
 
+/* A fork child that found the table full: the parent's guest_pid_forked
+   decides.  It either gets an id for us (a slot freed meanwhile), which
+   we then find, or fails with -EAGAIN and kills us (linux_fork_process),
+   so the guest never sees a fork succeed with a child that then exits.
+   Look up only, never create: a slot we made after the parent had failed
+   would be one the parent doesn't know of.  Gives up (-EAGAIN) only if
+   the parent is gone (we were reparented). */
+static int32_t await_parent_verdict(pid_t me, pid_t parent,
+    const uint32_t *mark)
+{
+    struct timespec pause = { 0, 1000000 };          /* 1 ms */
+    for (;;) {
+        int32_t id = find(me, 0, IDENTITY_NONE, 0, mark);
+        if (id > 0) return id;
+        if (getppid() != parent) return -EAGAIN;
+        nanosleep(&pause, NULL);
+    }
+}
+
 int guest_pid_after_fork(void)
 {
     int32_t parent = self_id;
-    pid_t me = getpid();
+    pid_t me = getpid(), parent_pid = getppid();
     int32_t id;
     /* Judged like the parent's guest_pid_forked, with the same mark: no
        start-time read here either (a fork child's own read costs about
@@ -906,8 +943,13 @@ int guest_pid_after_fork(void)
        a native sender's (QNX doesn't reuse its pid before the slot's
        generation wraps, and the allocator reclaims a dead slot long
        before that). */
-    if (fork_marked) id = get_or_create(me, 0, 0, &fork_mark);
-    else id = guest_pid_id(me, 0);
+    if (fork_marked) {
+        id = get_or_create(me, 0, 0, &fork_mark);
+        if (id == -EAGAIN)
+            id = await_parent_verdict(me, parent_pid, &fork_mark);
+    } else {
+        id = guest_pid_id(me, 0);
+    }
     fork_marked = 0;
     if (id < 0) return (int)id;
     self_id = id;
@@ -976,13 +1018,6 @@ int32_t guest_pid_from_qnx_started(pid_t qnx, uint64_t start)
     }
     if (!subject_alive(qnx, 0)) return -ESRCH;
     return guest_pid_id(qnx, 0);
-}
-
-int guest_pid_qnx_alive(pid_t qnx)
-{
-    int saved_errno = errno, result = qnx > 0 && subject_alive(qnx, 0);
-    errno = saved_errno;
-    return result;
 }
 
 /* ---- children this process reaped (signal senders after the reap) ----

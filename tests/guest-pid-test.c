@@ -874,6 +874,85 @@ static void case_fork_mark(void)
     CHECK(10, count_calls > 0);
 }
 
+/* fork-full: a fork child that finds the table full waits for the
+   parent's verdict instead of exiting: it takes the id the parent got
+   when a slot freed meanwhile, and stays (to be killed by the parent,
+   linux_fork_process) when the parent's guest_pid_forked fails too, so a
+   fork never succeeds with a child that then exits. */
+static void case_fork_full(void)
+{
+    static int32_t ids[IDS];
+    pid_t kid;
+    uint32_t mark;
+    int32_t id;
+    int status;
+    CHECK(1, fill(getpid(), 1, ids) == IDS);
+    /* The parent succeeds after the child failed. */
+    shared->race_ids[0][0] = 0;
+    mark = guest_pid_fork_mark();
+    kid = fork_child();
+    CHECK(2, kid >= 0);
+    if (kid == 0) {
+        if (guest_pid_after_fork() != 0) _exit(2);
+        shared->race_ids[0][0] = guest_pid_self();
+        while (!shared->go) napus(1000);
+        _exit(0);
+    }
+    napus(2000 * 1000);                  /* the child has found it full */
+    CHECK(3, waitpid(kid, &status, WNOHANG) == 0);
+    guest_pid_release(ids[IDS / 2]);
+    id = guest_pid_forked(kid, mark);
+    CHECK(4, id == ids[IDS / 2]);
+    while (shared->race_ids[0][0] == 0 && waitpid(kid, &status, WNOHANG)
+            == 0)
+        napus(1000);
+    CHECK(5, shared->race_ids[0][0] == id);
+    shared->go = 1;
+    CHECK(6, reap(kid) == 0);
+    guest_pid_release(id);                     /* as wait4 does: full again */
+    CHECK(6, guest_pid_id(getpid(), 1 + IDS) == id);
+    /* The parent fails too: the child is still there to be killed. */
+    mark = guest_pid_fork_mark();
+    kid = fork_child();
+    CHECK(7, kid >= 0);
+    if (kid == 0) {
+        if (guest_pid_after_fork() != 0) _exit(2);
+        _exit(3);
+    }
+    CHECK(8, guest_pid_forked(kid, mark) == -EAGAIN);
+    napus(500 * 1000);
+    CHECK(9, waitpid(kid, &status, WNOHANG) == 0);
+    kill(kid, SIGKILL);
+    CHECK(10, reap(kid) == 128 + SIGKILL);
+}
+
+/* sweep-no-read: the allocator's sweep judges the slots it passes on
+   ESRCH alone, never reading a start time; a start-time mismatch is
+   still found by the key's own lookup, on a fresh read. */
+static void case_sweep_no_read(void)
+{
+    pid_t kid = fork_child();
+    int32_t id;
+    CHECK(1, kid >= 0);
+    if (kid == 0) {
+        while (!shared->go) napus(1000);
+        _exit(0);
+    }
+    set_start(kid, 5000);
+    id = guest_pid_id(kid, 0);
+    CHECK(2, id > 0);
+    count_pid = kid;
+    count_calls = 0;
+    /* The last, failing allocation sweeps every slot, kid's included. */
+    CHECK(3, fill(getpid(), 1, NULL) == IDS - 1);
+    CHECK(4, count_calls == 0);
+    /* No hint of kid's start time was taken (no read): the lookup reads. */
+    set_start(kid, 6000);                      /* as if the pid were reused */
+    CHECK(5, guest_pid_lookup(kid, 0) == -ESRCH && count_calls == 1);
+    shared->go = 1;
+    CHECK(6, reap(kid) == 0);
+}
+
 /* reaped-sender: a sender's id stays readable after wait4 reaped and
    released it (guest_pid_note_reaped), as si_pid does on Linux. */
 static void case_reaped_sender(void)
@@ -987,6 +1066,8 @@ static const struct test_case cases[] = {
     { "reaped-sender", case_reaped_sender },
     { "lookup-hint", case_lookup_hint },
     { "clock-wrap", case_clock_wrap },
+    { "fork-full", case_fork_full },
+    { "sweep-no-read", case_sweep_no_read },
 };
 
 static int run_case(const struct test_case *test, const char *prefix)

@@ -63,9 +63,10 @@ int procfs_process_argv(struct procfs_process *p, struct procfs_buffer *argv,
 int procfs_process_comm(struct procfs_process *p, char comm[16]);
 uint64_t procfs_process_vm_bytes(int as_fd);        /* MAPINFO total, 0 */
 uint64_t procfs_process_resident_pages(int32_t pid); /* vmstat map_size, 0 */
-/* Visible pids ascending, malloc'd; fresh = 1 always rescans.  starts,
-   unless null (then fresh must be 1), gets each pid's QNX start time
-   read in the scan (0 when unread), malloc'd too.  0 / -errno. */
+/* Visible pids ascending, malloc'd.  It rescans when fresh = 1 or
+   starts is non-null; only with fresh = 0 and starts null may it reuse a
+   set less than 2 s old.  starts, unless null, gets each pid's QNX start
+   time read in the scan (0 when unread), malloc'd too.  0 / -errno. */
 int procfs_visible_pids(int32_t **pids, uint64_t **starts, size_t *count,
     int fresh);
 /* Over the visible pids (procfs_visible_pids with fresh = 0: a set less
