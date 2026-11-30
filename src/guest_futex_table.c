@@ -69,6 +69,8 @@
  * between).  The waker changes the word before calling wake, which starts
  * with a full barrier and then reads ctl.  Either the waiter's re-read
  * sees the new word, or the waker's scan sees WAITING: never neither.
+ * A scan that sees WAITING reads the hash and fields only after a
+ * barrier, so it sees the key that publish wrote.
  * A requeuer holding the slot briefly hides it from wakes of both keys;
  * that orders those wakes before the requeue (the old key) or after
  * (the new key) the requeue, which Linux also allows.
@@ -645,6 +647,10 @@ static int32_t scan(const struct guest_futex_key *key, uint32_t bitset,
                     recover(i, ctl, self, from_signal);
                 break;
             }
+            /* Order the hash load after the ctl load (ARMv7 reorders
+               loads): a waker that sees WAITING must see that publish's
+               hash, or it could skip a live waiter and lose the wake. */
+            __sync_synchronize();
             if (table->index[i].hash != hash) {
                 /* A WOKEN slot is short-lived, so judging it costs little;
                    one recovered from a dead requeuer may carry a half-

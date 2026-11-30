@@ -46,6 +46,11 @@ extern char **environ;
 #define STORM_MS 3000
 #define STORM_WAITERS 8
 #define STORM_WAKERS 4
+#define STORM_LONG_MS 500         /* a wait this long while wakers run */
+#define STORM_LONG_ALLOWED 3      /* kills mid-wake can cause a few */
+#define PROMPT_ROUNDS 300
+#define PROMPT_US 200000          /* a lost wake recovers only at 1 s */
+#define MAX_KILLS 1024
 
 static const char *case_name = "main";
 static char self_path[PATH_MAX];
@@ -63,6 +68,10 @@ struct shared {
     volatile uint32_t word[4];
     volatile int stop;
     volatile uint32_t returned_ms;
+    volatile uint32_t returned_us;
+    volatile int go, done;
+    volatile uint32_t expect;
+    volatile uint32_t waits, long_waits;
 };
 static struct shared *shared;
 
@@ -77,6 +86,13 @@ static uint32_t now_ms(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint32_t)ts.tv_sec * 1000u + (uint32_t)(ts.tv_nsec / 1000000);
+}
+
+static uint32_t now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)ts.tv_sec * 1000000u + (uint32_t)(ts.tv_nsec / 1000);
 }
 
 static void napus(long us)
@@ -432,6 +448,50 @@ static void case_full(void)
     CHECK(9, in_use() == 0);
 }
 
+/* prompt-wake: a waiter that has just started waiting and a waker that
+   changes the word and wakes once, at varying offsets around the
+   waiter's publish.  The waiter must return (woken, or EAGAIN if the
+   change came first) well inside one slice: a lost wake would only be
+   recovered by the slice-end word check, about 1 s later. */
+static void case_prompt_wake(void)
+{
+    struct guest_futex_key key = key_of(1);
+    uint32_t woke, worst = 0;
+    pid_t w;
+    int round;
+    shared->word[0] = 0;
+    w = fork_child();
+    if (w == 0) {
+        for (round = 1; round <= PROMPT_ROUNDS; ++round) {
+            while (shared->go != round) {}
+            if (code_of(guest_futex_table_wait(&key, &shared->word[0],
+                    shared->expect, ANY, NULL)) > 1)
+                _exit(4);
+            shared->returned_us = now_us();
+            shared->done = round;
+        }
+        _exit(0);
+    }
+    CHECK(1, w > 0);
+    srand((unsigned)getpid());
+    for (round = 1; round <= PROMPT_ROUNDS; ++round) {
+        uint32_t spin = (uint32_t)(rand() % 400), t0 = now_us();
+        shared->expect = shared->word[0];
+        shared->go = round;
+        while ((uint32_t)(now_us() - t0) < spin) {}
+        __sync_add_and_fetch(&shared->word[0], 1u);
+        woke = now_us();
+        CHECK(2, guest_futex_table_wake(&key, 1, ANY, 0) >= 0);
+        while (shared->done != round)
+            CHECK(3, (uint32_t)(now_us() - woke) < 2000000u);
+        woke = shared->returned_us - woke;
+        if (woke > worst) worst = woke;
+    }
+    CHECK(4, reap(w) == 0);
+    CHECK(5, worst < PROMPT_US);
+    CHECK(6, in_use() == 0);
+}
+
 /* storm: waiters loop on two keys (words 0 and 1); wakers bump a word and
    wake one, or requeue one from key 1 to key 2. */
 static pid_t storm_role(int role)
@@ -443,9 +503,14 @@ static pid_t storm_role(int role)
         int w = role & 1;
         struct guest_futex_key key = key_of(1 + w);
         while (!shared->stop) {
+            uint32_t began = now_ms();
             int32_t rc = guest_futex_table_wait(&key, &shared->word[w],
                 shared->word[w], ANY, NULL);
             if (code_of(rc) > 1) _exit(code_of(rc));
+            if (shared->stop) break;
+            __sync_add_and_fetch(&shared->waits, 1u);
+            if ((uint32_t)(now_ms() - began) > STORM_LONG_MS)
+                __sync_add_and_fetch(&shared->long_waits, 1u);
         }
     } else {
         struct guest_futex_key k1 = key_of(1), k2 = key_of(2);
@@ -468,8 +533,8 @@ static pid_t storm_role(int role)
 static void case_storm(void)
 {
     struct guest_futex_key k1 = key_of(1), k2 = key_of(2);
-    pid_t kids[STORM_WAITERS + STORM_WAKERS];
-    unsigned used = 9, dead = 9, kills = 0;
+    pid_t kids[STORM_WAITERS + STORM_WAKERS], killed[MAX_KILLS];
+    unsigned used = 9, dead = 9, kills = 0, k;
     int i, left, n = STORM_WAITERS + STORM_WAKERS;
     uint32_t start;
     srand((unsigned)getpid());
@@ -485,6 +550,7 @@ static void case_storm(void)
         CHECK(2, kill(kids[i], SIGKILL) == 0);
         status = reap(kids[i]);
         CHECK(3, status == 128 + SIGKILL || status == 0);
+        if (kills < MAX_KILLS) killed[kills] = kids[i];
         ++kills;
         kids[i] = storm_role(i);
         CHECK(4, kids[i] > 0);
@@ -509,12 +575,18 @@ static void case_storm(void)
         napus(10000);
     }
     CHECK(6, left == 0);
+    /* kill(pid, 0) can still answer 0 for a reaped pid for a while. */
+    for (k = 0; k < kills && k < MAX_KILLS; ++k)
+        CHECK(11, wait_gone(killed[k]));
     /* Slots the killed left behind are reclaimed by whoever scans them. */
     CHECK(7, guest_futex_table_wake(&k1, INT_MAX, ANY, 0) == 0);
     CHECK(8, guest_futex_table_wake(&k2, INT_MAX, ANY, 0) == 0);
     CHECK(9, guest_futex_table_audit(&used, &dead) == 0);
     CHECK(10, used == 0 && dead == 0);
-    printf("guest_futex_test.storm_kills=%u\n", kills);
+    printf("guest_futex_test.storm_kills=%u waits=%u long_waits=%u\n",
+        kills, shared->waits, shared->long_waits);
+    CHECK(12, shared->waits > 0);
+    CHECK(13, shared->long_waits <= STORM_LONG_ALLOWED);
 }
 
 struct test_case {
@@ -533,6 +605,7 @@ static const struct test_case cases[] = {
     { "dead-waiter", case_dead_waiter },
     { "waker-dies", case_waker_dies },
     { "full", case_full },
+    { "prompt-wake", case_prompt_wake },
     { "storm", case_storm },
 };
 
