@@ -1,4 +1,5 @@
 #include "linuxemu.h"
+#include "guest_futex_table.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -8,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 struct load_segment {
     uintptr_t map_start;
@@ -39,7 +41,12 @@ static uintptr_t break_mapping_end;
 #define MAPPING_FILE 1u        /* backed by a file: dev/inode/offset/name */
 #define MAPPING_SHARED 2u
 #define MAPPING_GROWSDOWN 4u   /* the main stack: never merges */
-#define MAPPING_SHARED_ANON 8u /* MAP_SHARED|MAP_ANONYMOUS; inode is a serial */
+/* MAP_SHARED|MAP_ANONYMOUS.  Its futex key must be unique device-wide and
+   the same in a fork child, which copies this table: dev holds the
+   creating process's QNX pid, inode its start time (low 32 bits, high
+   word) and a per-process serial (low word).  /proc/self/maps shows 0 for
+   both. */
+#define MAPPING_SHARED_ANON 8u
 struct runtime_mapping {
     uintptr_t start;
     uintptr_t end;
@@ -79,7 +86,7 @@ struct mapping_name {
 };
 static struct mapping_name *name_table;
 static size_t name_capacity;
-static uint64_t shared_anon_serial;
+static uint32_t shared_anon_serial;
 
 static int ranges_overlap(uintptr_t first_start, uintptr_t first_end,
     uintptr_t second_start, uintptr_t second_end)
@@ -501,10 +508,12 @@ int guest_memory_source_from_fd(int fd, const char *host_path,
     return 0;
 }
 
-/* The identity part of an entry; kind bits are left 0. */
+/* The identity part of an entry; kind bits are left 0.  creator_pid and
+   creator_start name this process for a shared anonymous mapping. */
 static void set_identity_locked(struct runtime_mapping *mapping,
     int protection, int shared, uint64_t offset,
-    const struct guest_mapping_source *source)
+    const struct guest_mapping_source *source, uint32_t creator_pid,
+    uint32_t creator_start)
 {
     mapping->perms = perms_from_protection(protection);
     mapping->flags = shared ? MAPPING_SHARED : 0u;
@@ -521,7 +530,8 @@ static void set_identity_locked(struct runtime_mapping *mapping,
         /* Each shared anonymous mapping is its own object (Linux: a fresh
            shmem file), so separate ones never merge. */
         mapping->flags |= MAPPING_SHARED_ANON;
-        mapping->inode = ++shared_anon_serial;
+        mapping->dev = creator_pid;
+        mapping->inode = (uint64_t)creator_start << 32 | ++shared_anon_serial;
     }
 }
 
@@ -530,10 +540,18 @@ int guest_memory_runtime_map_identity(uintptr_t address, size_t length,
     uint64_t offset, const struct guest_mapping_source *source)
 {
     struct runtime_mapping mapping;
+    uint32_t creator_pid = 0, creator_start = 0;
     int result = 0;
     if (length == 0 || length > UINTPTR_MAX - address) {
         errno = EINVAL;
         return -1;
+    }
+    if (shared && source == 0) {
+        /* Read outside the lock: the first read in a process image opens
+           /proc (cached after that). */
+        pid_t self = getpid();
+        creator_pid = (uint32_t)self;
+        creator_start = (uint32_t)guest_process_identity(self);
     }
     memset(&mapping, 0, sizeof(mapping));
     mapping.start = address;
@@ -542,7 +560,8 @@ int guest_memory_runtime_map_identity(uintptr_t address, size_t length,
     mapping.anonymous = anonymous != 0;
     mapping.readwrite = readwrite != 0;
     pthread_mutex_lock(&runtime_mapping_lock);
-    set_identity_locked(&mapping, protection, shared, offset, source);
+    set_identity_locked(&mapping, protection, shared, offset, source,
+        creator_pid, creator_start);
     if (table_replace_locked(&runtime_table, mapping.start, mapping.end,
             &mapping) != 0) {
         errno = ENOMEM;
@@ -770,6 +789,70 @@ void guest_memory_runtime_unmap(uintptr_t address, size_t length)
     pthread_mutex_lock(&runtime_mapping_lock);
     table_replace_locked(&runtime_table, address, address + length, 0);
     pthread_mutex_unlock(&runtime_mapping_lock);
+}
+
+/* The runtime entry holding address (the table is sorted and disjoint),
+   or 0.  Caller holds runtime_mapping_lock. */
+static const struct runtime_mapping *runtime_find_locked(uintptr_t address)
+{
+    size_t low = 0, high = runtime_table.count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        const struct runtime_mapping *mapping = &runtime_table.items[middle];
+        if (address < mapping->start) high = middle;
+        else if (address >= mapping->end) low = middle + 1;
+        else return mapping;
+    }
+    return 0;
+}
+
+int guest_memory_futex_key(uintptr_t address, struct guest_futex_key *key,
+    int try_only)
+{
+    const struct runtime_mapping *mapping;
+    int result = 0;
+    size_t i;
+
+    if (try_only) {
+        if (pthread_mutex_trylock(&runtime_mapping_lock) != 0)
+            return -EBUSY;
+    } else pthread_mutex_lock(&runtime_mapping_lock);
+    mapping = runtime_find_locked(address);
+    if (mapping == 0) {
+        /* ELF segments are private; anything else is not guest memory. */
+        result = -EFAULT;
+        for (i = 0; i < load_segment_count; ++i)
+            if (address >= load_segments[i].map_start &&
+                address - load_segments[i].map_start <
+                    load_segments[i].map_length) {
+                result = 0;
+                break;
+            }
+    } else if ((mapping->flags & MAPPING_SHARED) != 0) {
+        uint64_t offset = mapping->offset +
+            (uint64_t)(address - mapping->start);
+        memset(key, 0, sizeof(*key));
+        if ((mapping->flags & MAPPING_FILE) != 0) {
+            /* A file whose fstat failed has no identity: it stays with
+               this process, as before shared keys existed. */
+            if (mapping->dev != 0 || mapping->inode != 0) {
+                key->kind = GUEST_FUTEX_KEY_FILE;
+                key->a = mapping->dev;
+                key->object = mapping->inode;
+                key->offset = offset;
+                result = 1;
+            }
+        } else if ((mapping->flags & MAPPING_SHARED_ANON) != 0) {
+            key->kind = GUEST_FUTEX_KEY_ANON;
+            key->a = mapping->dev;
+            key->b = (uint32_t)(mapping->inode >> 32);
+            key->object = (uint32_t)mapping->inode;
+            key->offset = offset;
+            result = 1;
+        }
+    }
+    pthread_mutex_unlock(&runtime_mapping_lock);
+    return result;
 }
 
 void guest_memory_after_fork(void)
@@ -1031,7 +1114,7 @@ static void record_load_views(uintptr_t map_start, uintptr_t segment_start,
         view.end = file_end;
         set_identity_locked(&view, protection, 0,
             (uint64_t)header->p_offset - (uint64_t)(segment_start - map_start),
-            source);
+            source, 0, 0);
         (void)table_replace_locked(&load_table, view.start, view.end, &view);
     }
     if (map_end > file_end) {
@@ -1039,7 +1122,7 @@ static void record_load_views(uintptr_t map_start, uintptr_t segment_start,
         view.start = file_end;
         view.end = map_end;
         set_identity_locked(&view,
-            PROT_READ | PROT_WRITE | (protection & PROT_EXEC), 0, 0, 0);
+            PROT_READ | PROT_WRITE | (protection & PROT_EXEC), 0, 0, 0, 0, 0);
         (void)table_replace_locked(&load_table, view.start, view.end, &view);
     }
     pthread_mutex_unlock(&runtime_mapping_lock);

@@ -159,7 +159,9 @@ static void finish_guest_thread(struct guest_thread_state *state)
     guest_pid_release(state->tid);
     if (clear_child_tid != 0) {
         __sync_lock_test_and_set(clear_child_tid, 0);
-        linux_futex_wake(clear_child_tid, INT_MAX, 0xffffffffu);
+        /* Linux wakes it as a shared futex: a word in shared memory
+           can have waiters in other processes. */
+        linux_futex_wake_routed(clear_child_tid, INT_MAX, 0);
     }
     signal_wait_close(state);
     pthread_setspecific(thread_state_key, 0);

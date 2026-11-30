@@ -1,4 +1,5 @@
 #include "linuxemu.h"
+#include "guest_futex_table.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -26,8 +27,45 @@ struct futex_waiter {
     struct futex_waiter *next;
 };
 
+/*
+ * Routing (Linux's futex identity).  With FUTEX_PRIVATE_FLAG a futex is
+ * this process's: the waiter list below, keyed by address, with no
+ * lookup.  Without it the word's mapping decides (guest_memory_futex_key):
+ * a word in MAP_SHARED file or shared anonymous memory goes to the
+ * device-wide shared table (guest_futex_table.c), keyed by the memory
+ * object, so processes meet whatever address they map it at; any other
+ * word stays on the private list, as does an address the registry does
+ * not know (the behaviour before shared keys).  The shared table is
+ * mapped on the first shared-routed call; if it can't be, that call
+ * returns -ENOMEM rather than quietly waiting where no other process can
+ * wake it.
+ */
 static pthread_mutex_t futex_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct futex_waiter *futex_waiters;
+static volatile int shared_table_mapped;
+
+/* 0 once the shared table is mapped (the first call maps it), or -ENOMEM. */
+static int shared_table_ready(void)
+{
+    if (shared_table_mapped) return 0;
+    guest_futex_table_set_signal_hooks(guest_thread_futex_wait_begin,
+        guest_thread_futex_wait_end);
+    if (guest_futex_table_open() != 0) return -ENOMEM;
+    shared_table_mapped = 1;
+    return 0;
+}
+
+/* The table answers in host errno values (QNX ETIMEDOUT is 260). */
+static int32_t linux_result(int32_t result)
+{
+    return result >= 0 ? result : -(int32_t)linux_errno_number(-result);
+}
+
+/* 1 and *key for a word in shared memory, else 0 (the private list). */
+static int shared_route(const uint32_t *address, struct guest_futex_key *key)
+{
+    return guest_memory_futex_key((uintptr_t)address, key, 0) == 1;
+}
 
 void linux_futex_after_fork(void)
 {
@@ -105,7 +143,8 @@ static void remove_waiter(struct futex_waiter *waiter)
 }
 
 static int32_t futex_wait(uint32_t *address, uint32_t expected,
-    const void *guest_timeout, uint32_t bitset, int absolute_clock)
+    const void *guest_timeout, uint32_t bitset, int absolute_clock,
+    int private_flag)
 {
     struct futex_waiter waiter;
     struct timespec deadline;
@@ -121,6 +160,14 @@ static int32_t futex_wait(uint32_t *address, uint32_t expected,
         } else if (relative_deadline(guest_timeout, &deadline) != 0)
             return -EINVAL;
         deadline_pointer = &deadline;
+    }
+    if (!private_flag) {
+        struct guest_futex_key key;
+        if (shared_route(address, &key)) {
+            if (shared_table_ready() != 0) return -ENOMEM;
+            return linux_result(guest_futex_table_wait(&key, address,
+                expected, bitset, deadline_pointer));
+        }
     }
     memset(&waiter, 0, sizeof(waiter));
     waiter.address = address;
@@ -176,9 +223,43 @@ int32_t linux_futex_wake(uint32_t *address, int count, uint32_t bitset)
     return woken;
 }
 
+/* A wake by guest futex(2): private_flag as the guest passed it. */
+static int32_t futex_wake(uint32_t *address, int count, uint32_t bitset,
+    int private_flag)
+{
+    if (count < 0 || bitset == 0) return -EINVAL;
+    if (!private_flag) {
+        struct guest_futex_key key;
+        if (shared_route(address, &key)) {
+            if (shared_table_ready() != 0) return -ENOMEM;
+            return linux_result(guest_futex_table_wake(&key, count, bitset,
+                0));
+        }
+    }
+    return linux_futex_wake(address, count, bitset);
+}
+
+int32_t linux_futex_wake_routed(uint32_t *address, int count,
+    int from_signal)
+{
+    struct guest_futex_key key;
+    int route = guest_memory_futex_key((uintptr_t)address, &key,
+        from_signal);
+    if (route == 1) {
+        /* From a signal handler the table is not mapped here if it isn't
+           yet (the wake does nothing then; sliced sleeps recover it). */
+        if (!from_signal && shared_table_ready() != 0) return -ENOMEM;
+        return linux_result(guest_futex_table_wake(&key, count,
+            LINUX_FUTEX_BITSET_MATCH_ANY, from_signal));
+    }
+    /* A busy registry (-EBUSY) or a private word in a dying process. */
+    if (from_signal) return 0;
+    return linux_futex_wake(address, count, LINUX_FUTEX_BITSET_MATCH_ANY);
+}
+
 static int32_t futex_requeue(uint32_t *address, int wake_count,
     int requeue_count, uint32_t *second_address, int compare,
-    uint32_t expected)
+    uint32_t expected, int private_flag)
 {
     struct futex_waiter *waiter;
     int affected = 0;
@@ -188,6 +269,18 @@ static int32_t futex_requeue(uint32_t *address, int wake_count,
 
     if (wake_count < 0 || requeue_count < 0 || second_address == 0)
         return -EINVAL;
+    if (!private_flag) {
+        struct guest_futex_key key, second_key;
+        int shared = shared_route(address, &key);
+        /* Linux: the two words must share one futex kind. */
+        if (shared_route(second_address, &second_key) != shared)
+            return -EINVAL;
+        if (shared) {
+            if (shared_table_ready() != 0) return -ENOMEM;
+            return linux_result(guest_futex_table_requeue(&key, wake_count,
+                requeue_count, &second_key, compare, address, expected));
+        }
+    }
     error = pthread_mutex_lock(&futex_lock);
     if (error != 0) return -(int32_t)linux_errno_number(error);
     __sync_synchronize();
@@ -218,6 +311,7 @@ int32_t linux_futex(uint32_t *address, uint32_t operation, uint32_t value,
 {
     uint32_t command = operation & LINUX_FUTEX_CMD_MASK;
     uint32_t flags = operation & ~LINUX_FUTEX_CMD_MASK;
+    int private_flag = (operation & LINUX_FUTEX_PRIVATE_FLAG) != 0;
 
     if ((flags & ~(LINUX_FUTEX_PRIVATE_FLAG |
             LINUX_FUTEX_CLOCK_REALTIME)) != 0) return -EINVAL;
@@ -226,27 +320,30 @@ int32_t linux_futex(uint32_t *address, uint32_t operation, uint32_t value,
     switch (command) {
     case LINUX_FUTEX_WAIT:
         return futex_wait(address, value, guest_timeout,
-            LINUX_FUTEX_BITSET_MATCH_ANY, 0);
+            LINUX_FUTEX_BITSET_MATCH_ANY, 0, private_flag);
     case LINUX_FUTEX_WAKE:
         if (value > INT_MAX) return -EINVAL;
-        return linux_futex_wake(address, (int)value,
-            LINUX_FUTEX_BITSET_MATCH_ANY);
+        return futex_wake(address, (int)value,
+            LINUX_FUTEX_BITSET_MATCH_ANY, private_flag);
     case LINUX_FUTEX_REQUEUE:
         if (value > INT_MAX || (uintptr_t)guest_timeout > INT_MAX)
             return -EINVAL;
         return futex_requeue(address, (int)value,
-            (int)(uintptr_t)guest_timeout, second_address, 0, 0);
+            (int)(uintptr_t)guest_timeout, second_address, 0, 0,
+            private_flag);
     case LINUX_FUTEX_CMP_REQUEUE:
         if (value > INT_MAX || (uintptr_t)guest_timeout > INT_MAX)
             return -EINVAL;
         return futex_requeue(address, (int)value,
-            (int)(uintptr_t)guest_timeout, second_address, 1, bitset);
+            (int)(uintptr_t)guest_timeout, second_address, 1, bitset,
+            private_flag);
     case LINUX_FUTEX_WAIT_BITSET:
         return futex_wait(address, value, guest_timeout, bitset,
-            (operation & LINUX_FUTEX_CLOCK_REALTIME) != 0 ? 2 : 1);
+            (operation & LINUX_FUTEX_CLOCK_REALTIME) != 0 ? 2 : 1,
+            private_flag);
     case LINUX_FUTEX_WAKE_BITSET:
         if (value > INT_MAX) return -EINVAL;
-        return linux_futex_wake(address, (int)value, bitset);
+        return futex_wake(address, (int)value, bitset, private_flag);
     default:
         return -38;
     }

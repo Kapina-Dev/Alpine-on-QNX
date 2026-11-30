@@ -124,6 +124,16 @@ int guest_memory_runtime_anonymous_at(uintptr_t address, uintptr_t limit,
     uintptr_t *run_end);
 void guest_memory_runtime_unmap(uintptr_t address, size_t length);
 void guest_memory_after_fork(void);
+/* The futex identity of the guest word at address (Linux's rules for a
+   futex without FUTEX_PRIVATE_FLAG): 1 when it lies in a MAP_SHARED file
+   or shared anonymous mapping (key set: the file's dev, inode and offset
+   of the word, or the creating process and serial of the mapping), 0 when
+   it is private memory (the per-process futex list), -EFAULT when no
+   guest mapping holds it.  try_only: take the registry lock with a
+   try-lock and return -EBUSY instead of waiting (signal context). */
+struct guest_futex_key;
+int guest_memory_futex_key(uintptr_t address,
+    struct guest_futex_key *key, int try_only);
 int guest_brk_initialize(uintptr_t initial_break);
 uintptr_t guest_brk_set(uintptr_t requested);
 
@@ -219,6 +229,10 @@ int guest_process_initialize(const char *emulator);
 /* The guest pid (guest_pid.h) at start-up, before any thread exists:
    0, or -1 with errno. */
 int guest_process_pid_initialize(void);
+/* A QNX pid's start time (the identity the pid and futex tables tell a
+   reused pid by), 0 when unknown; this process's own is cached.  Not with
+   the fd table lock held or in a guest_fd transient window. */
+uint64_t guest_process_identity(pid_t pid);
 uint32_t guest_process_personality(uint32_t persona);
 int guest_process_no_new_privs(void);
 void guest_process_set_no_new_privs(void);
@@ -394,6 +408,13 @@ int linux_socket_async_capable(int fd);
 int32_t linux_futex(uint32_t *address, uint32_t operation, uint32_t value,
     const void *guest_timeout, uint32_t *second_address, uint32_t bitset);
 int32_t linux_futex_wake(uint32_t *address, int count, uint32_t bitset);
+/* A wake without FUTEX_PRIVATE_FLAG, routed by the memory the word is in
+   (thread exit's clear_child_tid, robust lists): the number woken.
+   from_signal: from a signal handler, so no blocking lock (a busy mapping
+   registry skips the wake) and no wake of a private word (the process is
+   dying, its own waiters with it). */
+int32_t linux_futex_wake_routed(uint32_t *address, int count,
+    int from_signal);
 void linux_futex_after_fork(void);
 
 int guest_thread_initialize(void);

@@ -31,6 +31,20 @@ run_thread_guest clone-vfork-syscalls 15
 run_thread_guest futex-contention-stress 30
 run_thread_guest thread-lifecycle-stress 120
 
+# Futexes in shared memory across processes (Phase 6 part 2).  It runs
+# from inside the rootfs, so it can exec itself, and maps files in its
+# /tmp.
+echo "=== thread guest: futex-shared ==="
+futex_shared_copy=/tmp/linuxemu-fixture-futex-shared
+cp "$project_dir/guest-tests/fixtures/futex-shared-armhf" \
+    "$alpine_root$futex_shared_copy"
+"$linuxemu" --linuxemu-exec "$alpine_root" / \
+    "$alpine_root$futex_shared_copy" "$futex_shared_copy"
+status=$?
+rm -f "$alpine_root$futex_shared_copy"
+echo "futex-shared exit=$status expected=0"
+if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
+
 echo "=== thread guest: pthread-smoke-musl ==="
 LINUXEMU_ROOT="$alpine_root" "$timeout_command" -s 9 30 \
     "$linuxemu" "$musl_fixture"

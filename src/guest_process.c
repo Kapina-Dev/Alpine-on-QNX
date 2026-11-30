@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "guest_futex_table.h"
 #include "guest_pid.h"
 #include "linux_procfs_process.h"
 
@@ -16,7 +17,7 @@
 
 static char emulator_path[PATH_MAX];
 static char *host_arguments[MAX_EXEC_VECTOR + 6];
-static char *host_environment[MAX_EXEC_VECTOR + 16];
+static char *host_environment[MAX_EXEC_VECTOR + 20];
 /* Fd records carried into the new image (guest_fd_exec_records). */
 static char fd_records_variable[32768];
 static char personality_variable[48];
@@ -28,9 +29,11 @@ static char pending_variable[80];
 static char exec_close_variable[32 + GUEST_EXEC_CLOSE_MAX * 5];
 static char diagnostics_variable[PATH_MAX + 32];
 static char executable_variable[PATH_MAX + 32];
-/* The guest pid and the pid table's name, carried into the new image. */
+/* The guest pid and the pid and futex tables' names, carried into the
+   new image. */
 static char pid_variable[48];
 static char pid_table_variable[PATH_MAX + 32];
+static char futex_table_variable[PATH_MAX + 32];
 static char guest_executable_path[PATH_MAX];
 static char guest_image_path[PATH_MAX];
 static uint32_t guest_personality;
@@ -95,7 +98,7 @@ int guest_process_initialize(const char *emulator)
 static volatile pid_t identity_pid;
 static volatile uint64_t identity_start;
 
-static uint64_t pid_identity(pid_t pid)
+uint64_t guest_process_identity(pid_t pid)
 {
     uint64_t start;
     int self = pid == getpid();
@@ -136,7 +139,8 @@ int guest_process_pid_initialize(void)
     const char *value = getenv("LINUXEMU_GUEST_PID");
     int32_t carried = 0;
     int threaded = 0, error;
-    guest_pid_set_identity(pid_identity);
+    guest_pid_set_identity(guest_process_identity);
+    guest_futex_table_set_identity(guest_process_identity);
     if (value != 0 && value[0] != '\0') {
         /* "<id>", or "<id>+" when the old image had other threads. */
         char *end;
@@ -399,6 +403,14 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
             snprintf(pid_table_variable, sizeof(pid_table_variable),
                 "LINUXEMU_GUEST_PID_TABLE=%s", table);
             host_environment[environment_count++] = pid_table_variable;
+        }
+    }
+    {
+        const char *table = getenv("LINUXEMU_GUEST_FUTEX_TABLE");
+        if (table != 0 && table[0] != '\0') {
+            snprintf(futex_table_variable, sizeof(futex_table_variable),
+                "LINUXEMU_GUEST_FUTEX_TABLE=%s", table);
+            host_environment[environment_count++] = futex_table_variable;
         }
     }
     /* Records that do not fit are dropped: the fds still survive exec,
