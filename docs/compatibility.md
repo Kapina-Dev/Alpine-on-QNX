@@ -1038,7 +1038,10 @@ table starts at 4096 entries (a 128 KiB file) and grows four times over
 it is in use; with 262144 entries full, a `chown` or create that needs a
 new entry fails `ENOSPC` (`owner-store-full`). It stays small because
 QNX's `fork()` gets slower with every MiB of shared memory a process has
-mapped, and every guest process maps the store. The file never shrinks. It is
+mapped, and every guest process maps the store. A process opens and maps
+it only when it first needs an owner (a `stat` of a rootfs file, a `chown`
+or a create), so most short-lived processes never do. The file never
+shrinks. It is
 created on first use, rebuilt in place when full or damaged, and guarded by
 a lock word holding the pid of the process that holds it (a dead holder's
 pid is detected and the lock is taken over). Files outside the rootfs read

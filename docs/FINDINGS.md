@@ -3468,5 +3468,15 @@ root-only cost is opening the store at every exec: a native loop of the
 store's open took 1.8 ms each in `test-rootfs` (under
 `/accounts/1000/shared`, where a path lookup is slow: `stat` of the root
 0.74 ms, `open` of the store 0.66 ms, `fstat` 0.16 ms, `mmap` 0.19 ms);
-the stat is gone now, the rest stays. Opening the store on first use
-instead of at start-up would take it off `/bin/true`'s path; not done.
+the stat is gone now. The store is now opened on first use (the first
+lookup of a rootfs file's owner, or a `chown` or create) instead of at
+start-up, and `execve` reads the executable's owner only when it has the
+setuid or setgid bit (otherwise every fork child opened the store for
+that check). Re-measured (same method, 5 rounds, medians, ms):
+
+| Test | Pre-part | Part 3 (store opened on first use) | Change |
+| --- | --- | --- | --- |
+| 1000 x bare fork | 4041 | 4030 | -0.3% |
+| 200 x fork + exec `/bin/true` | 11411 | 11735 | +2.8% |
+
+Both are inside the 5% budget.
