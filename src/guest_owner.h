@@ -28,6 +28,11 @@ struct stat64;
    without touching the rootfs.  host_root NULL (no rootfs): the store is
    off, -ENOENT. */
 int guest_owner_open(const char *host_root);
+/* guest_owner_open with the root directory's dev and inode already known
+   (the core's guest_path_initialize stat): one stat fewer at every exec,
+   about 0.7 ms on a rootfs under /accounts/1000/shared. */
+int guest_owner_open_root(const char *host_root, uint64_t root_dev,
+    uint64_t root_ino);
 /* The start time of a QNX process, 0 when it can't be read: the core
    passes the same function the pid table uses (guest_pid_set_identity).
    It tells a lock holder that died from a live process that got its pid

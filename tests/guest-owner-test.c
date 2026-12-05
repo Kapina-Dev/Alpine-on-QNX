@@ -185,6 +185,16 @@ static int case_persist(void)
     CHECK(guest_owner_set(DEV, INO(11), 503, 504) == 0);
     CHECK(guest_owner_open(case_root) == 0);       /* unmap, map again */
     CHECK(got(INO(10), 501, 502));
+    {
+        /* The core's way: the root's dev and inode already known. */
+        struct stat64 root;
+        CHECK(stat64(case_root, &root) == 0);
+        CHECK(guest_owner_open_root(case_root, root.st_dev,
+            root.st_ino) == 0);
+        CHECK(guest_owner_enabled() && got(INO(11), 503, 504));
+        CHECK(guest_owner_open_root(NULL, 0, 0) == -ENOENT);
+        CHECK(guest_owner_open(case_root) == 0);
+    }
     CHECK(got(INO(11), 503, 504));
     CHECK(guest_owner_count() == 2);
     child = fork();

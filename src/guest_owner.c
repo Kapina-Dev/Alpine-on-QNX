@@ -1027,7 +1027,33 @@ static int create_store(const char *path)
     return create_in_place(path);
 }
 
+static int open_store(const char *host_root, const struct stat64 *root);
+
 int guest_owner_open(const char *host_root)
+{
+    struct stat64 status;
+    if (guest_cred_host_mode() || host_root == NULL)
+        return open_store(host_root, NULL);
+    if (stat64(host_root, &status) != 0) {
+        int result = -errno;
+        unmap_store();
+        root_known = 0;
+        diag("owner-store-off");
+        return result;
+    }
+    return open_store(host_root, &status);
+}
+
+int guest_owner_open_root(const char *host_root, uint64_t dev, uint64_t ino)
+{
+    struct stat64 status;
+    memset(&status, 0, sizeof(status));
+    status.st_dev = dev;
+    status.st_ino = ino;
+    return open_store(host_root, host_root != NULL ? &status : NULL);
+}
+
+static int open_store(const char *host_root, const struct stat64 *root)
 {
     struct stat64 status;
     int fd, result;
@@ -1039,16 +1065,12 @@ int guest_owner_open(const char *host_root)
     host_uid = (uint32_t)getuid();
 #endif
     if (guest_cred_host_mode()) return 0;
-    if (host_root == NULL) {
+    if (host_root == NULL || root == NULL) {
         result = -ENOENT;
         goto off;
     }
-    if (stat64(host_root, &status) != 0) {
-        result = -errno;
-        goto off;
-    }
-    root_dev = (uint32_t)status.st_dev;
-    root_ino = (uint64_t)status.st_ino;
+    root_dev = (uint32_t)root->st_dev;
+    root_ino = (uint64_t)root->st_ino;
     root_known = 1;
     if (snprintf(store_path, sizeof(store_path), "%s/%s", host_root,
             GUEST_OWNER_FILE) >= (int)sizeof(store_path)) {

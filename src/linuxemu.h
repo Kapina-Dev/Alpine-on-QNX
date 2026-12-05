@@ -229,6 +229,8 @@ int guest_path_fchdir(const char *host_path);
    -1 with ENOENT when it lies outside the root. */
 int guest_path_from_host(const char *host_path, char *output, size_t size);
 const char *guest_path_root(void);
+/* The root directory's stat, taken by guest_path_initialize. */
+const struct stat64 *guest_path_root_status(void);
 const char *guest_path_cwd(void);
 
 int guest_process_initialize(const char *emulator);

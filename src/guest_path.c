@@ -715,6 +715,11 @@ const char *guest_path_root(void)
     return root_path;
 }
 
+const struct stat64 *guest_path_root_status(void)
+{
+    return &root_status;
+}
+
 const char *guest_path_cwd(void)
 {
     return guest_cwd;
