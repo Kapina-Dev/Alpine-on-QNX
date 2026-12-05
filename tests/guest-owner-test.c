@@ -14,12 +14,14 @@
  * from this file, src/guest_owner.c, src/guest_cred.c and
  * src/linux_diagnostics.c.
  *
- * Cases: basic persist reset off collide crash full churn, and storm
- * (4 forked writers plus a reader on one store).
+ * Cases: basic persist reset off collide crash full churn reuse resetwait
+ * fallback rebuild rebuildcrash diag, and storm (4 forked writers plus a reader on one
+ * store).  The start-time identity is faked (fake_identity).
  */
 #define _QNX_SOURCE 1
 #define _LARGEFILE64_SOURCE 1
 #include "guest_owner.h"
+#include "linux_diagnostics.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -56,6 +58,24 @@ static int got(uint64_t ino, uint32_t uid, uint32_t gid)
     uint32_t u = 0xdead, g = 0xbeef;
     guest_owner_get(DEV, ino, &u, &g);
     return u == uid && g == gid;
+}
+
+/* A process's "start time": derived from its pid while it runs. */
+static uint64_t fake_identity(pid_t pid)
+{
+    if (pid <= 0 || kill(pid, 0) != 0) return 0;
+    return (uint64_t)pid * 1000u + 7u;
+}
+
+/* A live process unrelated to the store; kill it with SIGKILL. */
+static pid_t sleeper(void)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        alarm(60);
+        for (;;) pause();
+    }
+    return child;
 }
 
 static double now_seconds(void)
@@ -115,6 +135,15 @@ static int case_basic(void)
     CHECK(!guest_owner_hidden(root.st_dev, root.st_ino + 1,
         GUEST_OWNER_FILE));
     CHECK(!guest_owner_hidden(root.st_dev, root.st_ino, ".linuxemu-ownersx"));
+    /* Creation temp names are the name, ".", decimal digits: only those. */
+    CHECK(guest_owner_hidden(root.st_dev, root.st_ino, ".linuxemu-owners.123"));
+    CHECK(!guest_owner_hidden(root.st_dev, root.st_ino, ".linuxemu-owners."));
+    CHECK(!guest_owner_hidden(root.st_dev, root.st_ino,
+        ".linuxemu-owners.tmp"));
+    CHECK(!guest_owner_hidden(root.st_dev, root.st_ino,
+        ".linuxemu-owners.12x"));
+    CHECK(guest_owner_on_rootfs(root.st_dev));
+    CHECK(!guest_owner_on_rootfs(root.st_dev + 1));
 
     /* apply: rootfs files read the store, others by the QNX owner. */
     guest_owner_test_host_uid(4242);
@@ -393,6 +422,320 @@ static int case_churn(void)
     return 0;
 }
 
+/* Wait up to limit seconds for child: 1 and *status when it ended. */
+static int wait_for(pid_t child, double limit, int *status)
+{
+    double start = now_seconds();
+    for (;;) {
+        pid_t done = waitpid(child, status, WNOHANG);
+        if (done == child) return 1;
+        if (done < 0 || now_seconds() - start > limit) return 0;
+        usleep(10000);
+    }
+}
+
+/* The lock holder's identity: a live holder is waited for; a holder whose
+   pid now names a process with another start time (pid reuse) is dead,
+   and its lock is taken within a second. */
+static int case_reuse(void)
+{
+    pid_t live, writer;
+    int status;
+    double start;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    live = sleeper();
+    CHECK(live > 0);
+    guest_owner_test_lock((uint32_t)live, fake_identity(live));
+    writer = fork();
+    CHECK(writer >= 0);
+    if (writer == 0) _exit(guest_owner_set(DEV, INO(50), 1, 1) == 0 ? 0 : 3);
+    CHECK(!wait_for(writer, 0.5, &status));        /* waits for the holder */
+    guest_owner_test_lock(0, 0);
+    CHECK(wait_for(writer, 5.0, &status));
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(got(INO(50), 1, 1));
+
+    guest_owner_test_lock((uint32_t)live, fake_identity(live) + 1);
+    writer = fork();
+    CHECK(writer >= 0);
+    if (writer == 0) _exit(guest_owner_set(DEV, INO(51), 2, 2) == 0 ? 0 : 3);
+    start = now_seconds();
+    if (!wait_for(writer, 1.5, &status)) {
+        kill(writer, SIGKILL);
+        waitpid(writer, &status, 0);
+        kill(live, SIGKILL);
+        waitpid(live, &status, 0);
+        CHECK(!"the reused pid's lock was not taken over");
+    }
+    printf("guest_owner_test.reuse takeover_seconds=%.3f\n",
+        now_seconds() - start);
+    CHECK(now_seconds() - start < 1.0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(got(INO(51), 2, 2));
+    CHECK(got(INO(50), 1, 1));
+    kill(live, SIGKILL);
+    waitpid(live, &status, 0);
+    return 0;
+}
+
+/* A store to reset (copied to another root) whose lock a live process
+   holds: the reset waits for it, however long, and goes ahead once the
+   holder is dead. */
+static int case_resetwait(void)
+{
+    char moved[600], from[700], to[700];
+    pid_t live, opener;
+    int status;
+    double start;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(guest_owner_set(DEV, INO(60), 3, 4) == 0);
+    live = sleeper();
+    CHECK(live > 0);
+    guest_owner_test_lock((uint32_t)live, fake_identity(live));
+    snprintf(moved, sizeof(moved), "%s/copy", case_root);
+    CHECK(mkdir(moved, 0755) == 0);
+    snprintf(from, sizeof(from), "%s/%s", case_root, GUEST_OWNER_FILE);
+    snprintf(to, sizeof(to), "%s/%s", moved, GUEST_OWNER_FILE);
+    CHECK(copy_file(from, to) == 0);
+    guest_owner_test_lock(0, 0);
+    opener = fork();
+    CHECK(opener >= 0);
+    if (opener == 0) {
+        if (guest_owner_open(moved) != 0 || !guest_owner_enabled()) _exit(3);
+        if (!got(INO(60), 0, 0) || guest_owner_count() != 0) _exit(4);
+        _exit(0);
+    }
+    /* OWNER_RESETWAIT_SECONDS (default 5): how long the reset must keep
+       waiting. */
+    if (wait_for(opener, getenv("OWNER_RESETWAIT_SECONDS") != NULL ?
+            atof(getenv("OWNER_RESETWAIT_SECONDS")) : 5.0, &status)) {
+        fprintf(stderr, "resetwait: opener ended early, status %#x\n",
+            status);
+        kill(live, SIGKILL);
+        waitpid(live, &status, 0);
+        CHECK(!"the reset took the lock from a live holder");
+    }
+    kill(live, SIGKILL);
+    waitpid(live, &status, 0);
+    start = now_seconds();
+    CHECK(wait_for(opener, 2.0, &status));
+    CHECK(now_seconds() - start < 1.5);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(got(INO(60), 3, 4));                     /* the original kept */
+    return 0;
+}
+
+/* Creation when link() fails: the store is made in place, and one that
+   another process made meanwhile is never replaced. */
+static int case_fallback(void)
+{
+    char fresh[600], path[700];
+    struct stat64 status;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(guest_owner_set(DEV, INO(70), 7, 8) == 0);
+    /* Seen as missing, then link fails: the existing store stays. */
+    guest_owner_test_faults(1 | 2);
+    CHECK(guest_owner_open(case_root) == 0);
+    guest_owner_test_faults(0);
+    CHECK(guest_owner_enabled());
+    CHECK(got(INO(70), 7, 8));
+    CHECK(guest_owner_count() == 1);
+    snprintf(path, sizeof(path), "%s/%s.%d", case_root, GUEST_OWNER_FILE,
+        (int)getpid());
+    CHECK(stat64(path, &status) != 0 && errno == ENOENT); /* no temp left */
+    /* A fresh root where link fails: made in place, and it persists. */
+    snprintf(fresh, sizeof(fresh), "%s/fresh", case_root);
+    CHECK(mkdir(fresh, 0755) == 0);
+    guest_owner_test_faults(2);
+    CHECK(guest_owner_open(fresh) == 0);
+    guest_owner_test_faults(0);
+    CHECK(guest_owner_enabled());
+    CHECK(guest_owner_set(DEV, INO(71), 9, 9) == 0);
+    CHECK(guest_owner_open(fresh) == 0);
+    CHECK(got(INO(71), 9, 9));
+    snprintf(path, sizeof(path), "%s/%s", fresh, GUEST_OWNER_FILE);
+    CHECK(stat64(path, &status) == 0 && (status.st_mode & 0777) == 0600);
+    return 0;
+}
+
+#define REBUILD_KEEP 100
+
+/* Fill the table, delete all but the last REBUILD_KEEP keys (the most
+   displaced ones), with a reader checking those meanwhile: then a miss
+   touches fewer than 4096 slots and inserts work. */
+static int case_rebuild(void)
+{
+    pid_t reader;
+    int i, status, result;
+    unsigned walk, worst = 0;
+    double start = now_seconds();
+    volatile int *stop;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    for (i = 0; i < CAPACITY; i++) {
+        result = guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 5);
+        if (result != 0) fprintf(stderr, "rebuild: set %d -> %d\n", i, result);
+        CHECK(result == 0);
+    }
+    CHECK(guest_owner_count() == CAPACITY);
+    stop = mmap(NULL, sizeof(int), PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANON, -1, 0);
+    CHECK(stop != MAP_FAILED);
+    *stop = 0;
+    reader = fork();
+    CHECK(reader >= 0);
+    if (reader == 0) {
+        unsigned zero = 0, reads = 0;
+        alarm(300);
+        while (!*stop) {
+            int k = CAPACITY - REBUILD_KEEP + (int)(reads % REBUILD_KEEP);
+            uint32_t u, g;
+            guest_owner_get(DEV, INO(k), &u, &g);
+            if (u == 0 && g == 0) zero++;
+            else if (u != (uint32_t)k + 1 || g != 5) _exit(6); /* wrong */
+            reads++;
+        }
+        printf("guest_owner_test.rebuild reader_reads=%u read_as_absent=%u\n",
+            reads, zero);
+        fflush(stdout);
+        _exit(0);
+    }
+    for (i = 0; i < CAPACITY - REBUILD_KEEP; i++)
+        guest_owner_forget(DEV, INO(i));
+    *stop = 1;
+    CHECK(waitpid(reader, &status, 0) == reader);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(guest_owner_count() == REBUILD_KEEP);
+    for (i = 0; i < 2000; i++) {
+        CHECK(got(INO(CAPACITY + 1000 + i), 0, 0));
+        walk = guest_owner_test_last_walk();
+        if (walk > worst) worst = walk;
+    }
+    printf("guest_owner_test.rebuild worst_miss_walk=%u rebuilds=%u "
+        "used=%d seconds=%.1f\n", worst, guest_owner_test_rebuilds(),
+        guest_owner_test_used_slots(), now_seconds() - start);
+    CHECK(worst < 4096);
+    for (i = CAPACITY - REBUILD_KEEP; i < CAPACITY; i++)
+        CHECK(got(INO(i), (uint32_t)i + 1, 5));
+    for (i = 0; i < 1000; i++)
+        CHECK(guest_owner_set(DEV, INO(CAPACITY + i), 11, 12) == 0);
+    for (i = 0; i < 1000; i++)
+        CHECK(got(INO(CAPACITY + i), 11, 12));
+    CHECK(guest_owner_count() == REBUILD_KEEP + 1000);
+    return 0;
+}
+
+/* A writer dies inside a rebuild, mid-move (the entry in both slots):
+   readers wait, take over and redo the rebuild; nothing is lost or
+   duplicated. */
+static int case_rebuildcrash(void)
+{
+    pid_t child;
+    int i, status, progress;
+    volatile int *done;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    for (i = 0; i < CAPACITY; i++)
+        CHECK(guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 5) == 0);
+    done = mmap(NULL, sizeof(int), PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANON, -1, 0);
+    CHECK(done != MAP_FAILED);
+    *done = -1;
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        guest_owner_test_die_at(3);
+        for (i = 0; i < CAPACITY - REBUILD_KEEP; i++) {
+            *done = i;                 /* being forgotten */
+            guest_owner_forget(DEV, INO(i));
+        }
+        _exit(9);                      /* no rebuild moved anything */
+    }
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    progress = *done;
+    CHECK(progress > 0);
+    for (i = 0; i < CAPACITY; i++)
+        CHECK(got(INO(i), i <= progress ? 0 : (uint32_t)i + 1,
+            i <= progress ? 0 : 5));
+    CHECK(guest_owner_count() == CAPACITY - progress - 1);
+    printf("guest_owner_test.rebuildcrash died_at_key=%d used=%d\n",
+        progress, guest_owner_test_used_slots());
+    for (i = progress + 1; i < CAPACITY; i++)
+        guest_owner_forget(DEV, INO(i));
+    CHECK(guest_owner_count() == 0);
+    CHECK(guest_owner_test_used_slots() == 0);
+    return 0;
+}
+
+/* The diagnostics lines: owner-store-off (root not writable; no root),
+   owner-store-reset (identity mismatch). */
+static int diag_has(const char *detail)
+{
+    static char text[16384];
+    char buffer[4096], want[128];
+    uint32_t cursor = 0;
+    size_t n, length = 0;
+    while ((n = linux_diag_format(buffer, sizeof(buffer), "owner-test",
+            (int32_t)getpid(), &cursor)) != 0 &&
+            length + n < sizeof(text)) {
+        memcpy(text + length, buffer, n);
+        length += n;
+    }
+    text[length] = '\0';
+    snprintf(want, sizeof(want), "detail=%s ", detail);
+    return strstr(text, want) != NULL;
+}
+
+static int case_diag(void)
+{
+    char moved[600], from[700], to[700];
+    struct stat64 status;
+
+    linux_diag_set_enabled(1);
+    CHECK(!diag_has("owner-store-off") && !diag_has("owner-store-reset"));
+    CHECK(chmod(case_root, 0555) == 0);
+    CHECK(guest_owner_open(case_root) < 0);
+    CHECK(chmod(case_root, 0755) == 0);
+    CHECK(diag_has("owner-store-off"));
+    linux_diag_reset();
+    /* No rootfs: off, said so; the real user's files read 0:0. */
+    CHECK(guest_owner_open(NULL) == -ENOENT);
+    CHECK(diag_has("owner-store-off"));
+    CHECK(!guest_owner_enabled());
+    guest_owner_test_host_uid(4242);
+    memset(&status, 0, sizeof(status));
+    status.st_dev = 0x2800;
+    status.st_ino = 5;
+    status.st_uid = 4242;
+    status.st_gid = 4243;
+    guest_owner_apply(&status);
+    CHECK(status.st_uid == 0 && status.st_gid == 0);
+    status.st_uid = 3000;
+    status.st_gid = 3001;
+    guest_owner_apply(&status);
+    CHECK(status.st_uid == 3000 && status.st_gid == 3001);
+    CHECK(guest_owner_set(DEV, INO(80), 1, 1) == -EPERM);
+    CHECK(guest_owner_on_rootfs(0x2800));          /* unknown: the store's */
+    /* A copied store is reset, and says so; a fresh one does not. */
+    linux_diag_reset();
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(!diag_has("owner-store-reset"));
+    CHECK(guest_owner_set(DEV, INO(81), 1, 1) == 0);
+    snprintf(moved, sizeof(moved), "%s/copy", case_root);
+    CHECK(mkdir(moved, 0755) == 0);
+    snprintf(from, sizeof(from), "%s/%s", case_root, GUEST_OWNER_FILE);
+    snprintf(to, sizeof(to), "%s/%s", moved, GUEST_OWNER_FILE);
+    CHECK(copy_file(from, to) == 0);
+    CHECK(guest_owner_open(moved) == 0);
+    CHECK(diag_has("owner-store-reset"));
+    CHECK(!diag_has("owner-store-off"));
+    return 0;
+}
+
 /* storm: 4 writers, 5000 ops each.  Writer w owns keys w*1000..w*1000+999
    (uid random, gid = uid ^ TEAR, so a torn pair is visible) and sets the
    shared keys 9000..9199 to (its pid, its tag w+1).  A reader checks every
@@ -553,6 +896,12 @@ static const struct test_case cases[] = {
     { "crash", case_crash },
     { "full", case_full },
     { "churn", case_churn },
+    { "reuse", case_reuse },
+    { "resetwait", case_resetwait },
+    { "fallback", case_fallback },
+    { "rebuild", case_rebuild },
+    { "rebuildcrash", case_rebuildcrash },
+    { "diag", case_diag },
     { "storm", case_storm },
 };
 #define CASE_COUNT ((int)(sizeof(cases) / sizeof(cases[0])))
@@ -583,6 +932,7 @@ static int run_case(const char *base, const struct test_case *c)
     if (child < 0) return 1;
     if (child == 0) {
         current_case = c->name;
+        guest_owner_set_identity(fake_identity);
         result = c->run();
         fflush(stdout);
         _exit(result);
