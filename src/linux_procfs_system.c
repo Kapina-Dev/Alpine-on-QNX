@@ -1266,6 +1266,8 @@ static int generate_status(struct procfs_buffer *b)
     uint64_t kb = procfs_page_bytes() / 1024u;
     uint32_t pending[2] = { 0, 0 }, blocked[2] = { 0, 0 };
     uint32_t shared[2], ignored[2], caught[2], cpus[8] = { 0 };
+    /* host-mode values: outside host mode every id below is overwritten
+       from the guest credentials before the status is written */
     uid_t euid = geteuid();
     gid_t egid = getegid();
     gid_t groups[NGROUPS_MAX];

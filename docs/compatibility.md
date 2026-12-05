@@ -1008,7 +1008,7 @@ one. At most 64 supplementary groups are kept.
 `Gid`, `Groups`, `CapEff` and the other `Cap` lines), `/proc/<pid>` owners,
 `si_uid` in signal frames and `signalfd` records, and `SO_PEERCRED` and
 `SCM_CREDENTIALS`. Other guest processes' ids are read from the shared pid
-table (`-v2`); a process's saved and filesystem ids read there as its
+table (`-v3`); a process's saved and filesystem ids read there as its
 effective ids, and other processes' `Cap` lines read 0. `SO_PEERCRED` ids
 are read when the call is made, not when the peer connected. A native QNX
 process in `/proc` keeps its real QNX ids.

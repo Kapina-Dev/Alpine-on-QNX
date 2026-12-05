@@ -31,7 +31,8 @@
     .endm
 
 _start:
-    /* 10: getpriority is 20 - nice; setpriority 5 gives 15; -5 is EACCES */
+    /* 10: getpriority is 20 - nice; setpriority 5 gives 15; -5 is EACCES for a
+       non-root euid and works for the root guest */
     mov r0, #0
     mov r1, #0
     sys 96
@@ -207,11 +208,26 @@ _start:
     ldr r1, =capdata
     sys 184
     want 0, f15
-    /* the guest starts as root (Phase 6 part 3): a full effective set */
+    /* the guest starts as root (Phase 6 part 3): effective and permitted
+       sets are all 41 capabilities (0xffffffff, 0x1ff), nothing inherited */
     ldr r1, =capdata
+    mvn r3, #0
     ldr r2, [r1]
+    cmp r2, r3
+    bne f15
+    ldr r2, [r1, #4]
+    cmp r2, r3
+    bne f15
+    ldr r2, [r1, #8]
     cmp r2, #0
-    beq f15
+    bne f15
+    ldr r3, =0x1ff
+    ldr r2, [r1, #12]
+    cmp r2, r3
+    bne f15
+    ldr r2, [r1, #16]
+    cmp r2, r3
+    bne f15
     ldr r1, =caphdr
     ldr r2, =0x12345678
     str r2, [r1]

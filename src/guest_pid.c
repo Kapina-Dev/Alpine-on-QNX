@@ -3,7 +3,7 @@
  *
  * LAYOUT
  *
- * One /dev/shmem object per user ("/linuxemu-pids-<uid>-v2", or
+ * One /dev/shmem object per user ("/linuxemu-pids-<uid>-v3", or
  * LINUXEMU_GUEST_PID_TABLE), zero-filled at creation, which is a valid
  * empty table:
  *   header   magic, the shared next-id cursor, the shared sequence counter
@@ -13,7 +13,7 @@
  *            exclusively: key (pid, tid), claimant pid, incarnation `inc`,
  *            the subject process's start time (two words), and the
  *            guest ids the process published: ruid, euid, rgid, egid and
- *            the word `cred_set` that says they are valid
+ *            ruid last (CRED_UNSET: not published)
  *   index    BUCKETS words, the reverse index key -> id.  A key may sit in
  *            any of the WINDOW buckets from hash(key); every search scans
  *            the whole window, so emptying a bucket never cuts a chain and
@@ -165,7 +165,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TABLE_MAGIC 0x4c505432u          /* "LPT2", layout v2 */
+#define TABLE_MAGIC 0x4c505433u          /* "LPT3", layout v3 */
 #define IDS (GUEST_PID_MAX - 2)
 #define BUCKETS (1u << 17)
 #define WINDOW 64u
@@ -193,13 +193,17 @@ struct slot {
     /* The guest ids of a Linuxemu process (guest_pid_set_cred).  Plain
        stores by the owning process only, never part of the protocol: a
        reader may see a mix of old and new values across the four words
-       for an instant, which is acceptable.  Written as 0 while the slot
-       is CLAIMING, so a claimed slot never shows a previous occupant's
-       ids; cred_set is 1 once the owner published. */
+       for an instant, which is acceptable.  ruid is CRED_UNSET while the
+       slot is CLAIMING, so a claimed slot never shows a previous
+       occupant's ids, and it is stored last once the owner published
+       (Linux has no uid -1).  The slot is 48 bytes: QNX fork() costs
+       about 0.2 ms per touched MiB of shared memory and the ids cycle
+       through every slot, so the table grows no more than it must. */
     volatile uint32_t ruid, euid, rgid, egid;
-    volatile uint32_t cred_set;
-    uint32_t reserved[2];
+    uint32_t reserved;
 };
+
+#define CRED_UNSET 0xffffffffu
 
 struct table {
     volatile uint32_t magic;
@@ -241,7 +245,7 @@ int guest_pid_open(void)
         if (strlen(env) >= sizeof(name)) return -ENAMETOOLONG;
         strcpy(name, env);
     } else {
-        snprintf(name, sizeof(name), "/linuxemu-pids-%u-v2",
+        snprintf(name, sizeof(name), "/linuxemu-pids-%u-v3",
             (unsigned)getuid());
     }
     fd = shm_open(name, O_RDWR | O_CREAT, 0600);
@@ -701,14 +705,13 @@ static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity,
         /* Before PENDING: no stale ids.  A fork's claim (either side)
            writes the parent's ids, the child's own at fork, so no one
            sees the child without ids before it publishes. */
-        slot->cred_set = 0;
-        slot->ruid = cred != NULL ? cred[0] : 0;
+        slot->ruid = CRED_UNSET;
         slot->euid = cred != NULL ? cred[1] : 0;
         slot->rgid = cred != NULL ? cred[2] : 0;
         slot->egid = cred != NULL ? cred[3] : 0;
         if (cred != NULL) {
             __sync_synchronize();
-            slot->cred_set = 1;
+            slot->ruid = cred[0];
         }
         if (__sync_val_compare_and_swap(&slot->ctl, CTL_CLAIMING
                 | (uint32_t)me, make_ctl(ST_PENDING, inc))
@@ -900,19 +903,18 @@ int guest_pid_set_cred(uint32_t ruid, uint32_t euid, uint32_t rgid,
     struct slot *slot;
     if (table == NULL || !valid_id(self_id)) return -ESRCH;
     slot = &table->slots[self_id];
-    slot->ruid = ruid;
     slot->euid = euid;
     slot->rgid = rgid;
     slot->egid = egid;
     __sync_synchronize();
-    slot->cred_set = 1;
+    slot->ruid = ruid;
     return 0;
 }
 
 int guest_pid_cred(int32_t id, uint32_t out[4])
 {
     struct slot *slot;
-    uint32_t ctl, again, v[4], set;
+    uint32_t ctl, again, v[4];
     int tid;
     /* A reader never opens (or creates) the table: none mapped, no ids. */
     if (!valid_id(id) || table == NULL) return -ESRCH;
@@ -925,13 +927,12 @@ int guest_pid_cred(int32_t id, uint32_t out[4])
         v[1] = slot->euid;
         v[2] = slot->rgid;
         v[3] = slot->egid;
-        set = slot->cred_set;
         __sync_synchronize();
         again = slot->ctl;
     } while (again != ctl);
     if (ctl_state(ctl) != ST_LIVE && ctl_state(ctl) != ST_EXEC)
         return -ESRCH;
-    if (tid != 0 || set == 0) return -ESRCH;
+    if (tid != 0 || v[0] == CRED_UNSET) return -ESRCH;
     out[0] = v[0]; out[1] = v[1]; out[2] = v[2]; out[3] = v[3];
     return 0;
 }

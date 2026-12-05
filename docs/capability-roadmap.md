@@ -1201,7 +1201,7 @@ Guest user and group ids and a report-only file owner store, on branch
   `setgroups`, `setfsuid` and the rest), capabilities (stored only) and
   the exec rules (setuid and setgid bits, saved ids) follow Linux
   (`src/guest_cred.c`); ids cross `fork` and `execve`.
-- A shared view: pid table `-v2` carries each process's ids, read by
+- A shared view: pid table `-v3` carries each process's ids, read by
   `/proc`, `si_uid`, `ssi_uid` and `SO_PEERCRED`.
 - The owner store `<rootfs>/.linuxemu-owners` (`src/guest_owner.c`): `stat`,
   `chown`, file creation, `unlink`/`rename` and `access` use stored owners;

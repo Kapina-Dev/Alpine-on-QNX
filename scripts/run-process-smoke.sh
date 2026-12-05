@@ -106,7 +106,7 @@ run_rootfs_fixture vfork-wait
 # host side: the guest's /dev/shmem is inside the rootfs, so only here can
 # we see that the user's real table was left alone, even by the image that
 # "env -i" started with an empty environment.
-real_pid_table=/dev/shmem/linuxemu-pids-$(id -u)-v2
+real_pid_table=/dev/shmem/linuxemu-pids-$(id -u)-v3
 pid_table_state()
 {
     if [ -e "$real_pid_table" ]; then ls -ln "$real_pid_table"

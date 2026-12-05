@@ -1,6 +1,6 @@
 # Sourced by every harness that runs a Linuxemu core, after setting
 # guest_pid_table_harness to its own short name.  Tests never touch the
-# user's real pid table (/dev/shmem/linuxemu-pids-<uid>-v2) or shared
+# user's real pid table (/dev/shmem/linuxemu-pids-<uid>-v3) or shared
 # futex waiter table (/dev/shmem/linuxemu-futex-<uid>-v1): unless a caller
 # (run-full-regression.sh, say) already chose them, this run gets its own,
 # /linuxemu-pids-test-<harness>-<shell pid> and

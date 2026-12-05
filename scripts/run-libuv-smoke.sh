@@ -89,7 +89,8 @@ timed()
 # uv <diagnostics file> [args...]: run uv_run_tests in the guest from
 # /tmp/linuxemu-libuv.  libuv's runner refuses to run as root, and the guest
 # starts as root since Phase 6 part 3: LINUXEMU_GUEST_UID=host gives it the
-# real (ordinary) ids, as before.
+# real (ordinary) ids, as before.  So libuv runs in host mode: the guest-root
+# path is covered by the other suites, not by libuv.
 uv()
 {
     uv_diagnostics=$1

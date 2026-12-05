@@ -19,7 +19,7 @@
 enum guest_pid_kind { GUEST_PID_PROCESS = 1, GUEST_PID_THREAD = 2 };
 
 /* Map the table named by LINUXEMU_GUEST_PID_TABLE or the default
-   "/linuxemu-pids-<uid>-v2", creating it if absent.  0 / -errno. */
+   "/linuxemu-pids-<uid>-v3", creating it if absent.  0 / -errno. */
 int guest_pid_open(void);
 
 /* Get-or-create the id of a QNX process (tid 0) or thread.  Idempotent:

@@ -3393,7 +3393,8 @@ that expected the old ids, and one flake:
   `run-linuxemu-smoke.sh` no longer expects the `capset-nonzero` report (a
   root guest may set capabilities).
 - `run-libuv-smoke.sh`: libuv's runner refuses to run as root; the runner
-  sets `LINUXEMU_GUEST_UID=host` for its guests.
+  sets `LINUXEMU_GUEST_UID=host` for its guests (so the libuv tests run in
+  host mode and do not cover the guest-root path).
 - `run-package-smoke.sh`: `apk add` now runs without `--no-chown` and the
   installed `/usr/bin/nano` must read 0:0.
 - `procfs-bench` check 10 (average pass above 250 ms for 20 children): 286
@@ -3424,7 +3425,19 @@ first batch has cold-cache outliers on the pre-part core.
 | 200 x fork + exec `/bin/true` | 11311 (11794) | 12001 (12517) | +6.1% (+6.1%) |
 | 1000 x bare fork | 3968 (4090) | 4206 (4290) | +6.0% (+4.9%) |
 
-Fork and fork plus exec cost about 6% more, over the 5% budget: a fork now
-copies the parent's published ids into the child's pid slot, exec stats the
-executable and encodes the credentials into the environment, and each
-process publishes its ids. Not optimised in this part.
+Fork and fork plus exec cost about 6% more, over the 5% budget. The
+controller's native probe found QNX `fork()` costs about 0.2 ms more per
+touched MiB of shared memory, and the pid-table slot had doubled from 32 to
+64 bytes. The fix round cut the slot to 48 bytes (four id words, the
+unpublished mark is `ruid` = 0xffffffff, the table is now `-v3`), and added
+a bounded retry of `fork()` on `EINVAL` (16 tries, like the EBADF retry).
+Re-measured (5 rounds, cores alternated, medians, ms):
+
+| Test | Pre-part | Part 3 (48-byte slot) | Change |
+| --- | --- | --- | --- |
+| 200 x fork + exec `/bin/true` | 11343 | 12118 | +6.8% |
+| 1000 x bare fork | 4044 | 4348 | +7.5% |
+
+No improvement (the numbers moved by noise): the slot size is not the
+cause, or not the only one. Not investigated further in this round;
+`fork-fd-churn` 0 failures in 30 solo runs after the EINVAL retry.

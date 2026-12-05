@@ -343,6 +343,11 @@ static int32_t linux_host_result(int result)
    Measured: about 1 in 3 attempts succeeds under continuous fd churn, so the
    bound is only a guard against an fd that is genuinely broken. */
 #define FORK_EBADF_RETRIES 1000
+/* The same fd-table race occasionally gives EINVAL (the fork-fd-churn
+   fixture sees it, more often when fork is slower); a failed fork creates
+   no child, so it is retried too, a few times only: a persistent EINVAL is
+   a real error. */
+#define FORK_EINVAL_RETRIES 16
 
 /* QNX dup2 is close plus dup, not atomic against another thread closing or
    replacing the destination: it fails with EBADF or EINVAL.  Linux orders
@@ -513,8 +518,17 @@ static int32_t linux_fork_process(ucontext_t *context, uint32_t child_stack,
        the fork; the child's copy of the lock is reset in guest_fd_after_fork
        (guest_thread_after_fork). */
     guest_fd_transient_exclusive_begin();
-    do process = fork();
-    while (process < 0 && errno == EBADF && ++attempts < FORK_EBADF_RETRIES);
+    {
+        int einval_retries = 0;
+        for (;;) {
+            process = fork();
+            if (process >= 0) break;
+            if (errno == EBADF && ++attempts < FORK_EBADF_RETRIES) continue;
+            if (errno == EINVAL && ++einval_retries <= FORK_EINVAL_RETRIES)
+                continue;
+            break;
+        }
+    }
     if (process != 0) guest_fd_transient_exclusive_end();
     if (process < 0) {
         int saved_errno = errno;
