@@ -10,6 +10,7 @@
 #include "linux_procfs.h"
 #include "linux_procfs_process.h"
 #include "guest_fd.h"
+#include "guest_cred.h"
 #include "guest_pid.h"
 #include "linux_netif.h"
 
@@ -1199,8 +1200,8 @@ static int cpus_allowed(struct procfs_buffer *b, const uint32_t words[8])
 
 /* Linux 5.15's status, in the pinned key order, for self and others.  No
    source, so 0: Ngid, TracerPid, FDSize, VmPeak, VmLck, VmPin, VmHWM,
-   RssShmem, VmData, VmStk, VmLib, VmPTE, VmSwap, the SigQ limit, every Cap
-   set (Linuxemu reports no capabilities), Seccomp (never enabled) and the
+   RssShmem, VmData, VmStk, VmLib, VmPTE, VmSwap, the SigQ limit, CapAmb,
+   the Cap sets of another process (not in its slot), Seccomp (never enabled) and the
    context switches.  The Name is escaped as proc_task_name(..., true):
    newline and backslash only. */
 int procfs_write_status(struct procfs_buffer *b,
@@ -1246,7 +1247,9 @@ int procfs_write_status(struct procfs_buffer *b,
             v->threads, v->sigq, (unsigned long long)v->pending,
             (unsigned long long)v->shared, (unsigned long long)v->blocked,
             (unsigned long long)v->ignored, (unsigned long long)v->caught,
-            0ull, 0ull, 0ull, 0ull, 0ull, v->no_new_privs);
+            (unsigned long long)v->cap_inh, (unsigned long long)v->cap_prm,
+            (unsigned long long)v->cap_eff, (unsigned long long)v->cap_bnd,
+            0ull, v->no_new_privs);
     if (result == 0) result = cpus_allowed(b, v->cpus);
     if (result == 0)
         result = procfs_printf(b, "voluntary_ctxt_switches:\t0\n"
@@ -1265,6 +1268,7 @@ static int generate_status(struct procfs_buffer *b)
     uid_t euid = geteuid();
     gid_t egid = getegid();
     gid_t groups[NGROUPS_MAX];
+    const struct guest_cred *cred = guest_cred_self();
     int result, count;
 
     if (procfs_is_other()) return procfs_other_status(b);
@@ -1275,7 +1279,13 @@ static int generate_status(struct procfs_buffer *b)
     guest_signal_ignored_mask(ignored);
     guest_signal_handled_mask(caught);
     (void)linux_resource_cpus_allowed(cpus, 8);
-    count = getgroups(NGROUPS_MAX, groups);
+    if (guest_cred_host_mode()) {
+        count = getgroups(NGROUPS_MAX, groups);
+    } else {
+        for (count = 0; count < cred->group_count && count < NGROUPS_MAX;
+                ++count)
+            groups[count] = (gid_t)cred->groups[count];
+    }
 
     memset(&v, 0, sizeof(v));
     v.name = s.thread.name;
@@ -1304,6 +1314,16 @@ static int generate_status(struct procfs_buffer *b)
     v.caught = words64(caught);
     v.no_new_privs = guest_process_no_new_privs();
     v.cpus = cpus;
+    if (!guest_cred_host_mode()) {
+        v.uid[0] = cred->uid[0]; v.uid[1] = cred->uid[1];
+        v.uid[2] = cred->uid[2]; v.uid[3] = cred->uid[3];
+        v.gid[0] = cred->gid[0]; v.gid[1] = cred->gid[1];
+        v.gid[2] = cred->gid[2]; v.gid[3] = cred->gid[3];
+        v.cap_inh = (uint64_t)cred->inh[1] << 32 | cred->inh[0];
+        v.cap_prm = (uint64_t)cred->prm[1] << 32 | cred->prm[0];
+        v.cap_eff = (uint64_t)cred->eff[1] << 32 | cred->eff[0];
+        v.cap_bnd = (uint64_t)cred->bnd[1] << 32 | cred->bnd[0];
+    }
     return procfs_write_status(b, &v);
 }
 

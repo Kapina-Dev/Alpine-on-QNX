@@ -147,6 +147,7 @@ struct procfs_status_values {
     uint64_t pending, shared, blocked, ignored, caught;
     int no_new_privs;
     const uint32_t *cpus;
+    uint64_t cap_inh, cap_prm, cap_eff, cap_bnd;   /* CapAmb is 0 */
 };
 int procfs_write_status(struct procfs_buffer *b,
     const struct procfs_status_values *v);

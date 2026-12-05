@@ -3,7 +3,7 @@
  *
  * LAYOUT
  *
- * One /dev/shmem object per user ("/linuxemu-pids-<uid>-v1", or
+ * One /dev/shmem object per user ("/linuxemu-pids-<uid>-v2", or
  * LINUXEMU_GUEST_PID_TABLE), zero-filled at creation, which is a valid
  * empty table:
  *   header   magic, the shared next-id cursor, the shared sequence counter
@@ -11,7 +11,9 @@
  *            control word `ctl`, the only word whose value carries state,
  *            and plain fields written only while the writer owns the slot
  *            exclusively: key (pid, tid), claimant pid, incarnation `inc`,
- *            the subject process's start time (two words)
+ *            the subject process's start time (two words), and the
+ *            guest ids the process published: ruid, euid, rgid, egid and
+ *            the word `cred_set` that says they are valid
  *   index    BUCKETS words, the reverse index key -> id.  A key may sit in
  *            any of the WINDOW buckets from hash(key); every search scans
  *            the whole window, so emptying a bucket never cuts a chain and
@@ -163,7 +165,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TABLE_MAGIC 0x4c505431u          /* "LPT1", layout v1 */
+#define TABLE_MAGIC 0x4c505432u          /* "LPT2", layout v2 */
 #define IDS (GUEST_PID_MAX - 2)
 #define BUCKETS (1u << 17)
 #define WINDOW 64u
@@ -188,7 +190,15 @@ struct slot {
     volatile uint32_t inc;
     volatile uint32_t start_lo;
     volatile uint32_t start_hi;
-    uint32_t reserved;
+    /* The guest ids of a Linuxemu process (guest_pid_set_cred).  Plain
+       stores by the owning process only, never part of the protocol: a
+       reader may see a mix of old and new values across the four words
+       for an instant, which is acceptable.  Written as 0 while the slot
+       is CLAIMING, so a claimed slot never shows a previous occupant's
+       ids; cred_set is 1 once the owner published. */
+    volatile uint32_t ruid, euid, rgid, egid;
+    volatile uint32_t cred_set;
+    uint32_t reserved[2];
 };
 
 struct table {
@@ -231,7 +241,7 @@ int guest_pid_open(void)
         if (strlen(env) >= sizeof(name)) return -ENAMETOOLONG;
         strcpy(name, env);
     } else {
-        snprintf(name, sizeof(name), "/linuxemu-pids-%u-v1",
+        snprintf(name, sizeof(name), "/linuxemu-pids-%u-v2",
             (unsigned)getuid());
     }
     fd = shm_open(name, O_RDWR | O_CREAT, 0600);
@@ -688,6 +698,8 @@ static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity,
         slot->inc = inc;
         slot->start_lo = (uint32_t)start;
         slot->start_hi = (uint32_t)(start >> 32);
+        slot->cred_set = 0;           /* before PENDING: no stale ids */
+        slot->ruid = slot->euid = slot->rgid = slot->egid = 0;
         if (__sync_val_compare_and_swap(&slot->ctl, CTL_CLAIMING
                 | (uint32_t)me, make_ctl(ST_PENDING, inc))
                 != (CTL_CLAIMING | (uint32_t)me))
@@ -871,6 +883,48 @@ int32_t guest_pid_exec_adopt(int32_t id, pid_t qnx_pid)
 static int32_t self_id;
 static pid_t parent_qnx;
 static int32_t parent_id;
+
+int guest_pid_set_cred(uint32_t ruid, uint32_t euid, uint32_t rgid,
+    uint32_t egid)
+{
+    struct slot *slot;
+    if (table == NULL || !valid_id(self_id)) return -ESRCH;
+    slot = &table->slots[self_id];
+    slot->ruid = ruid;
+    slot->euid = euid;
+    slot->rgid = rgid;
+    slot->egid = egid;
+    __sync_synchronize();
+    slot->cred_set = 1;
+    return 0;
+}
+
+int guest_pid_cred(int32_t id, uint32_t out[4])
+{
+    struct slot *slot;
+    uint32_t ctl, again, v[4], set;
+    int tid;
+    if (!valid_id(id)) return -ESRCH;
+    if (guest_pid_open() != 0) return -ESRCH;
+    slot = &table->slots[id];
+    do {
+        ctl = slot->ctl;
+        __sync_synchronize();
+        tid = slot->tid;
+        v[0] = slot->ruid;
+        v[1] = slot->euid;
+        v[2] = slot->rgid;
+        v[3] = slot->egid;
+        set = slot->cred_set;
+        __sync_synchronize();
+        again = slot->ctl;
+    } while (again != ctl);
+    if (ctl_state(ctl) != ST_LIVE && ctl_state(ctl) != ST_EXEC)
+        return -ESRCH;
+    if (tid != 0 || set == 0) return -ESRCH;
+    out[0] = v[0]; out[1] = v[1]; out[2] = v[2]; out[3] = v[3];
+    return 0;
+}
 
 int guest_pid_start(int32_t carried, int threaded)
 {

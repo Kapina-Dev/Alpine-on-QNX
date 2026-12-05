@@ -26,7 +26,7 @@
 #    every storm guest gone, the full audit (--expect-dead) needs dead
 #    slots and runs one allocation sweep, which must reclaim them all,
 #    leaving no key on two ids.
-# 3. The user's real table, /dev/shmem/linuxemu-pids-<uid>-v1, is the same
+# 3. The user's real table, /dev/shmem/linuxemu-pids-<uid>-v2, is the same
 #    (absent, or the same ls -ln line and cksum) before and after.
 # Each part uses its own test table, removed on exit.  Prints
 # pid_gate_failures=N.
@@ -40,7 +40,7 @@ audit_tool="$project_dir/build/guest-pid-test"
 storm_seconds=${1:-60}
 two_table=/linuxemu-pids-test-pid-gate-two-$$
 storm_table=/linuxemu-pids-test-pid-gate-storm-$$
-real_table=/dev/shmem/linuxemu-pids-$(id -u)-v1
+real_table=/dev/shmem/linuxemu-pids-$(id -u)-v2
 scratch="$project_dir/build/pid-gate.$$"
 guest_tmp=/tmp/linuxemu-pid-gate.$$        # inside the guest root
 failures=0

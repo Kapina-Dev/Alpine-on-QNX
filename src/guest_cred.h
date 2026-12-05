@@ -14,6 +14,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #define GUEST_CRED_GROUPS_MAX 64
 #define GUEST_CRED_KEEP 0xffffffffu        /* "-1": leave unchanged */
@@ -32,6 +33,9 @@ struct guest_cred {
 void guest_cred_initialize(void);          /* once, before any guest thread */
 int guest_cred_host_mode(void);            /* 1: ids are the real QNX ids */
 struct guest_cred *guest_cred_self(void);  /* this process's copy */
+/* Core only (guest_process.c; the pure rules above do not need it). */
+void guest_cred_publish(void);             /* own ids -> the pid slot */
+uint32_t guest_cred_sender_uid(pid_t qnx_pid);
 void guest_cred_root(struct guest_cred *c);         /* the start state */
 int32_t guest_cred_setresuid(struct guest_cred *c, uint32_t r, uint32_t e,
     uint32_t s);

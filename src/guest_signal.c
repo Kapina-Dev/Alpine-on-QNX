@@ -1,4 +1,5 @@
 #include "linuxemu.h"
+#include "guest_cred.h"
 #include "guest_pid.h"
 
 #include <errno.h>
@@ -169,6 +170,18 @@ static int carries_sender(int linux_signal, const siginfo_t *source)
     return 1;
 }
 
+/* A user-sent signal's si_uid: the sender's real guest uid from its pid
+   slot, 0 if it has none.  Host mode keeps QNX's value. */
+static uint32_t sender_uid(const siginfo_t *source)
+{
+    uint32_t ids[4];
+    if (guest_cred_host_mode()) return (uint32_t)source->si_uid;
+    if (source->si_pid == 0) return (uint32_t)source->si_uid;
+    if (source->si_signo == GUEST_SENDER_SIGINFO)
+        return guest_pid_cred(source->si_pid, ids) == 0 ? ids[0] : 0;
+    return guest_cred_sender_uid(source->si_pid);
+}
+
 static int32_t sender_of(const siginfo_t *source)
 {
     return source->si_signo == GUEST_SENDER_SIGINFO ? source->si_pid :
@@ -217,7 +230,7 @@ static void fill_siginfo(unsigned char destination[128], int linux_signal,
         words[3] = (int32_t)(uintptr_t)source->si_addr;
     else {
         words[3] = source->si_code == SI_NOINFO ? 0 : sender_of(source);
-        words[4] = (int32_t)source->si_uid;
+        words[4] = (int32_t)sender_uid(source);
         /* A user-sent signal (sigqueue) carries its value, as the
            signalfd record does. */
         if (source->si_code <= 0)
@@ -741,14 +754,17 @@ void guest_signal_signalfd_record(unsigned char record[128], int linux_signal,
     if (linux_signal == 17 && source->si_code > 0) {
         /* SIGCHLD from the kernel: status and the child's times; the
            child runs as this user. */
-        put32(record, 16, (uint32_t)getuid());
+        put32(record, 16, guest_cred_host_mode() ? (uint32_t)getuid() :
+            guest_cred_self()->uid[0]);
         put32(record, 40, (uint32_t)source->si_status);
         put64(record, 56, (uint64_t)source->si_utime);
         put64(record, 64, (uint64_t)source->si_stime);
         return;
     }
-    put32(record, 16, source->si_uid == 0 && source->si_pid != 0 ?
-        (uint32_t)getuid() : (uint32_t)source->si_uid);
+    put32(record, 16, guest_cred_host_mode() ?
+        (source->si_uid == 0 && source->si_pid != 0 ?
+            (uint32_t)getuid() : (uint32_t)source->si_uid) :
+        sender_uid(source));
     if (source->si_code <= 0) {
         put32(record, 44, (uint32_t)source->si_value.sival_int);
         put64(record, 48, (uint32_t)(uintptr_t)source->si_value.sival_ptr);

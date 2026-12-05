@@ -19,7 +19,7 @@
 enum guest_pid_kind { GUEST_PID_PROCESS = 1, GUEST_PID_THREAD = 2 };
 
 /* Map the table named by LINUXEMU_GUEST_PID_TABLE or the default
-   "/linuxemu-pids-<uid>-v1", creating it if absent.  0 / -errno. */
+   "/linuxemu-pids-<uid>-v2", creating it if absent.  0 / -errno. */
 int guest_pid_open(void);
 
 /* Get-or-create the id of a QNX process (tid 0) or thread.  Idempotent:
@@ -115,6 +115,19 @@ void guest_pid_set_identity(uint64_t (*identity)(pid_t));
  */
 int guest_pid_start(int32_t carried, int threaded);
 int guest_pid_after_fork(void);
+
+/*
+ * Guest ids (Phase 6 part 3).  The slot of a Linuxemu process carries its
+ * real and effective uid and gid, published by the process itself after
+ * every change (guest_cred_publish), for /proc, signal si_uid and
+ * SO_PEERCRED.  A native QNX process, or a fork child before its first
+ * publish, has none.
+ * guest_pid_set_cred: the calling process's own slot; 0 / -ESRCH.
+ * guest_pid_cred: ruid, euid, rgid, egid of a live guest process id;
+ * -ESRCH for a dead, thread or native id (no published ids). */
+int guest_pid_set_cred(uint32_t ruid, uint32_t euid, uint32_t rgid,
+    uint32_t egid);
+int guest_pid_cred(int32_t id, uint32_t out[4]);
 
 /* Fork without start-time reads (a /proc/<pid>/as read of a newborn
    emulator process costs about 1 ms on the Passport).

@@ -216,6 +216,28 @@ static void case_basic(void)
     CHECK(11, guest_pid_resolve(GUEST_PID_MAX, &qp, &qt, &kind) == -ESRCH);
 }
 
+static void case_cred(void)
+{
+    uint32_t ids[4];
+    int32_t id, t;
+    CHECK(1, guest_pid_start(0, 0) == 0);
+    id = guest_pid_self();
+    CHECK(2, id >= 2 && guest_pid_cred(id, ids) == -ESRCH);
+    CHECK(3, guest_pid_set_cred(10001, 10003, 10002, 10004) == 0);
+    CHECK(4, guest_pid_cred(id, ids) == 0 && ids[0] == 10001 &&
+        ids[1] == 10003 && ids[2] == 10002 && ids[3] == 10004);
+    CHECK(5, guest_pid_set_cred(0, 0, 0, 0) == 0 &&
+        guest_pid_cred(id, ids) == 0 && ids[0] == 0 && ids[3] == 0);
+    t = guest_pid_id(getpid(), 9);
+    CHECK(6, t > 0 && guest_pid_cred(t, ids) == -ESRCH);
+    CHECK(7, guest_pid_cred(0, ids) == -ESRCH &&
+        guest_pid_cred(GUEST_PID_MAX, ids) == -ESRCH);
+    /* A released slot reads as gone (a new claim writes cred_set 0). */
+    CHECK(8, guest_pid_set_cred(7, 7, 7, 7) == 0);
+    guest_pid_release(id);
+    CHECK(9, guest_pid_cred(id, ids) == -ESRCH);
+}
+
 static void case_thread(void)
 {
     pid_t self = getpid(), qp;
@@ -1057,6 +1079,7 @@ static const struct test_case cases[] = {
     { "race", case_race },
     { "claim-crash", case_claim_crash },
     { "reuse-identity", case_reuse_identity },
+    { "cred", case_cred },
     { "unrelated", case_unrelated },
     { "exec-restamp", case_exec_restamp },
     { "exec-race", case_exec_race },

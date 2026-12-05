@@ -165,7 +165,33 @@ int guest_process_pid_initialize(void)
        (QNX kept the pid) are stale; only now is nothing of ours in a
        wait.  Costs one failed shm_open when no table exists. */
     if (carried != 0) guest_futex_table_exec_sweep();
+    guest_cred_publish();
     return 0;
+}
+
+/* Publish this process's real and effective ids to its pid-table slot
+   (guest_pid.h), for /proc, si_uid and SO_PEERCRED.  Host mode shows the
+   real QNX ids, as before the guest had ids of its own.  Call after
+   every id change and once the process has its slot. */
+void guest_cred_publish(void)
+{
+    const struct guest_cred *c = guest_cred_self();
+    if (guest_cred_host_mode())
+        (void)guest_pid_set_cred((uint32_t)getuid(), (uint32_t)geteuid(),
+            (uint32_t)getgid(), (uint32_t)getegid());
+    else
+        (void)guest_pid_set_cred(c->uid[0], c->uid[1], c->gid[0], c->gid[1]);
+}
+
+/* The real guest uid of a signal's sender, 0 if it has no published ids
+   (a native process, or one gone).  Async-signal-safe (table lookups
+   only). */
+uint32_t guest_cred_sender_uid(pid_t qnx_pid)
+{
+    uint32_t ids[4];
+    int32_t id = guest_pid_sender_known(qnx_pid);
+    if (id <= 0 || guest_pid_cred(id, ids) != 0) return 0;
+    return ids[0];
 }
 
 int guest_process_no_new_privs(void)

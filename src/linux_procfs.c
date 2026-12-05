@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "guest_cred.h"
 #include "guest_pid.h"
 #include "linux_procfs.h"
 #include "linux_procfs_process.h"
@@ -694,9 +695,18 @@ static void fill_stat(const char *guest_path, enum node_kind kind,
         int32_t pid = path_pid(guest_path);
         struct procfs_process *process;
         pid_t qnx;
+        uint32_t guest[4];
         if (pid == procfs_self_pid()) {
-            out->st_uid = geteuid();
-            out->st_gid = getegid();
+            if (guest_cred_host_mode()) {
+                out->st_uid = geteuid();
+                out->st_gid = getegid();
+            } else {
+                out->st_uid = guest_cred_self()->uid[1];
+                out->st_gid = guest_cred_self()->gid[1];
+            }
+        } else if (guest_pid_cred(pid, guest) == 0) {
+            out->st_uid = guest[1];
+            out->st_gid = guest[3];
         } else if ((qnx = procfs_process_qnx(pid)) > 0 &&
                 procfs_process_get(qnx, &process) == 0) {
             out->st_uid = process->info.euid;

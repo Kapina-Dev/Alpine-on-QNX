@@ -32,6 +32,17 @@ rm -f "$alpine_root$cred_drop_copy" "$alpine_root/tmp/cred-suid" \
 echo "cred-drop exit=$status expected=0"
 test "$status" -eq 0 || exit "$status"
 
+echo "=== cred guest: cred-view ==="
+cred_view_copy=/tmp/linuxemu-fixture-cred-view
+cp "$project_dir/guest-tests/fixtures/cred-view-armhf" \
+    "$alpine_root$cred_view_copy" || exit 2
+"$timeout_command" -s 9 90 "$linuxemu" --linuxemu-exec "$alpine_root" / \
+    "$alpine_root$cred_view_copy" "$cred_view_copy"
+status=$?
+rm -f "$alpine_root$cred_view_copy"
+echo "cred-view exit=$status expected=0"
+test "$status" -eq 0 || exit "$status"
+
 echo "=== cred guest: plain id -u is 0 ==="
 plain=$("$timeout_command" -s 9 20 "$linuxemu" --linuxemu-exec "$alpine_root" / \
     "$alpine_root/bin/busybox" /bin/busybox id -u)

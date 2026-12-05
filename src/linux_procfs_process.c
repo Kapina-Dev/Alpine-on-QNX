@@ -1185,7 +1185,7 @@ int procfs_other_status(struct procfs_buffer *b)
 {
     struct other_sample s;
     struct procfs_status_values v;
-    uint32_t cpus[8] = { 0 };
+    uint32_t cpus[8] = { 0 }, guest[4];
     uint64_t kb = procfs_page_bytes() / 1024u;
     unsigned cpu, cpu_count = _syspage_ptr->num_cpu;
     int result = other_sample(&s, procfs_tid() == procfs_pid());
@@ -1204,6 +1204,15 @@ int procfs_other_status(struct procfs_buffer *b)
     v.gid[0] = (unsigned)s.p->info.gid;
     v.gid[1] = v.gid[3] = (unsigned)s.p->info.egid;
     v.gid[2] = (unsigned)s.p->info.sgid;
+    /* A guest process publishes its ids to its pid slot (real, effective;
+       the saved and filesystem ids are not published, so they read as the
+       effective id); a native process keeps its QNX ids. */
+    if (guest_pid_cred(procfs_pid(), guest) == 0) {
+        v.uid[0] = guest[0];
+        v.uid[1] = v.uid[2] = v.uid[3] = guest[1];
+        v.gid[0] = guest[2];
+        v.gid[1] = v.gid[2] = v.gid[3] = guest[3];
+    }
     v.vm_kb = procfs_process_vm_bytes(s.p->as_fd) / 1024u;
     v.rss_kb = procfs_process_resident_pages(procfs_row_qnx_pid()) * kb;
     v.anon_kb = s.p->info.private_mem / 1024u;

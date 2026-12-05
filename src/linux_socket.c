@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "guest_cred.h"
 #include "guest_pid.h"
 #include "linux_netlink.h"
 
@@ -967,6 +968,15 @@ static int32_t socket_option_call(uint32_t number, uint32_t *arguments)
         if (linux_pid < 0) linux_pid = 0;
         linux_uid = (uint32_t)host_peer.unp_euid;
         linux_gid = (uint32_t)host_peer.unp_egid;
+        /* A guest peer's ids at the time of asking, from its slot (Linux
+           records them at connect); a native peer keeps QNX's. */
+        if (!guest_cred_host_mode() && linux_pid > 1) {
+            uint32_t ids[4];
+            if (guest_pid_cred(linux_pid, ids) == 0) {
+                linux_uid = ids[1];
+                linux_gid = ids[3];
+            }
+        }
         memset(linux_peer, 0, sizeof(linux_peer));
         memcpy(linux_peer, &linux_pid, 4);
         memcpy(linux_peer + 4, &linux_uid, 4);

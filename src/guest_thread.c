@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_fd.h"
+#include "guest_cred.h"
 #include "guest_pid.h"
 #include "linux_netlink.h"
 
@@ -545,6 +546,7 @@ void guest_thread_after_fork(void)
        parent, which returns EAGAIN (no child, as on Linux).  It fails
        only if the parent is gone. */
     if (guest_pid_after_fork() != 0) _exit(1);
+    guest_cred_publish();              /* the child's slot is new */
     main_thread.tid = guest_pid_self();
 }
 

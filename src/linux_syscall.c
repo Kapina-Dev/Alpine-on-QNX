@@ -2236,7 +2236,7 @@ static int32_t linux_flock(int descriptor, uint32_t operation)
 
 /* The id calls.  Host mode (LINUXEMU_GUEST_UID=host) keeps the old paths:
    the QNX ids, setuid32/setgid32 to QNX, the rest ENOSYS. */
-static int32_t linux_cred_call(uint32_t number, const uint32_t *a)
+static int32_t linux_cred_call_inner(uint32_t number, const uint32_t *a)
 {
     struct guest_cred *c = guest_cred_self();
     uint32_t list[GUEST_CRED_GROUPS_MAX];
@@ -2298,6 +2298,21 @@ static int32_t linux_cred_call(uint32_t number, const uint32_t *a)
         return guest_cred_setgroups(c, (int)a[0], list);
     default: return -ENOSYS;
     }
+}
+
+static int32_t linux_cred_call(uint32_t number, const uint32_t *a)
+{
+    int32_t result = linux_cred_call_inner(number, a);
+    switch (number) {
+    case LINUX_NR_SETUID32: case LINUX_NR_SETGID32:
+    case LINUX_NR_SETREUID32: case LINUX_NR_SETREGID32:
+    case LINUX_NR_SETRESUID32: case LINUX_NR_SETRESGID32:
+        if (result >= 0) guest_cred_publish();
+        break;
+    default:
+        break;
+    }
+    return result;
 }
 
 void linux_syscall_dispatch(ucontext_t *context)
