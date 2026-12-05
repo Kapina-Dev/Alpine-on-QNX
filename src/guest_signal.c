@@ -1075,6 +1075,40 @@ int32_t guest_signal_action(int linux_signal, const void *guest_action,
     return 0;
 }
 
+/*
+ * The legacy sigaction call (67), which Android 6's 32-bit bionic uses for
+ * sigaction().  struct old_sigaction is handler, a one-word mask, flags,
+ * restorer; a new action's upper mask word is 0 and the old action gives
+ * only the lower word.  As on Linux, the old action is written only when
+ * the call succeeds.
+ */
+int32_t guest_signal_legacy_action(int linux_signal, const void *guest_action,
+    void *guest_old_action)
+{
+    struct linux_sigaction action, old_action;
+    uint32_t legacy[4];
+    int32_t result;
+    memset(&action, 0, sizeof(action));
+    if (guest_action != 0) {
+        memcpy(legacy, guest_action, sizeof(legacy));
+        action.handler = legacy[0];
+        action.mask[0] = legacy[1];
+        action.mask[1] = 0;
+        action.flags = legacy[2];
+        action.restorer = legacy[3];
+    }
+    result = guest_signal_action(linux_signal,
+        guest_action == 0 ? 0 : &action,
+        guest_old_action == 0 ? 0 : &old_action, sizeof(action.mask));
+    if (result != 0 || guest_old_action == 0) return result;
+    legacy[0] = old_action.handler;
+    legacy[1] = old_action.mask[0];
+    legacy[2] = old_action.flags;
+    legacy[3] = old_action.restorer;
+    memcpy(guest_old_action, legacy, sizeof(legacy));
+    return 0;
+}
+
 int guest_signal_host_mask(const void *guest_set, size_t signal_set_size,
     sigset_t *host_set)
 {

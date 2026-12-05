@@ -116,7 +116,7 @@ for guest in write-exit unknown-syscall exit-status initial-stack \
     futex-contention-stress \
     clone-vfork-syscalls signal-frame-syscalls signal-queue-wait-syscalls \
     android-process-syscalls diagnostics-syscalls diagnostics-fatal \
-    diagnostics-abort diagnostics-sigpipe signal-unmapped \
+    diagnostics-abort diagnostics-sigpipe signal-unmapped signal-legacy-action \
     cacheflush-syscalls jit-patch-hazard fd-flags-syscalls \
     file-vector-syscalls fallocate-fcntl-syscalls \
     large-offset-syscalls statx-syscalls file-owner-syscalls \

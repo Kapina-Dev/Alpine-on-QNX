@@ -1177,10 +1177,14 @@ deaths the core doesn't see (`tgkill` to a sibling, a process-directed
 `ppoll`); a failed host `execve` leaves locks marked `FUTEX_OWNER_DIED`
 and the process's shared waiter slots released; the `vfork` child is a
 copy and a handler during the wait runs before the child execs (Linux
-runs it after). Found and not fixed: `pause(2)` and the legacy
-`sigaction` (67) are `ENOSYS` (the latter blocks every bionic signal
-handler), `SO_PROTOCOL`/`SO_DOMAIN` give `ENOPROTOOPT` (Python's default
+runs it after). Found and not fixed: `pause(2)` is `ENOSYS`,
+`SO_PROTOCOL`/`SO_DOMAIN` give `ENOPROTOOPT` (Python's default
 `forkserver`), `LINUXEMU_VERBOSE` does not cross a guest `execve`.
+
+**Fixed after the part (2026-12-05):** the legacy `sigaction` call (67),
+which was `ENOSYS` and blocked every bionic signal handler; the Android
+gate now installs a handler through bionic's `sigaction()` and runs a
+nested `system("/system/bin/sh -c 'exit 4'")` (FINDINGS, 2026-12-05).
 
 **Next:** part 3, guest user and group ids.
 

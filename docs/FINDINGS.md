@@ -3167,7 +3167,7 @@ argument)`. What the gate found on the way:
   the same — SIGCHLD handler, fork, `sigsuspend` — hangs on both cores;
   the same program built with musl returns at once). The gate therefore
   runs `system("exit 4")` (bionic runs `/system/bin/sh -c 'exit 4'`,
-  which needs no fork). **Not fixed**: an Android-track item.
+  which needs no fork). **Fixed 2026-12-05** (see that entry).
   The diagnostics also list `madvise` `ENOSYS` and `prctl(PR_SET_VMA)`
   `EINVAL` from bionic's allocator, harmless here.
 - `LINUXEMU_VERBOSE` does not cross a guest `execve`, so the exec'd
@@ -3302,3 +3302,35 @@ device was still busy (pre-phase 31.28 s and 6.11 s, new 21.91 s and
 futex-contention and thread-lifecycle the same to 0.01 s.
 
 **Not run:** `scripts/run-iopkt-stress.sh` (excluded by the constraints).
+
+## 2026-12-05 — The legacy sigaction call (67) for Android's bionic (Passport, devuser)
+
+**Cause.** The dispatch had no case for call 67, so it gave `ENOSYS`.
+Android 6's 32-bit bionic `sigaction()` is `__sigaction`, which makes
+exactly that call (`mov r7, #67; svc 0` in the image's `libc.so`; bionic
+keeps the legacy call because the 32-bit `struct sigaction` has a
+one-word `sigset_t`). So no bionic program installed a handler, and
+Android's `sh` hung on a command that forks (Phase 6 part 2 gate entry).
+
+**Fix.** `guest_signal_legacy_action` (`src/guest_signal.c`) converts
+`struct old_sigaction` (handler, mask, flags, restorer) to the
+`rt_sigaction` action and back, as Linux's `sys_sigaction` does: a new
+action's upper mask word is 0, the old action gives the lower word, and
+it is written only when the call succeeds (SIGKILL/SIGSTOP and signals
+outside 1–64 are `EINVAL` with the old action untouched).
+
+**Tests.**
+- `guest-tests/signal-legacy-action.S` (in `run-signal-smoke.sh`):
+  install, query, cross-read with `rt_sigaction` both ways, a plain-frame
+  handler that runs and returns, invalid signals, set and read in one
+  call. Pre-fix core (2518801605): exit 10 (the install). New core
+  (3934198887): exit 0.
+- Android gate (`android-futex`): a handler installed by bionic's
+  `sigaction()` with SIGUSR2 in its mask runs on `raise` and reads back,
+  then `system("/system/bin/sh -c 'exit 4'")`, whose outer `sh` forks,
+  gives 4. Pre-fix core: `check 16 failed: sigaction set (errno 38)`.
+  New core: `android_futex=ok`, `android_gate_failures=0`.
+- `run-signal-smoke.sh` on the new core: exit 0.
+- Full regression on the new core (3934198887):
+  `linuxemu_full_regression_failures=0` (19 suites; battery 5–9%, on
+  the charger).

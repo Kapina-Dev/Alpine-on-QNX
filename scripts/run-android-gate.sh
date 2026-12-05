@@ -10,7 +10,9 @@
 #                          MAP_SHARED file shared with a fork child, waited
 #                          on and woken without the private flag (bionic's
 #                          __futex_wait), then bionic's system() through
-#                          /system/bin/sh (exit 4).
+#                          /system/bin/sh (exit 4), a handler installed by
+#                          bionic's sigaction() (the legacy call 67), and
+#                          a nested system() whose sh forks (exit 4).
 # Checks: no file refused (undecodable-code), no "CANNOT LINK EXECUTABLE",
 # each file's patch sites as the laptop counted them (expected-sites.txt;
 # the largest patch-sites line per file: the linker also maps small

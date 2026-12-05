@@ -970,15 +970,19 @@ died, as on Linux.
   child forks a watcher and exits) does not hand the wait on: the parent
   returns at the child's own exec or exit, as on Linux.
 
-**Not implemented** (found in this part; both predate it):
+**Legacy sigaction** (added after this part, 2026-12-05). The legacy
+`sigaction` call (67), which Android 6's 32-bit bionic `sigaction()`
+makes, is implemented: `struct old_sigaction` (handler, a one-word mask,
+flags, restorer) shares the `rt_sigaction` action table, a new action's
+mask covers signals 1 to 32 only, the old action reads back the lower
+mask word, and it is written only when the call succeeds. Before, it gave
+`ENOSYS`, so no bionic program could install a handler and Android's
+`/system/bin/sh` hung running a command that forks.
+
+**Not implemented** (found in this part; it predates it):
 
 - The `pause` system call gives `ENOSYS`; musl's `pause()` makes it on
   32-bit ARM. `sigsuspend` works.
-- The legacy `sigaction` call (67) gives `ENOSYS`. Android 6's 32-bit
-  bionic `sigaction()` uses it, so no bionic program can install a signal
-  handler: Android's `/system/bin/sh` running a command that forks waits
-  in `sigsuspend` for a SIGCHLD whose handler never got installed, and
-  hangs. musl uses `rt_sigaction` and is not affected.
 
 Verified on the Passport only (QNX 8.0.0, ordinary user).
 

@@ -34,6 +34,13 @@ status=$?
 echo "signal-unmapped exit=$status expected=0"
 test "$status" -eq 0 || exit "$status"
 
+# The legacy sigaction call (67): Android 6's 32-bit bionic sigaction().
+echo "=== signal guest: legacy-sigaction ==="
+"$timeout_command" -s 9 10 "$linuxemu" "$project_dir/build/guest-tests/signal-legacy-action"
+status=$?
+echo "signal-legacy-action exit=$status expected=0"
+test "$status" -eq 0 || exit "$status"
+
 # Guest ids in signals, credentials, process groups and sessions (Phase 6
 # part 1): a musl fixture, run from inside the rootfs (it binds a socket
 # under /tmp and opens a pty).

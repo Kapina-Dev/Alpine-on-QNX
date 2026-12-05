@@ -61,6 +61,7 @@
 #define LINUX_NR_GETPPID 64
 #define LINUX_NR_GETPGRP 65
 #define LINUX_NR_SETSID 66
+#define LINUX_NR_SIGACTION 67
 #define LINUX_NR_READLINK 85
 #define LINUX_NR_SYMLINK 83
 #define LINUX_NR_MUNMAP 91
@@ -2888,6 +2889,12 @@ void linux_syscall_dispatch(ucontext_t *context)
         result = linux_fcntl64((int)context->uc_mcontext.cpu.gpr[0],
             (int)context->uc_mcontext.cpu.gpr[1],
             context->uc_mcontext.cpu.gpr[2]);
+        break;
+    case LINUX_NR_SIGACTION:
+        result = guest_signal_legacy_action(
+            (int)context->uc_mcontext.cpu.gpr[0],
+            (const void *)context->uc_mcontext.cpu.gpr[1],
+            (void *)context->uc_mcontext.cpu.gpr[2]);
         break;
     case LINUX_NR_RT_SIGACTION:
         result = guest_signal_action(
