@@ -16,13 +16,15 @@
  *
  * Cases: basic persist reset off collide crash full churn reuse resetwait
  * fallback rebuild rebuildcrash diag grow growcrash growstorm lazy forkmap
- * ownrace ownstorm shrinkmap emfile growthread, and storm (4 forked
+ * ownrace ownstorm shrinkmap emfile growthread orphanodd readerblock
+ * ownpid hostmode openhook, and storm (4 forked
  * writers plus a reader on one
  * store).  The start-time identity is faked (fake_identity).
  */
 #define _QNX_SOURCE 1
 #define _LARGEFILE64_SOURCE 1
 #include "guest_owner.h"
+#include "guest_cred.h"
 #include "linux_diagnostics.h"
 
 #include <errno.h>
@@ -1471,6 +1473,179 @@ static int case_growthread(void)
     return 0;
 }
 
+/* ---- final-review cases ---- */
+
+static uint32_t bucket_100(uint64_t dev, uint64_t ino)
+{
+    (void)dev;
+    (void)ino;
+    return 100;
+}
+
+/* orphanodd: an entry left odd with the lock free and no start record
+   (a path that dropped the lock without its repair duty): a lookup
+   crossing it takes the lock and repairs, and reads right within 1 s. */
+static int case_orphanodd(void)
+{
+    pid_t child;
+    int status;
+    double start;
+    uint32_t u = 1, g = 1;
+
+    guest_owner_test_hash(bucket_100);
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(guest_owner_set(DEV, INO(1), 11, 11) == 0);
+    CHECK(guest_owner_set(DEV, INO(2), 22, 22) == 0);
+    CHECK(guest_owner_set(DEV, INO(3), 33, 33) == 0);
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        guest_owner_test_die_at(2);
+        guest_owner_set(DEV, INO(2), 44, 44);
+        _exit(9);
+    }
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(guest_owner_test_odd_entries() == 1);
+    guest_owner_test_lock(0, 0);         /* free, start_pid 0 */
+    start = now_seconds();
+    guest_owner_get(DEV, INO(2), &u, &g);
+    CHECK(now_seconds() - start < 1.0);
+    CHECK(u == 0 && g == 0);             /* the entry being written: lost */
+    CHECK(guest_owner_test_odd_entries() == 0);
+    CHECK(got(INO(1), 11, 11) && got(INO(3), 33, 33));
+    CHECK(guest_owner_count() == 2);
+    CHECK(guest_owner_set(DEV, INO(4), 5, 5) == 0 && got(INO(4), 5, 5));
+    guest_owner_test_hash(NULL);
+    return 0;
+}
+
+/* readerblock: a long walk over tombstones (a reader-triggered rebuild
+   is wanted) while a live process holds the writer lock (stopped, say):
+   the reader skips the rebuild and returns at once. */
+static int case_readerblock(void)
+{
+    pid_t holder, child;
+    int i, status;
+    double start;
+
+    guest_owner_test_hash(bucket_100);
+    CHECK(guest_owner_open(case_root) == 0);
+    for (i = 0; i < 300; i++)
+        CHECK(guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 1) == 0);
+    for (i = 0; i < 100; i++)
+        guest_owner_forget(DEV, INO(i));
+    holder = sleeper();
+    CHECK(holder > 0);
+    guest_owner_test_lock((uint32_t)holder, fake_identity(holder));
+    start = now_seconds();
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        alarm(5);
+        _exit(got(INO(299), 300, 1) && got(INO(150), 151, 1) ? 0 : 3);
+    }
+    CHECK(waitpid(child, &status, 0) == child);
+    kill(holder, SIGKILL);
+    waitpid(holder, NULL, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(now_seconds() - start < 2.0);
+    guest_owner_test_lock(0, 0);
+    guest_owner_test_hash(NULL);
+    return 0;
+}
+
+/* ownpid: a fork child (the store open, inherited) whose pid is the one
+   in the lock word, recorded by a dead process with another start time:
+   it does not wait for itself; it takes the lock back and repairs. */
+static int case_ownpid(void)
+{
+    pid_t child;
+    int status;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(guest_owner_set(DEV, INO(1), 1, 1) == 0);
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        guest_owner_test_die_at(2);
+        guest_owner_set(DEV, INO(2), 7, 7);
+        _exit(9);
+    }
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(guest_owner_test_odd_entries() == 1);
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        alarm(5);
+        guest_owner_test_lock((uint32_t)getpid(),
+            fake_identity(getpid()) + 5);
+        if (guest_owner_set(DEV, INO(3), 3, 3) != 0) _exit(3);
+        if (!got(INO(3), 3, 3) || !got(INO(1), 1, 1)) _exit(4);
+        if (guest_owner_test_odd_entries() != 0) _exit(5);
+        _exit(0);
+    }
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(got(INO(3), 3, 3));
+    return 0;
+}
+
+/* hostmode: LINUXEMU_GUEST_UID=host keeps the store off and never
+   creates it, but its name in the root directory is still hidden. */
+static int case_hostmode(void)
+{
+    char path[700];
+    struct stat64 root, file;
+
+    CHECK(stat64(case_root, &root) == 0);
+    snprintf(path, sizeof(path), "%s/%s", case_root, GUEST_OWNER_FILE);
+    CHECK(setenv("LINUXEMU_GUEST_UID", "host", 1) == 0);
+    guest_cred_initialize();
+    CHECK(guest_cred_host_mode());
+    CHECK(guest_owner_open_root(case_root, root.st_dev, root.st_ino) == 0);
+    CHECK(guest_owner_hidden(root.st_dev, root.st_ino, GUEST_OWNER_FILE));
+    CHECK(!guest_owner_hidden(root.st_dev, root.st_ino, "etc"));
+    CHECK(!guest_owner_enabled());
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(guest_owner_hidden(root.st_dev, root.st_ino, GUEST_OWNER_FILE));
+    CHECK(stat64(path, &file) != 0 && errno == ENOENT);
+    return 0;
+}
+
+/* openhook: every open of the store's file goes through the open the
+   core sets (a creating open with mode 0600), the first one and the
+   growth's; NULL restores the plain one. */
+static int openhook_calls, openhook_bad;
+static int openhook_open(const char *path, int flags, mode_t mode)
+{
+    openhook_calls++;
+    if ((flags & O_CREAT) != 0 && mode != 0600) openhook_bad++;
+    return open(path, flags | O_CLOEXEC, mode);
+}
+
+static int case_openhook(void)
+{
+    int i, first;
+
+    guest_owner_set_open(openhook_open);
+    CHECK(guest_owner_open(case_root) == 0);
+    first = openhook_calls;
+    CHECK(first >= 1);
+    for (i = 0; i < 3000; i++)           /* grows: an open */
+        CHECK(guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 1) == 0);
+    CHECK(guest_owner_test_capacity() == START_CAPACITY * 4);
+    CHECK(openhook_calls > first);
+    CHECK(openhook_bad == 0);
+    guest_owner_set_open(NULL);
+    first = openhook_calls;
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(got(INO(2999), 3000, 1));
+    CHECK(openhook_calls == first);
+    return 0;
+}
+
 struct test_case {
     const char *name;
     int (*run)(void);
@@ -1501,6 +1676,11 @@ static const struct test_case cases[] = {
     { "shrinkmap", case_shrinkmap },
     { "emfile", case_emfile },
     { "growthread", case_growthread },
+    { "orphanodd", case_orphanodd },
+    { "readerblock", case_readerblock },
+    { "ownpid", case_ownpid },
+    { "hostmode", case_hostmode },
+    { "openhook", case_openhook },
     { "storm", case_storm },
 };
 #define CASE_COUNT ((int)(sizeof(cases) / sizeof(cases[0])))

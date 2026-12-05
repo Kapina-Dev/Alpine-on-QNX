@@ -114,6 +114,7 @@ int main(int argc, char **argv)
     /* The rootfs's owner store (nothing in host mode; when it can't be
        used, or there is no rootfs, owners read 0:0 and it says so in
        diagnostics, so after they start). */
+    guest_owner_set_open(guest_fd_open_hidden_mode);
     if (root != 0)
         (void)guest_owner_open_root(guest_path_root(),
             guest_path_root_status()->st_dev,

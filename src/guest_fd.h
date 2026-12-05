@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 /* Every guest fd number is below this (the hidden base is at most 4032). */
 #define GUEST_FD_SLOTS 4096
@@ -180,6 +181,8 @@ void guest_fd_transient_exclusive_end(void);
 /* open(host_path, flags | O_CLOEXEC) inside a window, moved to the hidden
    range (guest_fd_hide): the hidden fd, or -1 with errno. */
 int guest_fd_open_hidden(const char *host_path, int flags);
+/* The same with open's mode (for O_CREAT). */
+int guest_fd_open_hidden_mode(const char *host_path, int flags, mode_t mode);
 /* In linux_procfs.c: root + the guest path of a GUEST_FD_PROCFS object.
    0, or -1 with errno ENAMETOOLONG. */
 int linux_procfs_object_host_path(struct guest_fd_object *object,

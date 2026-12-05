@@ -39,12 +39,28 @@
  * recounted, and a rebuild or growth the dead holder left half done
  * (generation odd) is done again.  So a process dying anywhere loses at
  * most the entry it was writing.  A takeover judged by start time checks
- * the record again after the (slow) start-time read.  An exec'd image
- * finds its own pid in the word if the old image died holding it; at its
- * open it marks the old start record HANDED_BACK and hands the lock back
- * by CAS (pid -> 0), so it and a process taking the same lock over by
- * start time never both hold it; whoever then takes a free lock whose
- * start_pid is still set (no proper release happened) repairs.  The
+ * the record again after the (slow) start-time read.  A process's threads
+ * take the lock one at a time (a process-local word, proc_lock), so a
+ * thread that finds its own process's pid in the word knows the holder
+ * was another process with that pid: an exec'd image's old image, or a
+ * dead process whose pid a fork child got (the child inherits the open
+ * store).  It marks the old start record HANDED_BACK and hands the lock
+ * back by CAS (pid -> 0); whoever then takes a free lock whose start_pid
+ * is still set (no proper release happened) repairs.  The CASes keep it
+ * and a process taking the same lock over by start time from both
+ * holding it in the cases the tests drive (ownrace, ownstorm), but not in
+ * every interleaving: a start-time taker descheduled between its re-check
+ * of the record (holder_dead) and its CAS, while this process hands the
+ * lock back and takes it again (the word holds the same pid), can still
+ * win the CAS and both hold the lock.  That residual race is accepted:
+ * closing it needs an epoch in the lock word, a 64-bit CAS the SDK's gcc
+ * 4.6 lacks; it needs a reused pid and a stall at one instruction, and
+ * costs at most the entries being written (as a crash does).  A holder that took the
+ * lock over and can't repair (the table can't be mapped at its size, or a
+ * reset found the header already reset) lets it go keeping start_pid set
+ * (lock_drop), so the next holder repairs; and a reader that keeps
+ * meeting an odd entry, or an odd generation, while the lock is free
+ * takes the free lock and repairs (repair_orphans).  The
  * holder writes one entry at a time: seq odd (writer_pid set), barrier,
  * fields, barrier, seq even again.
  *
@@ -101,8 +117,11 @@
  * two equal even seq reads (bounded retries, yielding); an entry that
  * stays odd is treated as "not this key" and the walk continues.  A walk
  * that had to skip an odd entry is retried: right away after a
- * takeover-repair when the lock holder is dead, else after a short sleep,
- * and in the end the key reads absent (0:0).  Outside a rebuild a LIVE
+ * takeover-repair when the lock holder is dead or a repair under a free
+ * lock, else after a short sleep, and in the end the key reads absent
+ * (0:0).  A reader never waits for the writer lock: its rebuild of a
+ * long walk (see REBUILD) is asked for without the lock first and done
+ * only if the lock is free at that moment.  Outside a rebuild a LIVE
  * entry can only appear, change or become a tombstone in place, and a
  * slot only turns EMPTY with no LIVE chain through it, so a walk never
  * misses a key that was LIVE throughout the walk.
@@ -203,6 +222,21 @@ static unsigned rebuilds;
 enum { STATE_CLOSED, STATE_PENDING, STATE_OPENING, STATE_ON, STATE_OFF };
 static volatile int open_state;
 static volatile pid_t open_pid;
+
+static int (*open_hook)(const char *path, int flags, mode_t mode);
+
+void guest_owner_set_open(int (*open_fn)(const char *path, int flags,
+    mode_t mode))
+{
+    open_hook = open_fn;
+}
+
+/* Every open of the store's files (see guest_owner_set_open). */
+static int store_open(const char *path, int flags, mode_t mode)
+{
+    if (open_hook != NULL) return open_hook(path, flags, mode);
+    return open(path, flags | O_CLOEXEC, mode);
+}
 
 void guest_owner_set_identity(uint64_t (*identity)(pid_t))
 {
@@ -413,7 +447,7 @@ static int map_capacity(uint32_t capacity)
     map_lock_take();
     if (maps[k].header == NULL) {
         struct stat64 status;
-        int fd = open(store_path, O_RDWR);
+        int fd = store_open(store_path, O_RDWR, 0);
         if (fd < 0) {
             result = -errno;
         } else {
@@ -502,7 +536,10 @@ static uint64_t recorded_start(uint32_t holder, uint32_t *at)
 /* 1 when holder's process is gone: no such process, or its pid now names
    a process that started at another time than the one that took the
    lock (pid reuse); with by_start 0 only the first is checked (the start
-   time read costs a /proc open in the core). */
+   time read costs a /proc open in the core).  A holder that died but is
+   not yet reaped (a zombie: kill(pid, 0) still succeeds and its start
+   time is unchanged) reads as alive: writers wait until its parent reaps
+   it (readers never wait for the lock). */
 static int holder_dead(uint32_t holder, int by_start)
 {
     int saved = errno, dead;
@@ -568,19 +605,105 @@ static void repair(void)
     if ((store_header->gen & 1u) != 0) rebuild();
 }
 
+/* Serialises this process's threads on the writer lock: 0, or the pid of
+   the process one of whose threads is taking or holding it.  Process-local
+   memory, so another pid there means a fork child inherited it from a
+   thread that does not exist here: broken, as map_lock is.  So a thread
+   holding it that finds this process's pid in the lock word knows no
+   thread of this process holds the lock: the word is a dead process's
+   that had the same pid (a fork child, which inherits the open store, can
+   be given one) or an old image's (execve; open_now). */
+static volatile pid_t proc_lock;
+
+static int proc_lock_try(pid_t me)
+{
+    pid_t holder = proc_lock;
+    if (holder == 0)
+        return __sync_bool_compare_and_swap(&proc_lock, 0, me);
+    if (holder != me)                    /* inherited across fork */
+        return __sync_bool_compare_and_swap(&proc_lock, holder, me);
+    return 0;
+}
+
+static void proc_lock_take(void)
+{
+    pid_t me = getpid();
+    unsigned spins = 0;
+    while (!proc_lock_try(me)) {
+        if (++spins < 64) sched_yield();
+        else short_sleep();
+    }
+}
+
+static void proc_lock_release(void)
+{
+    __sync_synchronize();
+    proc_lock = 0;
+}
+
 static void lock_release(void)
 {
     write_start(0, 0);
     __sync_synchronize();
     store_header->lock = 0;
     __sync_synchronize();
+    proc_lock_release();
 }
 
-/* Take the lock; a dead holder's is taken over.  With fix: the mapping
-   is brought to the header's capacity (wm) and the entries a dead holder
-   may have left odd repaired; 0, or -EIO (lock not held) when the store
-   can't be mapped at its capacity.  Without (a reset): wm is the
-   smallest mapping, nothing is repaired. */
+/* Let the lock go keeping start_pid set (no proper release): whoever takes
+   it next repairs.  For a holder that took it over (or found start_pid
+   set) and can't do the repair itself. */
+static void lock_drop(void)
+{
+    __sync_synchronize();
+    store_header->lock = 0;
+    __sync_synchronize();
+    proc_lock_release();
+}
+
+/* The lock word holds this process's pid and no thread of this process
+   holds the lock (see proc_lock): an old holder with this pid died.  It is
+   not simply used, since another process may be taking it over by the
+   start-time rule at the same moment: the old start record is marked
+   HANDED_BACK (by CAS, so a takeover's own record is never overwritten),
+   then the lock handed back by CAS (pid -> 0) with start_pid left set, so
+   whoever takes the free lock next repairs.  1 if the CAS freed it. */
+static int hand_back(uint32_t me)
+{
+    uint32_t recorded = store_header->start_pid;
+    if (recorded == me || recorded == 0)
+        (void)__sync_bool_compare_and_swap(&store_header->start_pid,
+            recorded, HANDED_BACK);
+    __sync_synchronize();
+    return __sync_bool_compare_and_swap(&store_header->lock, me, 0u);
+}
+
+/* The lock is held (proc_lock too): record the start time and, with fix,
+   bring the mapping to the header's capacity and repair after a takeover.
+   With fix: 0, or -EIO (lock not held; a takeover's repair duty is kept
+   for the next holder) when the store can't be mapped at its capacity.
+   Without (a reset): wm is the smallest mapping, nothing is repaired, and
+   the result is took_over (the caller keeps that duty). */
+static int lock_finish(uint32_t me, uint64_t start, int took_over, int fix)
+{
+    writer_pid = me;
+    write_start(me, start);
+    if (!fix) {
+        wm = &maps[0];
+        return took_over;
+    }
+    wm = current_map();
+    if (wm == NULL) {
+        if (took_over) lock_drop();
+        else lock_release();
+        return -EIO;
+    }
+    if (took_over) repair();
+    return 0;
+}
+
+/* Take the lock, waiting for a live holder; a dead holder's is taken
+   over.  See lock_finish for fix and the result. */
 static int lock_take(int fix)
 {
     uint32_t me = (uint32_t)getpid();
@@ -588,21 +711,26 @@ static int lock_take(int fix)
     unsigned spins = 0;
     int took_over = 0;
 
+    proc_lock_take();
     for (;;) {
         uint32_t holder = store_header->lock;
         if (holder == 0) {
             if (__sync_bool_compare_and_swap(&store_header->lock, 0u, me)) {
                 /* A release clears start_pid before the lock word; one
-                   still set means the lock was handed back without a
-                   release (an old image's, by open_now): its entries
-                   may be odd, repair them. */
+                   still set means the lock was let go without a release
+                   (handed back, or dropped by a holder that could not
+                   repair): its entries may be odd, repair them. */
                 __sync_synchronize();
                 if (store_header->start_pid != 0) took_over = 1;
                 break;
             }
             continue;
         }
-        if (holder != me && holder_dead(holder, (spins & 15u) == 0)) {
+        if (holder == me) {              /* not ours (proc_lock): dead */
+            (void)hand_back(me);
+            continue;
+        }
+        if (holder_dead(holder, (spins & 15u) == 0)) {
             if (__sync_bool_compare_and_swap(&store_header->lock, holder,
                     me)) {
                 took_over = 1;
@@ -613,24 +741,33 @@ static int lock_take(int fix)
         if (++spins < 64) sched_yield();
         else short_sleep();
     }
-    writer_pid = me;
-    write_start(me, start);
-    if (!fix) {
-        wm = &maps[0];
-        return 0;
-    }
-    wm = current_map();
-    if (wm == NULL) {
-        lock_release();
-        return -EIO;
-    }
-    if (took_over) repair();
-    return 0;
+    return lock_finish(me, start, took_over, fix);
 }
 
 static int lock_acquire(void)
 {
     return lock_take(1);
+}
+
+/* The lock only if it is free right now: never waits (a reader must not
+   block behind a writer, which may be stopped) and takes nothing over.
+   0 (held, as lock_acquire), -EBUSY, or -EIO. */
+static int lock_try(void)
+{
+    uint32_t me = (uint32_t)getpid();
+    uint64_t start;
+    int took_over = 0;
+
+    if (store_header->lock != 0) return -EBUSY;
+    start = own_identity();
+    if (!proc_lock_try((pid_t)me)) return -EBUSY;
+    if (!__sync_bool_compare_and_swap(&store_header->lock, 0u, me)) {
+        proc_lock_release();
+        return -EBUSY;
+    }
+    __sync_synchronize();
+    if (store_header->start_pid != 0) took_over = 1;
+    return lock_finish(me, start, took_over, 1);
 }
 
 /* ---- entries (writer side: the lock is held) ---- */
@@ -677,7 +814,7 @@ static void clear_tombstones(void)
 {
     uint32_t i;
     for (i = 0; i < wm->capacity; i++)
-        if (!is_empty(&wm->entries[i]))
+        if (!is_empty(&wm->entries[i]) && !is_live(&wm->entries[i]))
             entry_write(&wm->entries[i], 0, 0, 0, 0);
 }
 
@@ -777,7 +914,7 @@ static int grow(void)
     int fd, result = 0, k;
 
     if (next > cap_max || next > CAP_MAX) return -ENOSPC;
-    fd = open(store_path, O_RDWR);
+    fd = store_open(store_path, O_RDWR, 0);
     if (fd < 0) return -errno;
     if (fstat64(fd, &status) != 0) result = -errno;
     else if ((uint64_t)status.st_size < (uint64_t)size_for(next) &&
@@ -811,20 +948,24 @@ static uint32_t walk_limit_of(uint32_t capacity)
     return limit < 4096u ? limit : 4096u;
 }
 
-static uint32_t walk_limit(void)
+/* Also read without the lock (by a reader, as a hint) for a table of
+   capacity entries. */
+static int rebuild_wanted_at(uint32_t capacity, uint32_t walked,
+    int no_empty)
 {
-    return walk_limit_of(wm->capacity);
+    uint32_t count = store_header->count, used = store_header->used;
+    uint32_t tombstones = used > count ? used - count : 0;
+    uint32_t limit = walk_limit_of(capacity);
+    if (count >= capacity || tombstones == 0) return 0;
+    if (no_empty) return 1;
+    if (tombstones > count + limit) return 1;
+    return walked > limit && tombstones >= limit / 4u &&
+        count <= capacity / 2u;
 }
 
 static int rebuild_wanted(uint32_t walked, int no_empty)
 {
-    uint32_t count = store_header->count, used = store_header->used;
-    uint32_t tombstones = used > count ? used - count : 0;
-    if (count >= wm->capacity || tombstones == 0) return 0;
-    if (no_empty) return 1;
-    if (tombstones > count + walk_limit()) return 1;
-    return walked > walk_limit() && tombstones >= walk_limit() / 4u &&
-        count <= wm->capacity / 2u;
+    return rebuild_wanted_at(wm->capacity, walked, no_empty);
 }
 
 static int store_ready(void);
@@ -835,6 +976,15 @@ static int store_ready(void);
 static int unmapped(void)
 {
     diag("owner-store-unmapped");
+    return 0;
+}
+
+/* A new key and no free slot, and the growth failed otherwise than by
+   reaching the largest size (the file could not be grown, opened or
+   mapped at the new size): the owner is not recorded either. */
+static int grow_failed(void)
+{
+    diag("owner-store-grow-failed");
     return 0;
 }
 
@@ -885,7 +1035,7 @@ int guest_owner_set(uint64_t dev64, uint64_t ino, uint32_t uid, uint32_t gid)
     } else if (uid != 0 || gid != 0) {
         if (free_slot == NONE) {
             lock_release();
-            if (grown != -ENOSPC) return unmapped();
+            if (grown != -ENOSPC) return grow_failed();
             diag("owner-store-full");
             return -ENOSPC;
         }
@@ -966,11 +1116,32 @@ static int lookup(const struct owner_map *m, uint32_t dev, uint64_t ino,
 static int take_over_dead(void)
 {
     uint32_t holder = store_header->lock;
-    if (holder == 0 || holder == (uint32_t)getpid() ||
-            !holder_dead(holder, 1))
+    pid_t me = getpid();
+    if (holder == 0) return 0;
+    /* Our own pid: no thread of ours takes or holds the lock (proc_lock),
+       so a dead process with this pid held it; lock_take hands it back. */
+    if (holder == (uint32_t)me ? proc_lock == me : !holder_dead(holder, 1))
         return 0;
     if (lock_acquire() == 0) lock_release();
     return 1;
+}
+
+/* An odd entry, or an odd generation, while the lock is free: no writer
+   is at it (only the lock holder writes, and it makes both even before it
+   lets go), so a holder died and the lock was let go without the repair
+   (a path that lost the duty).  Take the free lock (never waiting) and
+   repair whatever is odd under it.  1 if something was repaired. */
+static int repair_orphans(void)
+{
+    uint32_t i;
+    int odd;
+    if (store_header->lock != 0 || lock_try() != 0) return 0;
+    odd = (store_header->gen & 1u) != 0;
+    for (i = 0; !odd && i < wm->capacity; i++)
+        if ((wm->entries[i].seq & 1u) != 0) odd = 1;
+    if (odd) repair();
+    lock_release();
+    return odd;
 }
 
 void guest_owner_get(uint64_t dev64, uint64_t ino, uint32_t *uid,
@@ -993,6 +1164,7 @@ void guest_owner_get(uint64_t dev64, uint64_t ino, uint32_t *uid,
         __sync_synchronize();
         if ((gen & 1u) != 0) {           /* a rebuild: wait for it */
             if (take_over_dead()) continue;
+            if (waits >= 2 && repair_orphans()) continue;
             if (++waits > REBUILD_WAITS) break;
             short_sleep();
             continue;
@@ -1012,10 +1184,13 @@ void guest_owner_get(uint64_t dev64, uint64_t ino, uint32_t *uid,
             continue;
         }
         if (result >= 0) {
-            /* A long walk the tombstones may cause: rebuild, once. */
+            /* A long walk the tombstones may cause: rebuild, once.
+               Asked without the lock first, then done only if the lock
+               is free: a stat never waits behind a writer for this. */
             if (last_walk > walk_limit_of(m->capacity)) {
                 uint32_t walked = last_walk;
-                if (lock_acquire() == 0) {
+                if (rebuild_wanted_at(m->capacity, walked,
+                        walked == m->capacity) && lock_try() == 0) {
                     if (store_header->gen == gen &&
                             rebuild_wanted(walked, walked == wm->capacity))
                         rebuild();
@@ -1026,7 +1201,9 @@ void guest_owner_get(uint64_t dev64, uint64_t ino, uint32_t *uid,
             return;
         }
         tries++;
-        if (!take_over_dead()) short_sleep();
+        if (take_over_dead()) continue;
+        if (tries >= 2 && repair_orphans()) continue;
+        short_sleep();
     }
     *uid = 0;
     *gid = 0;
@@ -1076,13 +1253,23 @@ static void write_header(volatile struct owner_header *h)
 
 /* Under the lock (taken as any writer takes it: a live holder is waited
    for however long, a dead one's taken over; its odd entries need no
-   repair, every entry used is rewritten): a header that still doesn't
-   match is reset to an empty table of CAP_MIN entries. */
-static void reset_store(void)
+   repair when the table is reset, every entry used is rewritten): a
+   header that still doesn't match is reset to an empty table of CAP_MIN
+   entries.  1 when the header matched and a takeover's repair is still
+   owed (see lock_drop). */
+static int reset_store(void)
 {
     uint32_t i;
-    (void)lock_take(0);
-    if (!header_matches(store_header)) {
+    int took_over = lock_take(0);
+    if (header_matches(store_header)) {
+        /* Reset by another process meanwhile.  A dead holder's lock taken
+           over here keeps its repair duty: let it go with start_pid set,
+           for the next holder (the caller takes it at once). */
+        if (took_over) {
+            lock_drop();
+            return 1;
+        }
+    } else {
         int was_store = store_header->magic != 0;
         store_header->magic = 0;
         __sync_synchronize();
@@ -1096,6 +1283,7 @@ static void reset_store(void)
         if (was_store) diag("owner-store-reset");
     }
     lock_release();
+    return 0;
 }
 
 /* The store created in place (its header is written by reset_store,
@@ -1103,9 +1291,9 @@ static void reset_store(void)
    replaced.  The fd, or -errno. */
 static int create_in_place(const char *path)
 {
-    int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    int fd = store_open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd >= 0 || errno != EEXIST) return fd >= 0 ? fd : -errno;
-    fd = open(path, O_RDWR);             /* another process won */
+    fd = store_open(path, O_RDWR, 0);    /* another process won */
     return fd >= 0 ? fd : -errno;
 }
 
@@ -1121,7 +1309,7 @@ static int create_store(const char *path)
             (int)sizeof(temp))
         return -ENAMETOOLONG;
     unlink(temp);                        /* a stale one of this pid */
-    fd = open(temp, O_RDWR | O_CREAT | O_EXCL, 0600);
+    fd = store_open(temp, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return -errno;
     map = MAP_FAILED;
     result = ftruncate(fd, (off_t)size_for(CAP_MIN)) == 0 ? 0 : -errno;
@@ -1150,7 +1338,7 @@ static int create_store(const char *path)
     if (linked) return fd;
     close(fd);
     if (result == EEXIST) {
-        fd = open(path, O_RDWR);         /* another process won */
+        fd = store_open(path, O_RDWR, 0);  /* another process won */
         return fd >= 0 ? fd : -errno;
     }
     return create_in_place(path);
@@ -1210,14 +1398,18 @@ static void open_later(const char *host_root, const struct stat64 *root)
 #ifndef GUEST_OWNER_TESTING
     host_uid = (uint32_t)getuid();
 #endif
+    if (host_root != NULL && root != NULL) {
+        root_dev = (uint32_t)root->st_dev;
+        root_ino = (uint64_t)root->st_ino;
+        root_known = 1;
+    }
+    /* Host mode: the store stays closed, but a store left by an earlier
+       run still has its name hidden (guest_owner_hidden needs the root). */
     if (guest_cred_host_mode()) {
         open_state = STATE_CLOSED;
         return;
     }
     if (host_root != NULL && root != NULL) {
-        root_dev = (uint32_t)root->st_dev;
-        root_ino = (uint64_t)root->st_ino;
-        root_known = 1;
         pending_root = host_root;
         if (snprintf(store_path, sizeof(store_path), "%s/%s", host_root,
                 GUEST_OWNER_FILE) >= (int)sizeof(store_path))
@@ -1230,18 +1422,17 @@ int guest_owner_open(const char *host_root)
 {
     struct stat64 status;
     int stat_failed = 0;
-    if (host_root != NULL && !guest_cred_host_mode() &&
-            stat64(host_root, &status) != 0) {
+    if (host_root != NULL && stat64(host_root, &status) != 0) {
         stat_failed = -errno;
         host_root = NULL;
     }
     open_later(host_root, host_root != NULL ? &status : NULL);
+    if (open_state == STATE_CLOSED) return 0;   /* host mode */
     if (stat_failed != 0) {
         open_state = STATE_OFF;
         diag("owner-store-off");
         return stat_failed;
     }
-    if (open_state == STATE_CLOSED) return 0;
     return store_ready() ? 0 : open_result;
 }
 
@@ -1272,7 +1463,7 @@ static int open_now(void)
         result = -ENAMETOOLONG;
         goto off;
     }
-    fd = open(store_path, O_RDWR);
+    fd = store_open(store_path, O_RDWR, 0);
 #ifdef GUEST_OWNER_TESTING
     if ((test_faults & 1) != 0 && fd >= 0) {
         close(fd);
@@ -1319,16 +1510,8 @@ static int open_now(void)
        with no start times (identity 0) too. */
     me = (uint32_t)getpid();
     handed_back = 0;
-    if (store_header->lock == me) {
-        uint32_t recorded = store_header->start_pid;
-        if (recorded == me || recorded == 0)
-            (void)__sync_bool_compare_and_swap(&store_header->start_pid,
-                recorded, HANDED_BACK);
-        __sync_synchronize();
-        handed_back = __sync_bool_compare_and_swap(&store_header->lock, me,
-            0u);
-    }
-    if (!header_matches(store_header)) reset_store();
+    if (store_header->lock == me) handed_back = hand_back(me);
+    if (!header_matches(store_header) && reset_store()) handed_back = 1;
     if (current_map() == NULL) {         /* the table's size */
         result = -EIO;
         goto off;

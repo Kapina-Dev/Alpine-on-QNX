@@ -366,9 +366,14 @@ void guest_fd_transient_exclusive_end(void)
 
 int guest_fd_open_hidden(const char *host_path, int flags)
 {
+    return guest_fd_open_hidden_mode(host_path, flags, 0);
+}
+
+int guest_fd_open_hidden_mode(const char *host_path, int flags, mode_t mode)
+{
     int fd, hidden;
     guest_fd_transient_begin();
-    fd = open(host_path, flags | O_CLOEXEC);
+    fd = open(host_path, flags | O_CLOEXEC, mode);
     if (fd < 0) {
         int saved_errno = errno;
         guest_fd_transient_end();

@@ -25,7 +25,7 @@ struct stat64;
 /* Map <host_root>/.linuxemu-owners, creating it; reset on identity
    mismatch.  0, or -errno and the store is off (reads 0:0).  In host
    mode (LINUXEMU_GUEST_UID=host) the store stays off and this returns 0
-   without touching the rootfs.  host_root NULL (no rootfs): the store is
+   having only stat'ed the root (so the store's name stays hidden).  host_root NULL (no rootfs): the store is
    off, -ENOENT. */
 int guest_owner_open(const char *host_root);
 /* The core's open: the root directory's dev and inode already known (its
@@ -41,6 +41,15 @@ int guest_owner_open_root(const char *host_root, uint64_t root_dev,
    It tells a lock holder that died from a live process that got its pid
    later.  Without one only kill(pid, 0) decides. */
 void guest_owner_set_identity(uint64_t (*identity)(pid_t));
+/* How the store's file is opened (open(2)'s arguments; mode used with
+   O_CREAT): the fd, close-on-exec, or -1 with errno.  The core passes
+   guest_fd_open_hidden_mode, so the fd sits above the guest's numbers and
+   inside a transient window while it is made (a store opened lazily
+   inside an ordinary syscall, other guest threads running: a fork must
+   not inherit it, a dup2 must not land on it).  NULL (the default):
+   open(path, flags | O_CLOEXEC, mode). */
+void guest_owner_set_open(int (*open_fn)(const char *path, int flags,
+    mode_t mode));
 /* 1 when dev is the rootfs's device (the only one the store keeps owners
    for; guest_owner_apply never reads an entry of another device), and
    when no rootfs is known (the store is off: a set says -EPERM). */
