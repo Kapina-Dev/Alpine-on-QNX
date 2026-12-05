@@ -1,4 +1,5 @@
 #include "linuxemu.h"
+#include "guest_cred.h"
 #include "linux_diagnostics.h"
 #include "guest_fd.h"
 
@@ -65,6 +66,8 @@ int main(int argc, char **argv)
         return 2;
     }
     page_size = sysconf(_SC_PAGESIZE);
+    /* Single-threaded still: guest_cred_self() is a plain accessor. */
+    guest_cred_initialize();
     runtime_initialize(page_size, getenv("LINUXEMU_SYSTRACE") != 0);
     if (guest_process_initialize(argv[0]) != 0) {
         perror("linuxemu executable");

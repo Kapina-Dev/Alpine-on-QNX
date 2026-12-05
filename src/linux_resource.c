@@ -1,4 +1,5 @@
 #include "linuxemu.h"
+#include "guest_cred.h"
 #include "guest_fd.h"
 #include "guest_pid.h"
 
@@ -66,6 +67,10 @@
 
 #define LINUX_PR_SET_PDEATHSIG 1
 #define LINUX_PR_GET_PDEATHSIG 2
+#define LINUX_PR_GET_KEEPCAPS 7
+#define LINUX_PR_SET_KEEPCAPS 8
+#define LINUX_PR_CAPBSET_READ 23
+#define LINUX_PR_CAPBSET_DROP 24
 #define LINUX_PR_GET_DUMPABLE 3
 #define LINUX_PR_SET_DUMPABLE 4
 #define LINUX_PR_SET_NAME 15
@@ -678,8 +683,8 @@ static unsigned cap_elements(uint32_t version)
     }
 }
 
-/* QNX processes have no Linux capability sets: every set reads as empty and
-   only an empty set can be installed.  An unknown version gets the preferred
+/* The guest's capability sets live in guest_cred (all zero in host mode).
+   An unknown version gets the preferred
    one written back; capget with NULL data then succeeds (the probe libcap
    uses), anything else is EINVAL. */
 static int32_t cap_header_check(struct linux_cap_header *header,
@@ -702,25 +707,37 @@ static int32_t linux_capget(struct linux_cap_header *header, uint32_t *data)
     if (result != 0 || elements == 0) return result;
     if (data == 0) return 0;
     if (!task_exists(header->pid)) return -LINUX_ESRCH;
-    /* Each element is {effective, permitted, inheritable}. */
-    memset(data, 0, elements * 3 * sizeof(uint32_t));
+    /* Each element is {effective, permitted, inheritable}: element 0 the
+       low words, element 1 the high words. */
+    {
+        const struct guest_cred *c = guest_cred_self();
+        unsigned e;
+        for (e = 0; e != elements; ++e) {
+            data[e * 3] = c->eff[e];
+            data[e * 3 + 1] = c->prm[e];
+            data[e * 3 + 2] = c->inh[e];
+        }
+    }
     return 0;
 }
 
 static int32_t linux_capset(struct linux_cap_header *header,
     const uint32_t *data, const uint32_t *args)
 {
-    unsigned elements, i;
+    unsigned elements, e;
+    uint32_t eff[2] = { 0, 0 }, prm[2] = { 0, 0 }, inh[2] = { 0, 0 };
     int32_t result = cap_header_check(header, &elements, 0);
+    (void)args;
     if (result != 0) return result;
     if (data == 0) return -EFAULT;
     if (header->pid != 0 && header->pid != guest_pid_self())
         return -LINUX_EPERM;
-    for (i = 0; i != elements * 3; ++i)
-        if (data[i] != 0)
-            return linux_report_unsupported(LINUX_NR_CAPSET, LINUX_EPERM,
-                "capset-nonzero", args);
-    return 0;
+    for (e = 0; e != elements; ++e) {
+        eff[e] = data[e * 3];
+        prm[e] = data[e * 3 + 1];
+        inh[e] = data[e * 3 + 2];
+    }
+    return guest_cred_capset(guest_cred_self(), eff, prm, inh);
 }
 
 /* ---- prctl ---- */
@@ -765,6 +782,18 @@ static int32_t linux_prctl(const uint32_t *args)
         if (args[1] == 0) return -EFAULT;
         *(int32_t *)(uintptr_t)args[1] = linux_pdeathsig;
         return 0;
+    case LINUX_PR_GET_KEEPCAPS:
+        return guest_cred_self()->keepcaps;
+    case LINUX_PR_SET_KEEPCAPS:
+        if (args[1] > 1) return -LINUX_EINVAL;
+        guest_cred_self()->keepcaps = (int)args[1];
+        return 0;
+    case LINUX_PR_CAPBSET_READ:
+        if (args[1] > 40) return -LINUX_EINVAL;
+        return (int32_t)((guest_cred_self()->bnd[args[1] >> 5] >>
+            (args[1] & 31)) & 1u);
+    case LINUX_PR_CAPBSET_DROP:
+        return guest_cred_capbset_drop(guest_cred_self(), (int)args[1]);
     case LINUX_PR_GET_DUMPABLE:
         return linux_dumpable;
     case LINUX_PR_SET_DUMPABLE:

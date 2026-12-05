@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "linux_diagnostics.h"
+#include "guest_cred.h"
 #include "guest_fd.h"
 #include "guest_pid.h"
 #include "linux_netlink.h"
@@ -101,8 +102,18 @@
 #define LINUX_NR_GETGID32 200
 #define LINUX_NR_GETEUID32 201
 #define LINUX_NR_GETEGID32 202
+#define LINUX_NR_SETREUID32 203
+#define LINUX_NR_SETREGID32 204
+#define LINUX_NR_GETGROUPS32 205
+#define LINUX_NR_SETGROUPS32 206
+#define LINUX_NR_SETRESUID32 208
+#define LINUX_NR_GETRESUID32 209
+#define LINUX_NR_SETRESGID32 210
+#define LINUX_NR_GETRESGID32 211
 #define LINUX_NR_SETUID32 213
 #define LINUX_NR_SETGID32 214
+#define LINUX_NR_SETFSUID32 215
+#define LINUX_NR_SETFSGID32 216
 #define LINUX_NR_EXIT_GROUP 248
 #define LINUX_NR_SET_TID_ADDRESS 256
 #define LINUX_NR_GETDENTS64 217
@@ -2223,6 +2234,70 @@ static int32_t linux_flock(int descriptor, uint32_t operation)
     return linux_host_result(fcntl(descriptor, command, &lock));
 }
 
+/* The id calls.  Host mode (LINUXEMU_GUEST_UID=host) keeps the old paths:
+   the QNX ids, setuid32/setgid32 to QNX, the rest ENOSYS. */
+static int32_t linux_cred_call(uint32_t number, const uint32_t *a)
+{
+    struct guest_cred *c = guest_cred_self();
+    uint32_t list[GUEST_CRED_GROUPS_MAX];
+
+    if (guest_cred_host_mode()) {
+        switch (number) {
+        case LINUX_NR_GETUID32: return (int32_t)getuid();
+        case LINUX_NR_GETGID32: return (int32_t)getgid();
+        case LINUX_NR_GETEUID32: return (int32_t)geteuid();
+        case LINUX_NR_GETEGID32: return (int32_t)getegid();
+        case LINUX_NR_SETUID32: return linux_host_result(setuid((uid_t)a[0]));
+        case LINUX_NR_SETGID32: return linux_host_result(setgid((gid_t)a[0]));
+        default: return -ENOSYS;
+        }
+    }
+    switch (number) {
+    case LINUX_NR_GETUID32: return (int32_t)c->uid[0];
+    case LINUX_NR_GETEUID32: return (int32_t)c->uid[1];
+    case LINUX_NR_GETGID32: return (int32_t)c->gid[0];
+    case LINUX_NR_GETEGID32: return (int32_t)c->gid[1];
+    case LINUX_NR_SETUID32: return guest_cred_setuid(c, a[0]);
+    case LINUX_NR_SETGID32: return guest_cred_setgid(c, a[0]);
+    case LINUX_NR_SETREUID32: return guest_cred_setreuid(c, a[0], a[1]);
+    case LINUX_NR_SETREGID32: return guest_cred_setregid(c, a[0], a[1]);
+    case LINUX_NR_SETRESUID32:
+        return guest_cred_setresuid(c, a[0], a[1], a[2]);
+    case LINUX_NR_SETRESGID32:
+        return guest_cred_setresgid(c, a[0], a[1], a[2]);
+    case LINUX_NR_SETFSUID32: return (int32_t)guest_cred_setfsuid(c, a[0]);
+    case LINUX_NR_SETFSGID32: return (int32_t)guest_cred_setfsgid(c, a[0]);
+    case LINUX_NR_GETRESUID32:
+    case LINUX_NR_GETRESGID32: {
+        const uint32_t *id = number == LINUX_NR_GETRESUID32 ? c->uid : c->gid;
+        uint32_t out[3];
+        unsigned i;
+        out[0] = id[0]; out[1] = id[1]; out[2] = id[2];
+        for (i = 0; i < 3; i++) {
+            if (a[i] == 0) return -EFAULT;
+            memcpy((void *)(uintptr_t)a[i], &out[i], sizeof(uint32_t));
+        }
+        return 0;
+    }
+    case LINUX_NR_GETGROUPS32: {
+        int32_t count = guest_cred_getgroups(c, (int)a[0], list);
+        if (count > 0 && a[0] != 0 && a[1] == 0) return -EFAULT;
+        if (count > 0 && a[0] != 0)
+            memcpy((void *)(uintptr_t)a[1], list,
+                (size_t)count * sizeof(uint32_t));
+        return count;
+    }
+    case LINUX_NR_SETGROUPS32:
+        if ((int32_t)a[0] > 0 && (int32_t)a[0] <= GUEST_CRED_GROUPS_MAX) {
+            if (a[1] == 0) return -EFAULT;
+            memcpy(list, (const void *)(uintptr_t)a[1],
+                (size_t)a[0] * sizeof(uint32_t));
+        }
+        return guest_cred_setgroups(c, (int)a[0], list);
+    default: return -ENOSYS;
+    }
+}
+
 void linux_syscall_dispatch(ucontext_t *context)
 {
     uint32_t number = context->uc_mcontext.cpu.gpr[7];
@@ -3014,17 +3089,23 @@ void linux_syscall_dispatch(ucontext_t *context)
             (uint32_t *)context->uc_mcontext.cpu.gpr[4],
             context->uc_mcontext.cpu.gpr[5]);
         break;
-    case LINUX_NR_GETUID32: result = (int32_t)getuid(); break;
-    case LINUX_NR_GETGID32: result = (int32_t)getgid(); break;
-    case LINUX_NR_GETEUID32: result = (int32_t)geteuid(); break;
-    case LINUX_NR_GETEGID32: result = (int32_t)getegid(); break;
+    case LINUX_NR_GETUID32:
+    case LINUX_NR_GETGID32:
+    case LINUX_NR_GETEUID32:
+    case LINUX_NR_GETEGID32:
     case LINUX_NR_SETUID32:
-        result = linux_host_result(setuid(
-            (uid_t)context->uc_mcontext.cpu.gpr[0]));
-        break;
     case LINUX_NR_SETGID32:
-        result = linux_host_result(setgid(
-            (gid_t)context->uc_mcontext.cpu.gpr[0]));
+    case LINUX_NR_SETREUID32:
+    case LINUX_NR_SETREGID32:
+    case LINUX_NR_GETGROUPS32:
+    case LINUX_NR_SETGROUPS32:
+    case LINUX_NR_SETRESUID32:
+    case LINUX_NR_GETRESUID32:
+    case LINUX_NR_SETRESGID32:
+    case LINUX_NR_GETRESGID32:
+    case LINUX_NR_SETFSUID32:
+    case LINUX_NR_SETFSGID32:
+        result = linux_cred_call(number, context->uc_mcontext.cpu.gpr);
         break;
     case LINUX_NR_DUP3: {
         int source = (int)context->uc_mcontext.cpu.gpr[0];

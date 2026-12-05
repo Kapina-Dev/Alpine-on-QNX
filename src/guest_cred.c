@@ -7,7 +7,9 @@
 #include "guest_cred.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define LINUX_EPERM 1
 #define LINUX_EACCES 13
@@ -37,15 +39,38 @@
 #define MODE_DIR 0040000u
 
 static struct guest_cred self_cred;
-static int self_ready;
+static int host_mode;
 
+/* Plain accessor: guest_cred_initialize() runs before any guest thread. */
 struct guest_cred *guest_cred_self(void)
 {
-    if (!self_ready) {
-        guest_cred_root(&self_cred);
-        self_ready = 1;
-    }
     return &self_cred;
+}
+
+int guest_cred_host_mode(void)
+{
+    return host_mode;
+}
+
+void guest_cred_initialize(void)
+{
+    const char *text = getenv("LINUXEMU_GUEST_CRED");
+
+    guest_cred_root(&self_cred);
+    if (text != NULL && text[0] != '\0') {
+        if (guest_cred_decode(&self_cred, text) != 0)
+            guest_cred_root(&self_cred);
+        return;
+    }
+    text = getenv("LINUXEMU_GUEST_UID");
+    if (text != NULL && strcmp(text, "host") == 0) {
+        host_mode = 1;
+        memset(&self_cred, 0, sizeof(self_cred));
+        self_cred.uid[0] = self_cred.uid[1] = self_cred.uid[2] =
+            self_cred.uid[3] = (uint32_t)getuid();
+        self_cred.gid[0] = self_cred.gid[1] = self_cred.gid[2] =
+            self_cred.gid[3] = (uint32_t)getgid();
+    }
 }
 
 void guest_cred_root(struct guest_cred *c)
@@ -88,10 +113,17 @@ static void cap_setxuid(struct guest_cred *c, const uint32_t old[4])
         c->eff[0] = c->prm[0];
         c->eff[1] = c->prm[1];
     }
-    if (old[3] == 0 && n[3] != 0) {
+}
+
+/* cap_task_fix_setuid LSM_SETID_FS: only setfsuid applies this. */
+static void cap_fix_fs(struct guest_cred *c, uint32_t old_fsuid)
+{
+    uint32_t n = c->uid[3];
+
+    if (old_fsuid == 0 && n != 0) {
         c->eff[0] &= ~FS_MASK_LO;
         c->eff[1] &= ~FS_MASK_HI;
-    } else if (old[3] != 0 && n[3] == 0) {
+    } else if (old_fsuid != 0 && n == 0) {
         c->eff[0] |= c->prm[0] & FS_MASK_LO;
         c->eff[1] |= c->prm[1] & FS_MASK_HI;
     }
@@ -193,6 +225,8 @@ int32_t guest_cred_setuid(struct guest_cred *c, uint32_t u)
 {
     uint32_t old[4];
 
+    if (u == GUEST_CRED_KEEP)
+        return -LINUX_EINVAL;
     memcpy(old, c->uid, sizeof(old));
     if (guest_cred_capable(c, CAP_SETUID)) {
         c->uid[0] = c->uid[2] = u;
@@ -206,6 +240,8 @@ int32_t guest_cred_setuid(struct guest_cred *c, uint32_t u)
 
 int32_t guest_cred_setgid(struct guest_cred *c, uint32_t g)
 {
+    if (g == GUEST_CRED_KEEP)
+        return -LINUX_EINVAL;
     if (guest_cred_capable(c, CAP_SETGID)) {
         c->gid[0] = c->gid[2] = g;
     } else if (g != c->gid[0] && g != c->gid[2]) {
@@ -216,18 +252,15 @@ int32_t guest_cred_setgid(struct guest_cred *c, uint32_t g)
 }
 
 uint32_t guest_cred_setfsuid(struct guest_cred *c, uint32_t u)
-{
-    uint32_t old[4];
-    uint32_t prev = c->uid[3];
+{    uint32_t prev = c->uid[3];
     const uint32_t *id = c->uid;
 
     if (u == GUEST_CRED_KEEP)
         return prev;
     if (guest_cred_capable(c, CAP_SETUID) ||
         is_one_of(u, id[0], id[1], id[2]) || u == id[3]) {
-        memcpy(old, c->uid, sizeof(old));
         c->uid[3] = u;
-        cap_setxuid(c, old);
+        cap_fix_fs(c, prev);
     }
     return prev;
 }

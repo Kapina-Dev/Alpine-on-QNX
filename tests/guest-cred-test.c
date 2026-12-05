@@ -53,6 +53,7 @@ static int root_start(void)
     CHECK(c.keepcaps == 0);
     CHECK(guest_cred_capable(&c, 7) && guest_cred_capable(&c, 40));
     CHECK(!guest_cred_capable(&c, 41));
+    guest_cred_initialize();
     CHECK(guest_cred_self() == guest_cred_self());
     return 0;
 }
@@ -152,6 +153,23 @@ static int fsuid(void)
     CHECK(guest_cred_setfsuid(&c, 0) == 42);  /* real uid is 0 */
     CHECK(c.uid[3] == 0);
     CHECK(guest_cred_setfsgid(&c, 5) == 0 && c.gid[3] == 0); /* denied */
+    /* only setfsuid applies the fs mask: setresuid back to 0 keeps it off */
+    guest_cred_root(&c);
+    CHECK(guest_cred_setfsuid(&c, 1000) == 0);
+    CHECK((c.eff[0] & 0x21fu) == 0);
+    CHECK(guest_cred_setresuid(&c, 0, 0, 0) == 0);
+    CHECK(c.uid[3] == 0 && (c.eff[0] & 0x21fu) == 0);
+    return 0;
+}
+
+static int invalid_id(void)
+{
+    struct guest_cred c;
+
+    guest_cred_root(&c);
+    CHECK(guest_cred_setuid(&c, K) == EINVAL_);
+    CHECK(guest_cred_setgid(&c, K) == EINVAL_);
+    CHECK(c.uid[0] == 0 && c.gid[1] == 0);
     return 0;
 }
 
@@ -277,6 +295,7 @@ static int encode_round_trip(void)
     c.keepcaps = 1;
     n = guest_cred_encode(&c, text, sizeof(text));
     CHECK(n > 0 && (size_t)n == strlen(text));
+    CHECK((size_t)n + 1 <= GUEST_CRED_ENCODED_MAX);
     CHECK(strpbrk(text, " =\t\n") == NULL);
     memset(&d, 0, sizeof(d));
     CHECK(guest_cred_decode(&d, text) == 0);
@@ -353,7 +372,7 @@ static const struct test_case cases[] = {
     {"root_start", root_start}, {"drop_all_uid", drop_all_uid},
     {"keepcaps_drop", keepcaps_drop}, {"unpriv_swap", unpriv_swap},
     {"setreuid_saved", setreuid_saved}, {"setuid_unpriv", setuid_unpriv},
-    {"fsuid", fsuid}, {"groups", groups}, {"capset_subset", capset_subset},
+    {"fsuid", fsuid}, {"invalid_id", invalid_id}, {"groups", groups}, {"capset_subset", capset_subset},
     {"exec_root", exec_root}, {"exec_setuid", exec_setuid},
     {"exec_nnp", exec_nnp}, {"exec_plain_drop", exec_plain_drop},
     {"encode_round_trip", encode_round_trip},

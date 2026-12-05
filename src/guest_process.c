@@ -1,4 +1,5 @@
 #include "linuxemu.h"
+#include "guest_cred.h"
 #include "guest_fd.h"
 #include "guest_futex_table.h"
 #include "guest_pid.h"
@@ -11,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define MAX_EXEC_VECTOR 4096
@@ -313,6 +315,18 @@ static int read_shebang(const char *host_executable)
     return 1;
 }
 
+static char cred_variable[20 + GUEST_CRED_ENCODED_MAX];
+
+/* The executable's owner as the guest sees it.  Task 6 replaces this with
+   the owner store lookup (guest_owner_get); until then every file is 0:0. */
+static void executable_owner(const struct stat *status, uint32_t *uid,
+    uint32_t *gid)
+{
+    (void)status;
+    *uid = 0;
+    *gid = 0;
+}
+
 int guest_process_exec(const char *host_executable, const char *guest_executable,
     char *const guest_argv[], char *const guest_envp[])
 {
@@ -397,6 +411,26 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
         if (patch != 0 && strcmp(patch, "1") == 0)
             host_environment[environment_count++] =
                 "LINUXEMU_PATCH_ANONYMOUS=1";
+    }
+    if (guest_cred_host_mode()) {
+        host_environment[environment_count++] = "LINUXEMU_GUEST_UID=host";
+    } else {
+        /* Linux's exec transform on a copy: a failed execve changes
+           nothing.  A setuid/setgid file takes its owner's ids. */
+        struct guest_cred next = *guest_cred_self();
+        struct stat status;
+        uint32_t file_mode = 0, file_uid = 0, file_gid = 0;
+
+        if (stat(host_executable, &status) == 0) {
+            file_mode = (uint32_t)status.st_mode;
+            executable_owner(&status, &file_uid, &file_gid);
+        }
+        guest_cred_exec(&next, file_mode, file_uid, file_gid,
+            guest_no_new_privs);
+        memcpy(cred_variable, "LINUXEMU_GUEST_CRED=", 20);
+        if (guest_cred_encode(&next, cred_variable + 20,
+                sizeof(cred_variable) - 20) > 0)
+            host_environment[environment_count++] = cred_variable;
     }
     snprintf(executable_variable, sizeof(executable_variable),
         "LINUXEMU_GUEST_EXE=%s", guest_executable);

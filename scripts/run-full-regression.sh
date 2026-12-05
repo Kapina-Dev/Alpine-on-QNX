@@ -66,6 +66,7 @@ run_suite run-package-smoke
 run_suite run-thread-smoke
 run_suite run-futex-gate
 run_suite run-signal-smoke
+run_suite run-cred-smoke
 run_suite run-event-smoke
 run_suite run-libuv-smoke
 run_suite run-jit-smoke

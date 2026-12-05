@@ -123,7 +123,7 @@ for guest in write-exit unknown-syscall exit-status initial-stack \
     android-process-syscalls diagnostics-syscalls diagnostics-fatal \
     diagnostics-abort diagnostics-sigpipe signal-unmapped signal-legacy-action \
     cacheflush-syscalls jit-patch-hazard fd-flags-syscalls \
-    file-vector-syscalls fallocate-fcntl-syscalls \
+    file-vector-syscalls fallocate-fcntl-syscalls cred-syscalls \
     large-offset-syscalls statx-syscalls file-owner-syscalls \
     socket-mmsg-syscalls resource-syscalls process-resource-syscalls mremap-syscalls \
     runtime-thumb-map signal-thumb thumb-entry thumb-entry-odd \
