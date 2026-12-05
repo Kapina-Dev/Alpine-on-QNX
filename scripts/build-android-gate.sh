@@ -38,15 +38,19 @@ mkdir -p "$gate/system/bin" "$gate/system/lib" "$gate/data"
 "$ndk_bin/armv7a-linux-androideabi23-clang" -mthumb -O2 -Wall -Wextra \
     -Wl,--allow-shlib-undefined -L "$system/lib" \
     -o "$gate/data/android-futex" "$project_dir/guest-tests/android-futex.c"
+# Phase 6 part 3: zygote's id changes and installd's chown.
+"$ndk_bin/armv7a-linux-androideabi23-clang" -mthumb -O2 -Wall -Wextra \
+    -Wl,--allow-shlib-undefined -L "$system/lib" \
+    -o "$gate/data/android-cred" "$project_dir/guest-tests/android-cred.c"
 # Static, own entry point: bionic's start-up never runs.
 "$ndk_bin/armv7a-linux-androideabi29-clang" -mthumb -static -nostartfiles \
     -O2 -Wall -Wextra -o "$gate/data/android-syscall" \
     "$project_dir/guest-tests/android-syscall.c"
 "$ndk_bin/llvm-strip" "$gate/data/android-gate" "$gate/data/android-futex" \
-    "$gate/data/android-syscall"
+    "$gate/data/android-syscall" "$gate/data/android-cred"
 
 readelf="$ndk_bin/llvm-readelf"
-for program in android-gate android-futex; do
+for program in android-gate android-futex android-cred; do
     "$readelf" -l "$gate/data/$program" |
         grep -q '\[Requesting program interpreter: /system/bin/linker\]' || {
         echo "$program: PT_INTERP is not /system/bin/linker" >&2; exit 1; }

@@ -13,6 +13,10 @@
 #                          /system/bin/sh (exit 4), a handler installed by
 #                          bionic's sigaction() (the legacy call 67), and
 #                          a nested system() whose sh forks (exit 4).
+#   /data/android-cred     dynamic (Phase 6 part 3): as the guest's root,
+#                          mkdir and chown /data/app-10001, then a child
+#                          drops to uid/gid 10001 as zygote does and checks
+#                          what it sees (android_cred=ok).
 # Checks: no file refused (undecodable-code), no "CANNOT LINK EXECUTABLE",
 # each file's patch sites as the laptop counted them (expected-sites.txt;
 # the largest patch-sites line per file: the linker also maps small
@@ -199,6 +203,23 @@ else
     echo "--- futex stderr (last 20 lines)"
     tail -20 "$work/futex.err"
     echo "android_futex=failed"
+    failures=$((failures + 1))
+fi
+
+echo "=== dynamic bionic program: zygote's ids, installd's chown ==="
+run cred /data/android-cred
+status=$(cat "$work/cred.status")
+check_common cred
+check_sites cred data/android-cred
+echo "cred exit=$status expected=0"
+if [ "$status" -eq 0 ] && grep -qx "android_cred=ok" "$work/cred.out"; then
+    echo "android_cred=ok"
+else
+    echo "--- cred stdout"
+    cat "$work/cred.out"
+    echo "--- cred stderr (last 20 lines)"
+    tail -20 "$work/cred.err"
+    echo "android_cred=failed"
     failures=$((failures + 1))
 fi
 
