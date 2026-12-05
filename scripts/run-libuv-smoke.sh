@@ -87,12 +87,15 @@ timed()
 }
 
 # uv <diagnostics file> [args...]: run uv_run_tests in the guest from
-# /tmp/linuxemu-libuv.
+# /tmp/linuxemu-libuv.  libuv's runner refuses to run as root, and the guest
+# starts as root since Phase 6 part 3: LINUXEMU_GUEST_UID=host gives it the
+# real (ordinary) ids, as before.
 uv()
 {
     uv_diagnostics=$1
     shift
     timed "$test_timeout" env UV_TEST_TIMEOUT_MULTIPLIER="$multiplier" \
+        LINUXEMU_GUEST_UID=host \
         LINUXEMU_DIAGNOSTICS="$uv_diagnostics" \
         "$linuxemu" --linuxemu-exec "$alpine_root" "$guest_dir" \
         "$host_dir/uv_run_tests" "$guest_dir/uv_run_tests" ${1+"$@"}

@@ -1138,7 +1138,8 @@ static int32_t write_oom_score_adj(const char *data, size_t length)
     value = strtol(start, &end, 10);
     if (errno != 0 || *end != '\0' || value < -1000 || value > 1000)
         return -EINVAL;
-    if (value < 0 && geteuid() != 0) return -EACCES;
+    if (value < 0 && (guest_cred_host_mode() ? (uint32_t)geteuid() :
+            guest_cred_self()->uid[1]) != 0) return -EACCES;
     guest_process_set_oom_adj((int)value);
     return (int32_t)used;
 }

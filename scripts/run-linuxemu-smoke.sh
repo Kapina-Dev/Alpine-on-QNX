@@ -119,7 +119,7 @@ LINUXEMU_DIAGNOSTICS="$process_resource_report" "$timeout_command" 10 \
 status=$?
 echo "process-resource-syscalls exit=$status expected=0"
 if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
-for detail in sched-realtime capset-nonzero pdeathsig-delivery \
+for detail in sched-realtime pdeathsig-delivery \
         membarrier-cmd priority-no-effect; do
     if ! grep -q "detail=$detail" "$process_resource_report" 2>/dev/null; then
         echo "process-resource-syscalls: diagnostics report lacks detail=$detail" >&2

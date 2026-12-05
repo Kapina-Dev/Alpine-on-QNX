@@ -16,6 +16,14 @@
 #include <sys/neutrino.h>
 #include <signal.h>
 
+/* The guest's effective uid (the real QNX one in host mode): the privilege
+   checks of the calls below follow the guest's ids, not devuser's. */
+static uint32_t resource_euid(void)
+{
+    return guest_cred_host_mode() ? (uint32_t)geteuid() :
+        guest_cred_self()->uid[1];
+}
+
 #define LINUX_NR_SETRLIMIT 75
 #define LINUX_NR_GETRUSAGE 77
 #define LINUX_NR_SETITIMER 104
@@ -168,7 +176,7 @@ static int32_t linux_prlimit64(int32_t process, uint32_t resource,
            the host's own setrlimit does. */
         if (guest_new_limit->current > guest_new_limit->maximum)
             return -LINUX_EINVAL;
-        if (geteuid() != 0 && guest_new_limit->maximum >
+        if (resource_euid() != 0 && guest_new_limit->maximum >
                 linux_rlimit_value(host_limit.rlim_max))
             return -LINUX_EPERM;
         host_new_limit.rlim_cur = host_rlimit_value(guest_new_limit->current);
@@ -468,7 +476,7 @@ static int32_t priority_target(uint32_t number, uint32_t which, int32_t who,
         if (who == 0 || guest_pid_to_qnx(who) == getpgrp()) return 0;
         break;
     case LINUX_PRIO_USER:
-        if (who == 0 || who == (int32_t)geteuid()) return 0;
+        if (who == 0 || who == (int32_t)resource_euid()) return 0;
         break;
     default:
         return -LINUX_EINVAL;
@@ -496,7 +504,7 @@ static int32_t linux_setpriority(uint32_t number, uint32_t which,
     if (value < LINUX_NICE_MIN) value = LINUX_NICE_MIN;
     if (value > LINUX_NICE_MAX) value = LINUX_NICE_MAX;
     /* Linux: without privilege a nice value cannot be lowered. */
-    if (value < guest_process_nice() && geteuid() != 0)
+    if (value < guest_process_nice() && resource_euid() != 0)
         return -LINUX_EACCES;
     guest_process_set_nice(value);
     if (value != 0)

@@ -59,6 +59,13 @@ _start:
 4:  cmn r5, #13
     bne f10
 5:
+    /* The guest is root now (Phase 6 part 3): the -5 above succeeded, and
+       the nice value is back to 5 for the checks below. */
+    mov r0, #0
+    mov r1, #0
+    mov r2, #5
+    sys 97
+    want 0, f10
 
     /* 11: PRIO_PGRP and PRIO_USER on the caller work (15) or are EINVAL.
        A line records which. */
@@ -181,7 +188,7 @@ _start:
     want 0, f14
     wantmem param, 0, f14
 
-    /* 15: capget v3 gives all-zero sets; a bad version with NULL data is the probe (0), with data
+    /* 15: capget v3 gives the root guest a full effective set; a bad version with NULL data is the probe (0), with data
        EINVAL; the header comes back with the preferred version */
     ldr r1, =capdata
     mvn r2, #0
@@ -200,13 +207,11 @@ _start:
     ldr r1, =capdata
     sys 184
     want 0, f15
+    /* the guest starts as root (Phase 6 part 3): a full effective set */
     ldr r1, =capdata
-    mov r3, #6
-3:  ldr r2, [r1], #4
+    ldr r2, [r1]
     cmp r2, #0
-    bne f15
-    subs r3, r3, #1
-    bne 3b
+    beq f15
     ldr r1, =caphdr
     ldr r2, =0x12345678
     str r2, [r1]
