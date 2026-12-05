@@ -188,6 +188,19 @@ static int32_t sender_of(const siginfo_t *source)
         guest_pid_sender(source->si_pid);
 }
 
+/* SIGCHLD from the kernel (si_code > 0): the child's real guest uid from
+   its slot while it has one; once the slot is gone (a reaped child), the
+   receiving process's own real guest uid (the child ran as this user
+   unless it changed ids).  The same for the frame's si_uid and the
+   signalfd record's ssi_uid.  Not for host mode. */
+static uint32_t child_uid(const siginfo_t *source)
+{
+    uint32_t ids[4];
+    int32_t id = sender_of(source);
+    if (id > 0 && guest_pid_cred(id, ids) == 0) return ids[0];
+    return guest_cred_self()->uid[0];
+}
+
 /* A host siginfo about to wait in a queue: pin its sender's guest id now
    (lookup only: a helper thread may call it, and so may a handler), so a
    sender reaped before the guest takes the signal still reads as its id,
@@ -230,7 +243,11 @@ static void fill_siginfo(unsigned char destination[128], int linux_signal,
         words[3] = (int32_t)(uintptr_t)source->si_addr;
     else {
         words[3] = source->si_code == SI_NOINFO ? 0 : sender_of(source);
-        words[4] = (int32_t)sender_uid(source);
+        if (linux_signal == 17 && source->si_code > 0 &&
+                !guest_cred_host_mode())
+            words[4] = (int32_t)child_uid(source);
+        else
+            words[4] = (int32_t)sender_uid(source);
         /* A user-sent signal (sigqueue) carries its value, as the
            signalfd record does. */
         if (source->si_code <= 0)
@@ -752,10 +769,10 @@ void guest_signal_signalfd_record(unsigned char record[128], int linux_signal,
     }
     put32(record, 12, (uint32_t)sender_of(source));
     if (linux_signal == 17 && source->si_code > 0) {
-        /* SIGCHLD from the kernel: status and the child's times; the
-           child runs as this user. */
+        /* SIGCHLD from the kernel: status and the child's times; its
+           uid as the frame's si_uid has it. */
         put32(record, 16, guest_cred_host_mode() ? (uint32_t)getuid() :
-            guest_cred_self()->uid[0]);
+            child_uid(source));
         put32(record, 40, (uint32_t)source->si_status);
         put64(record, 56, (uint64_t)source->si_utime);
         put64(record, 64, (uint64_t)source->si_stime);

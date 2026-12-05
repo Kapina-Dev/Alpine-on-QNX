@@ -172,17 +172,15 @@ int guest_process_pid_initialize(void)
 }
 
 /* Publish this process's real and effective ids to its pid-table slot
-   (guest_pid.h), for /proc, si_uid and SO_PEERCRED.  Host mode shows the
-   real QNX ids, as before the guest had ids of its own.  Call after
-   every id change and once the process has its slot. */
+   (guest_pid.h), for /proc, si_uid and SO_PEERCRED.  Host mode publishes
+   nothing: the slot keeps no ids, so readers take their old paths (QNX's
+   ids) exactly as before the guest had ids of its own.  Call after every
+   id change and once the process has its slot. */
 void guest_cred_publish(void)
 {
     const struct guest_cred *c = guest_cred_self();
-    if (guest_cred_host_mode())
-        (void)guest_pid_set_cred((uint32_t)getuid(), (uint32_t)geteuid(),
-            (uint32_t)getgid(), (uint32_t)getegid());
-    else
-        (void)guest_pid_set_cred(c->uid[0], c->uid[1], c->gid[0], c->gid[1]);
+    if (guest_cred_host_mode()) return;
+    (void)guest_pid_set_cred(c->uid[0], c->uid[1], c->gid[0], c->gid[1]);
 }
 
 /* The real guest uid of a signal's sender, 0 if it has no published ids

@@ -34,6 +34,7 @@
 #include "guest_pid.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
@@ -232,10 +233,76 @@ static void case_cred(void)
     CHECK(6, t > 0 && guest_pid_cred(t, ids) == -ESRCH);
     CHECK(7, guest_pid_cred(0, ids) == -ESRCH &&
         guest_pid_cred(GUEST_PID_MAX, ids) == -ESRCH);
-    /* A released slot reads as gone (a new claim writes cred_set 0). */
+    /* A released slot reads as gone; re-claimed by another process (the
+       table full but for it, so the next claim takes it) its old ids
+       never show: it has none until it publishes. */
     CHECK(8, guest_pid_set_cred(7, 7, 7, 7) == 0);
+    CHECK(9, fill(getpid(), 100, NULL) == IDS - 2);
     guest_pid_release(id);
-    CHECK(9, guest_pid_cred(id, ids) == -ESRCH);
+    CHECK(10, guest_pid_cred(id, ids) == -ESRCH);
+    t = guest_pid_id(getppid(), 0);
+    CHECK(11, t == id);
+    CHECK(12, guest_pid_cred(t, ids) == -ESRCH);
+}
+
+/* cred-noopen: a reader with no table mapped gets -ESRCH and creates
+   none. */
+static void case_cred_noopen(void)
+{
+    uint32_t ids[4];
+    const char *name = getenv("LINUXEMU_GUEST_PID_TABLE");
+    int fd;
+    CHECK(1, name != NULL && name[0] != '\0');
+    CHECK(2, guest_pid_cred(5, ids) == -ESRCH);
+    fd = shm_open(name, O_RDONLY, 0);
+    CHECK(3, fd < 0 && errno == ENOENT);
+}
+
+/* fork-cred: whichever side of a fork claims the child's slot writes the
+   parent's ids into it, so the child shows them before it publishes. */
+static void case_fork_cred(void)
+{
+    uint32_t ids[4], mark;
+    pid_t kid;
+    int32_t id;
+    CHECK(1, guest_pid_start(0, 0) == 0);
+    CHECK(2, guest_pid_set_cred(10001, 10003, 10002, 10004) == 0);
+    /* The parent claims first. */
+    shared->go = 0;
+    mark = guest_pid_fork_mark();
+    kid = fork_child();
+    CHECK(3, kid >= 0);
+    if (kid == 0) {
+        while (!shared->go) napus(1000);
+        if (guest_pid_after_fork() != 0) _exit(2);
+        _exit(0);
+    }
+    id = guest_pid_forked(kid, mark);
+    CHECK(4, id > 0 && guest_pid_cred(id, ids) == 0 && ids[0] == 10001 &&
+        ids[1] == 10003 && ids[2] == 10002 && ids[3] == 10004);
+    shared->go = 1;
+    CHECK(5, reap(kid) == 0);
+    guest_pid_release(id);
+    /* The child claims first. */
+    shared->go = 0;
+    shared->race_ids[0][0] = 0;
+    CHECK(6, guest_pid_set_cred(20001, 20003, 20002, 20004) == 0);
+    mark = guest_pid_fork_mark();
+    kid = fork_child();
+    CHECK(7, kid >= 0);
+    if (kid == 0) {
+        if (guest_pid_after_fork() != 0) _exit(2);
+        shared->race_ids[0][0] = guest_pid_self();
+        while (!shared->go) napus(1000);
+        _exit(0);
+    }
+    while (shared->race_ids[0][0] == 0) napus(1000);
+    id = shared->race_ids[0][0];
+    CHECK(8, guest_pid_cred(id, ids) == 0 && ids[0] == 20001 &&
+        ids[1] == 20003 && ids[2] == 20002 && ids[3] == 20004);
+    CHECK(9, guest_pid_forked(kid, mark) == id);
+    shared->go = 1;
+    CHECK(10, reap(kid) == 0);
 }
 
 static void case_thread(void)
@@ -1080,6 +1147,8 @@ static const struct test_case cases[] = {
     { "claim-crash", case_claim_crash },
     { "reuse-identity", case_reuse_identity },
     { "cred", case_cred },
+    { "cred-noopen", case_cred_noopen },
+    { "fork-cred", case_fork_cred },
     { "unrelated", case_unrelated },
     { "exec-restamp", case_exec_restamp },
     { "exec-race", case_exec_race },
@@ -1107,7 +1176,8 @@ static int run_case(const struct test_case *test, const char *prefix)
         alarm(20);
         CHECK(0, setenv("LINUXEMU_GUEST_PID_TABLE", table, 1) == 0);
         guest_pid_set_identity(fake_identity);
-        CHECK(0, guest_pid_open() == 0);
+        if (strcmp(test->name, "cred-noopen") != 0)
+            CHECK(0, guest_pid_open() == 0);
         test->run();
         printf("guest_pid_test.%s=ok\n", test->name);
         fflush(stdout);

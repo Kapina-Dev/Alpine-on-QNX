@@ -669,7 +669,7 @@ static int valid_key(pid_t pid, int tid)
    age (judge_now).  The cursor's sweep judges other keys' slots on ESRCH
    only, whatever read_identity says (claim). */
 static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity,
-    const uint32_t *mark)
+    const uint32_t *mark, const uint32_t *cred)
 {
     pid_t me;
     uint64_t now;
@@ -698,8 +698,18 @@ static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity,
         slot->inc = inc;
         slot->start_lo = (uint32_t)start;
         slot->start_hi = (uint32_t)(start >> 32);
-        slot->cred_set = 0;           /* before PENDING: no stale ids */
-        slot->ruid = slot->euid = slot->rgid = slot->egid = 0;
+        /* Before PENDING: no stale ids.  A fork's claim (either side)
+           writes the parent's ids, the child's own at fork, so no one
+           sees the child without ids before it publishes. */
+        slot->cred_set = 0;
+        slot->ruid = cred != NULL ? cred[0] : 0;
+        slot->euid = cred != NULL ? cred[1] : 0;
+        slot->rgid = cred != NULL ? cred[2] : 0;
+        slot->egid = cred != NULL ? cred[3] : 0;
+        if (cred != NULL) {
+            __sync_synchronize();
+            slot->cred_set = 1;
+        }
         if (__sync_val_compare_and_swap(&slot->ctl, CTL_CLAIMING
                 | (uint32_t)me, make_ctl(ST_PENDING, inc))
                 != (CTL_CLAIMING | (uint32_t)me))
@@ -713,7 +723,7 @@ static int32_t get_or_create(pid_t qnx_pid, int qnx_tid, int read_identity,
 
 int32_t guest_pid_id(pid_t qnx_pid, int qnx_tid)
 {
-    return get_or_create(qnx_pid, qnx_tid, 1, NULL);
+    return get_or_create(qnx_pid, qnx_tid, 1, NULL, NULL);
 }
 
 int32_t guest_pid_lookup(pid_t qnx_pid, int qnx_tid)
@@ -904,8 +914,8 @@ int guest_pid_cred(int32_t id, uint32_t out[4])
     struct slot *slot;
     uint32_t ctl, again, v[4], set;
     int tid;
-    if (!valid_id(id)) return -ESRCH;
-    if (guest_pid_open() != 0) return -ESRCH;
+    /* A reader never opens (or creates) the table: none mapped, no ids. */
+    if (!valid_id(id) || table == NULL) return -ESRCH;
     slot = &table->slots[id];
     do {
         ctl = slot->ctl;
@@ -959,11 +969,20 @@ uint32_t guest_pid_fork_mark(void)
     return fork_mark;
 }
 
+/* The forking process's published ids (self_id is still the parent's
+   in a fork child before guest_pid_after_fork): what a fork's claim
+   writes into the child's slot.  NULL when it has none (host mode). */
+static const uint32_t *fork_cred(uint32_t ids[4])
+{
+    return guest_pid_cred(self_id, ids) == 0 ? ids : NULL;
+}
+
 int32_t guest_pid_forked(pid_t child, uint32_t mark)
 {
+    uint32_t ids[4];
     fork_marked = 0;
     if (!valid_key(child, 0) || child == 1) return -EINVAL;
-    return get_or_create(child, 0, 0, &mark);
+    return get_or_create(child, 0, 0, &mark, fork_cred(ids));
 }
 
 /* A fork child that found the table full: the parent's guest_pid_forked
@@ -998,7 +1017,8 @@ int guest_pid_after_fork(void)
        generation wraps, and the allocator reclaims a dead slot long
        before that). */
     if (fork_marked) {
-        id = get_or_create(me, 0, 0, &fork_mark);
+        uint32_t ids[4];
+        id = get_or_create(me, 0, 0, &fork_mark, fork_cred(ids));
         if (id == -EAGAIN)
             id = await_parent_verdict(me, parent_pid, &fork_mark);
     } else {
@@ -1143,7 +1163,7 @@ int32_t guest_pid_sender(pid_t qnx)
     id = guest_pid_peek(qnx, 0);
     if (id <= 0) {
         if (!subject_alive(qnx, 0)) id = reaped_id(qnx);    /* gone */
-        else id = get_or_create(qnx, 0, 0, NULL);
+        else id = get_or_create(qnx, 0, 0, NULL, NULL);
     }
     errno = saved_errno;
     return id > 0 ? id : 0;

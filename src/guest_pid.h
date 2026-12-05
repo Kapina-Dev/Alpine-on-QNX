@@ -120,11 +120,15 @@ int guest_pid_after_fork(void);
  * Guest ids (Phase 6 part 3).  The slot of a Linuxemu process carries its
  * real and effective uid and gid, published by the process itself after
  * every change (guest_cred_publish), for /proc, signal si_uid and
- * SO_PEERCRED.  A native QNX process, or a fork child before its first
- * publish, has none.
+ * SO_PEERCRED.  A native QNX process, or one in host mode
+ * (LINUXEMU_GUEST_UID=host, which publishes nothing), has none.  A fork
+ * child's slot gets its parent's ids when the fork claims it (either
+ * side, guest_pid_forked or guest_pid_after_fork), so it never shows none
+ * before its own first publish.
  * guest_pid_set_cred: the calling process's own slot; 0 / -ESRCH.
  * guest_pid_cred: ruid, euid, rgid, egid of a live guest process id;
- * -ESRCH for a dead, thread or native id (no published ids). */
+ * -ESRCH for a dead, thread or native id (no published ids), and when
+ * this process has no table mapped (a reader never opens one). */
 int guest_pid_set_cred(uint32_t ruid, uint32_t euid, uint32_t rgid,
     uint32_t egid);
 int guest_pid_cred(int32_t id, uint32_t out[4]);
