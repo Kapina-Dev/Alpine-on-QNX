@@ -972,7 +972,8 @@ static int32_t socket_option_call(uint32_t number, uint32_t *arguments)
         linux_uid = (uint32_t)host_peer.unp_euid;
         linux_gid = (uint32_t)host_peer.unp_egid;
         /* A guest peer's ids at the time of asking, from its slot (Linux
-           records them at connect); a native peer keeps QNX's. */
+           records them at connect); a native peer keeps QNX's.  Guest id
+           1 is skipped: it is QNX's pid 1 (procnto), never a guest slot. */
         if (!guest_cred_host_mode() && linux_pid > 1) {
             uint32_t ids[4];
             if (guest_pid_cred(linux_pid, ids) == 0) {

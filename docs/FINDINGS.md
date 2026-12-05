@@ -3494,3 +3494,44 @@ the in-process map lock survives fork, and a process that cannot map a
 grown store (EMFILE) records nothing instead of failing the call
 (`owner-store-unmapped`). Speed after them: 1000 x bare fork 4156 vs
 4042 (+2.8%), 200 x fork + exec `/bin/true` 11981 vs 11652 (+2.8%).
+
+## 2026-12-05 — Phase 6 part 3 final-review fixes: owner-store lock and fds (Passport, devuser)
+
+Fixes from the whole-branch review of part 3, each with a case in
+`build/guest-owner-test` or `build/guest-cred-test` that failed before the
+fix and passes after it.
+
+- **Store fds out of the guest's range.** With the store opened on first
+  use, its opens run inside ordinary syscalls while other guest threads
+  run. They now go through `guest_fd_open_hidden_mode` (close-on-exec, in
+  the hidden range, inside a transient window), so a concurrent fork/exec
+  can't inherit them and a guest `dup2` can't land on them (`openhook`).
+- **Repair duty is never lost.** A holder that took the lock over and
+  can't repair (the store can't be mapped at its size, or a reset found
+  the header already reset) now lets the lock go with `start_pid` kept, so
+  the next holder repairs. A reader that keeps meeting an odd entry (or an
+  odd generation) while the lock is free takes the free lock and repairs
+  (`orphanodd`: before, every lookup over such an entry retried and the
+  entry stayed odd forever).
+- **Readers never wait for the writer lock.** A long walk's rebuild is
+  asked for without the lock and done only when the lock is free right
+  then; before, a `stat` could block behind a stopped writer
+  (`readerblock`).
+- **A fork child that gets a dead holder's pid no longer spins on itself.**
+  A process's threads take the writer lock one at a time (a process-local
+  word), so a thread that finds its own pid in the lock word hands it back
+  as an exec'd image does, and repairs (`ownpid`).
+- **Host mode hides the store's name** (`hostmode`) without opening it.
+- **`capset` masks bits above capability 40** as Linux does, instead of
+  `EPERM` (`capset_high_bits`).
+- A growth that fails otherwise than at the largest size now says
+  `owner-store-grow-failed`, not `owner-store-unmapped`.
+- Accepted residual race, stated in `src/guest_owner.c`: a start-time
+  taker descheduled between its re-check and its CAS, while an image with
+  the same pid hands the lock back and takes it again, can still win the
+  CAS; closing it needs a 64-bit CAS that the SDK's gcc 4.6 lacks. The
+  cost is at most the entries being written.
+
+Results: `guest-owner-test` 29 cases ok, `--storm` three times ok,
+`guest-cred-test` and `guest-pid-test` ok; owner, cred, filesystem and
+process smokes pass; warning-free build.

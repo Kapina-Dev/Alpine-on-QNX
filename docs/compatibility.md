@@ -731,7 +731,7 @@ processes the caller may inspect, and QNX refuses access to pid 1.
 
 **The table.**
 
-- It is the shared-memory object `/dev/shmem/linuxemu-pids-<uid>-v1`
+- It is the shared-memory object `/dev/shmem/linuxemu-pids-<uid>-v3`
   (mode 0600), created by the first Linuxemu process of that user. It
   lives in RAM: it starts empty after each reboot, and ids are not kept
   across one.
@@ -1006,8 +1006,9 @@ one. At most 64 supplementary groups are kept.
 
 **Where the ids show.** `getuid` and friends, `/proc/self/status` (`Uid`,
 `Gid`, `Groups`, `CapEff` and the other `Cap` lines), `/proc/<pid>` owners,
-`si_uid` in signal frames and `signalfd` records, and `SO_PEERCRED` and
-`SCM_CREDENTIALS`. Other guest processes' ids are read from the shared pid
+`si_uid` in signal frames and `signalfd` records, and `SO_PEERCRED`
+(`SCM_CREDENTIALS` is not implemented, so guest ids do not show there).
+Other guest processes' ids are read from the shared pid
 table (`-v3`); a process's saved and filesystem ids read there as its
 effective ids, and other processes' `Cap` lines read 0. `SO_PEERCRED` ids
 are read when the call is made, not when the peer connected. A native QNX
@@ -1020,8 +1021,9 @@ no shared view of ids.
 the QNX user, and the owner store gives it a guest uid and gid: a file with
 no entry reads as 0:0. `stat`, `fstat`, `lstat`, `statx`, `newfstatat`
 (and so `ls -l`, `find -user`) read the store; `chown`, `fchown`,
-`lchown` and `fchownat` write it (`-1` leaves a field, `chown(-1,-1)` is a
-no-op that still checks the file exists); a file a guest creates is owned by
+`lchown` and `fchownat` write it (`-1` leaves a field; `chown(-1,-1)`
+changes no owner but, as on Linux, still clears setuid, and setgid when
+group-executable, on a file that is not a directory or symlink); a file a guest creates is owned by
 the creator's filesystem ids (the parent directory's group when it has
 `setgid`); `unlink` and a last-link `rename` over a file drop its entry; `access` and
 `faccessat` answer from the stored owner, the mode and the guest's ids. No
@@ -1044,8 +1046,10 @@ or a create), so most short-lived processes never do. The file never
 shrinks. It is
 created on first use, rebuilt in place when full or damaged, and guarded by
 a lock word holding the pid of the process that holds it (a dead holder's
-pid is detected and the lock is taken over). Files outside the rootfs read
-as the real QNX owner.
+pid is detected and the lock is taken over). Files outside the rootfs that
+belong to the real QNX user read as 0:0 (the guest runs as root and never
+sees the QNX user's ids); files there owned by anyone else keep their QNX
+owner.
 
 **Limits.**
 
@@ -1075,9 +1079,16 @@ as the real QNX owner.
 - The installer unpacks a fresh rootfs, so a reinstall starts with a fresh
   store; the previous installation (and its store) stays for
   `linuxemu-rollback`.
+- When the owner store can't be used (the rootfs isn't writable, or the
+  store can't be created or mapped: `owner-store-off`), every rootfs file
+  reads 0:0 and a `chown` to anything but 0:0 fails `EPERM`.
 - Capabilities are stored only; `SO_PEERCRED` ids are read at query time;
   64 supplementary groups at most; other processes' saved/filesystem ids
   read as their effective ids and their `Cap` lines read 0.
+- `capget` ignores the target pid (any existing one): it returns the
+  caller's own sets.
+- A writer-lock holder that died but is not yet reaped (a zombie) still
+  reads as alive: other processes' owner changes wait until it is reaped.
 
 ## Deliberate limits
 
@@ -1470,7 +1481,7 @@ Other limits:
 - Executable shared file mappings are rejected. Private executable file
   mappings use an anonymous copy.
 - Package installation runs as the guest's root: `apk add PACKAGE` needs no
-  `--no-chown` (guest ids and the owner store, below).
+  `--no-chown` (guest ids and the owner store, above).
 - Guest paths remain inside the Alpine rootfs. Host shared-media directories
   are not mounted into the guest.
 - The installed interactive environment uses Bash. BusyBox `sh` emits an ANSI

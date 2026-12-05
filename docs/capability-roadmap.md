@@ -1214,8 +1214,9 @@ program chowns a directory to 10001:10001, a child drops to that id as
 zygote does and sees it through `getresuid`, `stat`, `/proc/self/status`,
 `capget`); full regression `linuxemu_full_regression_failures=0` (the
 procfs-bench check 10 timing flake aside); corpus 10 of 11, the same apps.
-Speed against the pre-part core: about +6% on fork and on fork plus exec
-(over the 5% budget), find and `ls -lR` within noise.
+Speed against the pre-part core, after the store moved to open on first
+use and the review fixes: +2.8% on fork plus exec and -0.3% to +2.8% on
+bare fork (inside the 5% budget), find and `ls -lR` within noise.
 
 **Known gaps** (`docs/compatibility.md`, "Guest user and group ids, and
 the owner store"): owners are reported, never enforced; a file deleted
