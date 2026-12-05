@@ -783,16 +783,20 @@ static int32_t linux_prctl(const uint32_t *args)
         *(int32_t *)(uintptr_t)args[1] = linux_pdeathsig;
         return 0;
     case LINUX_PR_GET_KEEPCAPS:
+        if (guest_cred_host_mode()) goto unknown;
         return guest_cred_self()->keepcaps;
     case LINUX_PR_SET_KEEPCAPS:
+        if (guest_cred_host_mode()) goto unknown;
         if (args[1] > 1) return -LINUX_EINVAL;
         guest_cred_self()->keepcaps = (int)args[1];
         return 0;
     case LINUX_PR_CAPBSET_READ:
+        if (guest_cred_host_mode()) goto unknown;
         if (args[1] > 40) return -LINUX_EINVAL;
         return (int32_t)((guest_cred_self()->bnd[args[1] >> 5] >>
             (args[1] & 31)) & 1u);
     case LINUX_PR_CAPBSET_DROP:
+        if (guest_cred_host_mode()) goto unknown;
         return guest_cred_capbset_drop(guest_cred_self(), (int)args[1]);
     case LINUX_PR_GET_DUMPABLE:
         return linux_dumpable;
@@ -814,6 +818,7 @@ static int32_t linux_prctl(const uint32_t *args)
         return linux_report_unsupported(LINUX_NR_PRCTL, LINUX_EINVAL,
             "prctl-set-vma", args);
     default:
+    unknown:
         return linux_report_unsupported(LINUX_NR_PRCTL, LINUX_EINVAL,
             "prctl-option", args);
     }

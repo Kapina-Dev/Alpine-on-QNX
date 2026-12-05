@@ -252,7 +252,8 @@ int32_t guest_cred_setgid(struct guest_cred *c, uint32_t g)
 }
 
 uint32_t guest_cred_setfsuid(struct guest_cred *c, uint32_t u)
-{    uint32_t prev = c->uid[3];
+{
+    uint32_t prev = c->uid[3];
     const uint32_t *id = c->uid;
 
     if (u == GUEST_CRED_KEEP)
@@ -339,10 +340,10 @@ int32_t guest_cred_capset(struct guest_cred *c, const uint32_t eff[2],
 
 int32_t guest_cred_capbset_drop(struct guest_cred *c, int cap)
 {
-    if (!guest_cred_capable(c, CAP_SETPCAP))
-        return -LINUX_EPERM;
     if (cap < 0 || cap > CAP_LAST)
         return -LINUX_EINVAL;
+    if (!guest_cred_capable(c, CAP_SETPCAP))
+        return -LINUX_EPERM;
     c->bnd[cap >> 5] &= ~(1u << (cap & 31));
     return 0;
 }

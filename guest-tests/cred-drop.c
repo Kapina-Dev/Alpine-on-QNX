@@ -15,6 +15,9 @@
  *     execs a setuid-root copy of this fixture (mode 04755, owner 0:0)
  *     as "--print-ids": it reports euid 0 and ruid 10001.  (BusyBox is no
  *     use here: its "id" drops a setuid binary's privileges first.)
+ *   7 (as root) a child dropped to 10001 runs a mode 04755 "#!" script
+ *     whose interpreter is a plain copy of this fixture: no elevation
+ *     (it reports 10001:10001)
  * Prints cred_drop=ok.
  */
 #define _GNU_SOURCE
@@ -32,6 +35,8 @@
 #include <unistd.h>
 
 #define SUID_COPY "/tmp/cred-suid"
+#define INTERP_COPY "/tmp/cred-interp"
+#define SCRIPT "/tmp/cred-suid-script"
 
 static int fail(int check)
 {
@@ -68,8 +73,10 @@ static int copy_file(const char *from, const char *to)
     if (in < 0)
         return -1;
     out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0755);
-    if (out < 0)
+    if (out < 0) {
+        close(in);
         return -1;
+    }
     while ((n = read(in, buffer, sizeof(buffer))) > 0)
         if (write(out, buffer, (size_t)n) != n)
             return -1;
@@ -105,8 +112,10 @@ static void *watcher(void *unused)
     return 0;
 }
 
-/* Check 6: root forks; the child drops to 10001 and execs the setuid copy. */
-static void check_setuid_exec(void)
+/* Fork; the child (still root) drops to 10001 and execs path; the parent
+   returns the child's output, which must equal expected. */
+static void run_dropped(const char *path, char *const argv[],
+    const char *expected, int check)
 {
     int fds[2];
     pid_t child;
@@ -114,18 +123,14 @@ static void check_setuid_exec(void)
     ssize_t n, total = 0;
     int status;
 
-    if (copy_file("/proc/self/exe", SUID_COPY) != 0) fail(6);
-    if (chmod(SUID_COPY, 04755) != 0) fail(6);
-    if (pipe(fds) != 0) fail(6);
+    if (pipe(fds) != 0) fail(check);
     child = fork();
-    if (child < 0) fail(6);
+    if (child < 0) fail(check);
     if (child == 0) {
-        char *argv[] = { SUID_COPY, "--print-ids", NULL };
-
         close(fds[0]);
         if (dup2(fds[1], 1) < 0) _exit(90);
         if (setgid(10002) != 0 || setuid(10001) != 0) _exit(91);
-        execv(SUID_COPY, argv);
+        execv(path, argv);
         _exit(92);
     }
     close(fds[1]);
@@ -133,14 +138,38 @@ static void check_setuid_exec(void)
         total += n;
     out[total] = '\0';
     waitpid(child, &status, 0);
-    unlink(SUID_COPY);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
-        strcmp(out, "0:10001\n") != 0) {
-        fprintf(stderr, "cred-drop: setuid exec: status %d output '%s'\n",
-            status, out);
+        strcmp(out, expected) != 0) {
+        fprintf(stderr, "cred-drop: %s: status %d output '%s' want '%s'\n",
+            path, status, out, expected);
         errno = 0;
-        fail(6);
+        fail(check);
     }
+}
+
+/* Check 6: a setuid-root copy of this fixture elevates.  Check 7: a
+   setuid-root #! script does not (Linux ignores the script's bits; the
+   interpreter, a plain copy, reports 10001). */
+static void check_setuid_exec(void)
+{
+    char *suid_argv[] = { SUID_COPY, "--print-ids", NULL };
+    char *script_argv[] = { SCRIPT, NULL };
+    FILE *f;
+
+    if (copy_file("/proc/self/exe", SUID_COPY) != 0) fail(6);
+    if (chmod(SUID_COPY, 04755) != 0) fail(6);
+    run_dropped(SUID_COPY, suid_argv, "0:10001\n", 6);
+    unlink(SUID_COPY);
+
+    if (copy_file("/proc/self/exe", INTERP_COPY) != 0) fail(7);
+    f = fopen(SCRIPT, "w");
+    if (f == NULL) fail(7);
+    fprintf(f, "#!%s --print-ids\n", INTERP_COPY);
+    if (fclose(f) != 0) fail(7);
+    if (chmod(SCRIPT, 04755) != 0) fail(7);
+    run_dropped(SCRIPT, script_argv, "10001:10001\n", 7);
+    unlink(SCRIPT);
+    unlink(INTERP_COPY);
 }
 
 int main(int argc, char **argv)

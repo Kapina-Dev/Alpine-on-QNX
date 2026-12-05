@@ -27,19 +27,20 @@ cp "$project_dir/guest-tests/fixtures/cred-drop-armhf" \
 "$linuxemu" --linuxemu-exec "$alpine_root" / \
     "$alpine_root$cred_drop_copy" "$cred_drop_copy"
 status=$?
-rm -f "$alpine_root$cred_drop_copy" "$alpine_root/tmp/cred-suid"
+rm -f "$alpine_root$cred_drop_copy" "$alpine_root/tmp/cred-suid" \
+    "$alpine_root/tmp/cred-interp" "$alpine_root/tmp/cred-suid-script"
 echo "cred-drop exit=$status expected=0"
 test "$status" -eq 0 || exit "$status"
 
 echo "=== cred guest: plain id -u is 0 ==="
-plain=$("$linuxemu" --linuxemu-exec "$alpine_root" / \
+plain=$("$timeout_command" -s 9 20 "$linuxemu" --linuxemu-exec "$alpine_root" / \
     "$alpine_root/bin/busybox" /bin/busybox id -u)
 echo "id -u -> $plain expected=0"
 test "$plain" = 0 || exit 1
 
 echo "=== cred guest: LINUXEMU_GUEST_UID=host ==="
 native=$(id -u)
-host=$(LINUXEMU_GUEST_UID=host "$linuxemu" --linuxemu-exec "$alpine_root" / \
+host=$(LINUXEMU_GUEST_UID=host "$timeout_command" -s 9 20 "$linuxemu" --linuxemu-exec "$alpine_root" / \
     "$alpine_root/bin/busybox" /bin/busybox id -u)
 echo "host id -u -> $host expected=$native"
 test "$host" = "$native" || exit 1

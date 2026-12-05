@@ -416,12 +416,14 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
         host_environment[environment_count++] = "LINUXEMU_GUEST_UID=host";
     } else {
         /* Linux's exec transform on a copy: a failed execve changes
-           nothing.  A setuid/setgid file takes its owner's ids. */
+           nothing.  A setuid/setgid file takes its owner's ids; for a
+           #! script only the final interpreter's bits count. */
         struct guest_cred next = *guest_cred_self();
         struct stat status;
         uint32_t file_mode = 0, file_uid = 0, file_gid = 0;
 
-        if (stat(host_executable, &status) == 0) {
+        if (stat(shebang != 0 ? shebang_host_path : host_executable,
+                &status) == 0) {
             file_mode = (uint32_t)status.st_mode;
             executable_owner(&status, &file_uid, &file_gid);
         }
@@ -429,8 +431,11 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
             guest_no_new_privs);
         memcpy(cred_variable, "LINUXEMU_GUEST_CRED=", 20);
         if (guest_cred_encode(&next, cred_variable + 20,
-                sizeof(cred_variable) - 20) > 0)
-            host_environment[environment_count++] = cred_variable;
+                sizeof(cred_variable) - 20) <= 0) {
+            errno = E2BIG;
+            return -1;
+        }
+        host_environment[environment_count++] = cred_variable;
     }
     snprintf(executable_variable, sizeof(executable_variable),
         "LINUXEMU_GUEST_EXE=%s", guest_executable);

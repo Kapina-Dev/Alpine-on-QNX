@@ -7,7 +7,7 @@
 /*
  * Guest credentials (Phase 6 part 3): the start state is root; the id
  * calls, setgroups, setfsuid and capget follow Linux.  The exit status is
- * the number of the first failing check (10..17), 0 when all pass.
+ * the number of the first failing check (10..18), 0 when all pass.
  */
     .macro sys nr
     movw r7, #\nr
@@ -29,6 +29,21 @@ _start:
     want 0, f10
     sys 202
     want 0, f10
+
+    /* 18: root capget v3: eff_lo,prm_lo,inh_lo,eff_hi,prm_hi,inh_hi */
+    ldr r0, =header
+    ldr r1, =rootdata
+    sys 184
+    want 0, f18
+    ldr r4, =rootdata
+    ldr r5, =expect
+    mov r6, #6
+2:  ldr r1, [r4], #4
+    ldr r2, [r5], #4
+    cmp r1, r2
+    bne f18
+    subs r6, r6, #1
+    bne 2b
 
     /* 11: getresuid32 writes 0,0,0 over a poisoned buffer */
     ldr r4, =buf
@@ -126,6 +141,8 @@ f15: mov r0, #15
 f16: mov r0, #16
     b done
 f17: mov r0, #17
+    b done
+f18: mov r0, #18
 done:
     sys 248
     .ltorg
@@ -135,5 +152,8 @@ done:
 buf:    .word 0, 0, 0
 groups: .word 3003, 3004
 header: .word 0x20080522, 0
+rootdata: .word 0x55555555, 0x55555555, 0x55555555
+        .word 0x55555555, 0x55555555, 0x55555555
+expect: .word 0xffffffff, 0xffffffff, 0, 0x1ff, 0x1ff, 0
 data:   .word 0x55555555, 0x55555555, 0x55555555
         .word 0x55555555, 0x55555555, 0x55555555

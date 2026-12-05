@@ -2249,7 +2249,9 @@ static int32_t linux_cred_call(uint32_t number, const uint32_t *a)
         case LINUX_NR_GETEGID32: return (int32_t)getegid();
         case LINUX_NR_SETUID32: return linux_host_result(setuid((uid_t)a[0]));
         case LINUX_NR_SETGID32: return linux_host_result(setgid((gid_t)a[0]));
-        default: return -ENOSYS;
+        default:
+            linux_diag_record(number, LINUX_ENOSYS, 0, a);
+            return -LINUX_ENOSYS;
         }
     }
     switch (number) {
