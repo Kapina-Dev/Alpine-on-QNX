@@ -1,0 +1,633 @@
+/*
+ * Native test for src/guest_owner.c (the per-rootfs owner store).
+ *
+ *   guest-owner-test [--root DIR] [case...]
+ *   guest-owner-test [--root DIR] --storm
+ *
+ * No case names: every case but storm.  Each case runs in its own forked
+ * child against its own scratch rootfs directory DIR/<case>-<pid>
+ * (default DIR build/owner-test-root, relative to the working directory),
+ * which the parent removes after the child exits.  A passing case prints
+ * guest_owner_test.<case>=ok; a failing check prints
+ * "guest-owner-test: <case>: <check> (line N)" on stderr and the test
+ * exits 1.  Built with -DGUEST_OWNER_TESTING (scripts/build-native-probes.sh)
+ * from this file, src/guest_owner.c, src/guest_cred.c and
+ * src/linux_diagnostics.c.
+ *
+ * Cases: basic persist reset off collide crash full churn, and storm
+ * (4 forked writers plus a reader on one store).
+ */
+#define _QNX_SOURCE 1
+#define _LARGEFILE64_SOURCE 1
+#include "guest_owner.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DEV 0x1234u
+#define INO(k) (1000000ull + (uint64_t)(k))
+#define CAPACITY 65536
+
+static const char *current_case;
+static char case_root[512];
+
+#define CHECK(cond) \
+    do { \
+        if (!(cond)) { \
+            fprintf(stderr, "guest-owner-test: %s: %s (line %d, errno %d)\n", \
+                current_case, #cond, __LINE__, errno); \
+            return 1; \
+        } \
+    } while (0)
+
+static int got(uint64_t ino, uint32_t uid, uint32_t gid)
+{
+    uint32_t u = 0xdead, g = 0xbeef;
+    guest_owner_get(DEV, ino, &u, &g);
+    return u == uid && g == gid;
+}
+
+static double now_seconds(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static int case_basic(void)
+{
+    struct stat64 root, status;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(guest_owner_enabled() == 1);
+    CHECK(guest_owner_count() == 0);
+    CHECK(got(INO(1), 0, 0));
+    CHECK(guest_owner_set(DEV, INO(1), 10001, 10002) == 0);
+    CHECK(got(INO(1), 10001, 10002));
+    CHECK(guest_owner_count() == 1);
+    CHECK(guest_owner_set(DEV, INO(1), 10003, 10002) == 0);   /* update */
+    CHECK(got(INO(1), 10003, 10002));
+    CHECK(guest_owner_count() == 1);
+    CHECK(guest_owner_set(DEV, INO(1), 0, 7) == 0);           /* gid only */
+    CHECK(got(INO(1), 0, 7));
+    CHECK(guest_owner_set(DEV, INO(1), 0, 0) == 0);
+    CHECK(got(INO(1), 0, 0));
+    CHECK(guest_owner_count() == 0);
+    CHECK(guest_owner_set(DEV, INO(2), 5, 5) == 0);
+    guest_owner_forget(DEV, INO(2));
+    CHECK(got(INO(2), 0, 0));
+    CHECK(guest_owner_count() == 0);
+    guest_owner_forget(DEV, INO(3));                          /* absent */
+    CHECK(guest_owner_count() == 0);
+    CHECK(guest_owner_test_used_slots() == 0);  /* tombstones cleaned */
+    /* Same inode on another device is another key. */
+    CHECK(guest_owner_set(DEV, INO(4), 1, 1) == 0);
+    {
+        uint32_t u = 9, g = 9;
+        guest_owner_get(DEV + 1, INO(4), &u, &g);
+        CHECK(u == 0 && g == 0);
+    }
+    guest_owner_forget(DEV, INO(4));
+
+    /* The file is 0600 and hidden in the root directory only. */
+    {
+        char path[600];
+        struct stat64 file;
+        snprintf(path, sizeof(path), "%s/%s", case_root, GUEST_OWNER_FILE);
+        CHECK(stat64(path, &file) == 0);
+        CHECK((file.st_mode & 0777) == 0600);
+        CHECK(file.st_size >= 64 + (off64_t)CAPACITY * 32);
+    }
+    CHECK(stat64(case_root, &root) == 0);
+    CHECK(guest_owner_hidden(root.st_dev, root.st_ino, GUEST_OWNER_FILE));
+    CHECK(!guest_owner_hidden(root.st_dev, root.st_ino, "etc"));
+    CHECK(!guest_owner_hidden(root.st_dev, root.st_ino + 1,
+        GUEST_OWNER_FILE));
+    CHECK(!guest_owner_hidden(root.st_dev, root.st_ino, ".linuxemu-ownersx"));
+
+    /* apply: rootfs files read the store, others by the QNX owner. */
+    guest_owner_test_host_uid(4242);
+    memset(&status, 0, sizeof(status));
+    status.st_dev = root.st_dev;
+    status.st_ino = 77;
+    status.st_uid = 4242;
+    status.st_gid = 4243;
+    guest_owner_apply(&status);
+    CHECK(status.st_uid == 0 && status.st_gid == 0);
+    CHECK(guest_owner_set(root.st_dev, 77, 100, 101) == 0);
+    status.st_uid = 4242;
+    guest_owner_apply(&status);
+    CHECK(status.st_uid == 100 && status.st_gid == 101);
+    guest_owner_forget(root.st_dev, 77);
+    status.st_dev = root.st_dev + 1;
+    status.st_uid = 4242;
+    status.st_gid = 4243;
+    guest_owner_apply(&status);
+    CHECK(status.st_uid == 0 && status.st_gid == 0);
+    status.st_uid = 3000;
+    status.st_gid = 3001;
+    guest_owner_apply(&status);
+    CHECK(status.st_uid == 3000 && status.st_gid == 3001);
+    CHECK(guest_owner_count() == 0);
+    return 0;
+}
+
+static int case_persist(void)
+{
+    pid_t child;
+    int status;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(guest_owner_set(DEV, INO(10), 501, 502) == 0);
+    CHECK(guest_owner_set(DEV, INO(11), 503, 504) == 0);
+    CHECK(guest_owner_open(case_root) == 0);       /* unmap, map again */
+    CHECK(got(INO(10), 501, 502));
+    CHECK(got(INO(11), 503, 504));
+    CHECK(guest_owner_count() == 2);
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        /* A fresh mapping in another process, and a write seen back. */
+        if (guest_owner_open(case_root) != 0) _exit(2);
+        if (!got(INO(10), 501, 502)) _exit(3);
+        if (guest_owner_set(DEV, INO(12), 505, 506) != 0) _exit(4);
+        _exit(0);
+    }
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(got(INO(12), 505, 506));
+    CHECK(guest_owner_count() == 3);
+    return 0;
+}
+
+static int copy_file(const char *from, const char *to)
+{
+    char buffer[65536];
+    int in = open(from, O_RDONLY), out;
+    ssize_t n;
+    if (in < 0) return -1;
+    out = open(to, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (out < 0) { close(in); return -1; }
+    while ((n = read(in, buffer, sizeof(buffer))) > 0)
+        if (write(out, buffer, (size_t)n) != n) n = -1;
+    close(in);
+    close(out);
+    return n == 0 ? 0 : -1;
+}
+
+static int case_reset(void)
+{
+    char moved[600], from[700], to[700];
+
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(guest_owner_set(DEV, INO(20), 601, 602) == 0);
+    /* A copy of the rootfs: same file, different root directory inode. */
+    snprintf(moved, sizeof(moved), "%s/copy", case_root);
+    CHECK(mkdir(moved, 0755) == 0);
+    snprintf(from, sizeof(from), "%s/%s", case_root, GUEST_OWNER_FILE);
+    snprintf(to, sizeof(to), "%s/%s", moved, GUEST_OWNER_FILE);
+    CHECK(copy_file(from, to) == 0);
+    CHECK(guest_owner_open(moved) == 0);
+    CHECK(guest_owner_enabled() == 1);
+    CHECK(got(INO(20), 0, 0));
+    CHECK(guest_owner_count() == 0);
+    CHECK(guest_owner_test_used_slots() == 0);
+    CHECK(guest_owner_set(DEV, INO(21), 1, 2) == 0);
+    CHECK(guest_owner_open(moved) == 0);           /* no second reset */
+    CHECK(got(INO(21), 1, 2));
+    /* The original keeps its entries. */
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(got(INO(20), 601, 602));
+    CHECK(got(INO(21), 0, 0));
+    return 0;
+}
+
+static int case_off(void)
+{
+    struct stat64 status;
+
+    CHECK(chmod(case_root, 0555) == 0);
+    CHECK(guest_owner_open(case_root) < 0);
+    CHECK(guest_owner_enabled() == 0);
+    CHECK(guest_owner_set(DEV, INO(30), 1, 1) == -EPERM);
+    CHECK(guest_owner_set(DEV, INO(30), 0, 0) == 0);
+    CHECK(got(INO(30), 0, 0));
+    CHECK(guest_owner_count() == 0);
+    /* Rootfs files still read 0:0. */
+    CHECK(stat64(case_root, &status) == 0);
+    guest_owner_test_host_uid(4242);
+    status.st_uid = 4242;
+    status.st_gid = 4243;
+    guest_owner_apply(&status);
+    CHECK(status.st_uid == 0 && status.st_gid == 0);
+    chmod(case_root, 0755);
+    return 0;
+}
+
+static uint32_t one_bucket(uint64_t dev, uint64_t ino)
+{
+    (void)dev;
+    (void)ino;
+    return CAPACITY - 3;               /* the region wraps the table end */
+}
+
+static int case_collide(void)
+{
+    int i;
+
+    guest_owner_test_hash(one_bucket);
+    CHECK(guest_owner_open(case_root) == 0);
+    for (i = 0; i < 1000; i++)
+        CHECK(guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 7) == 0);
+    for (i = 0; i < 1000; i++)
+        CHECK(got(INO(i), (uint32_t)i + 1, 7));
+    CHECK(guest_owner_count() == 1000);
+    for (i = 0; i < 1000; i += 2)
+        guest_owner_forget(DEV, INO(i));
+    for (i = 0; i < 1000; i++)
+        CHECK(got(INO(i), i % 2 ? (uint32_t)i + 1 : 0, i % 2 ? 7 : 0));
+    for (i = 0; i < 1000; i += 2)
+        CHECK(guest_owner_set(DEV, INO(i + 5000), 9, 9) == 0);
+    for (i = 0; i < 1000; i++)
+        CHECK(got(INO(i), i % 2 ? (uint32_t)i + 1 : 0, i % 2 ? 7 : 0));
+    for (i = 0; i < 1000; i += 2)
+        CHECK(got(INO(i + 5000), 9, 9));
+    CHECK(guest_owner_count() == 1000);
+    CHECK(guest_owner_test_used_slots() == 1000);  /* tombstones reused */
+    for (i = 0; i < 1000; i++) {
+        guest_owner_forget(DEV, INO(i));
+        guest_owner_forget(DEV, INO(i + 5000));
+    }
+    CHECK(guest_owner_count() == 0);
+    CHECK(guest_owner_test_used_slots() == 0);
+    guest_owner_test_hash(NULL);
+    return 0;
+}
+
+/* A child dies at the given point while setting key; the parent then
+   reads and writes within a second. */
+static int crash_once(int point, uint64_t ino, uint32_t had_uid)
+{
+    pid_t child;
+    int status;
+    double start;
+
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        guest_owner_test_die_at(point);
+        guest_owner_set(DEV, ino, 4444, 4445);
+        _exit(9);                      /* the hook did not fire */
+    }
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    start = now_seconds();
+    {
+        uint32_t u = 1, g = 1;
+        guest_owner_get(DEV, ino, &u, &g);
+        /* Unchanged, or lost: never the half-written pair. */
+        CHECK((u == had_uid && g == had_uid) || (u == 0 && g == 0));
+    }
+    CHECK(now_seconds() - start < 1.0);
+    start = now_seconds();
+    CHECK(guest_owner_set(DEV, ino, 71, 72) == 0);
+    CHECK(now_seconds() - start < 1.0);
+    CHECK(got(ino, 71, 72));
+    return 0;
+}
+
+static int case_crash(void)
+{
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(guest_owner_set(DEV, INO(40), 1, 1) == 0);
+    CHECK(guest_owner_set(DEV, INO(41), 3, 3) == 0);
+    CHECK(crash_once(1, INO(42), 0) == 0);     /* holds the lock */
+    CHECK(crash_once(2, INO(43), 0) == 0);     /* new key left odd */
+    CHECK(crash_once(2, INO(41), 3) == 0);     /* update left odd */
+    CHECK(got(INO(40), 1, 1));
+    /* The count was recounted after each takeover. */
+    CHECK(guest_owner_count() == 4);
+    /* A dead holder met again after re-opening the store. */
+    {
+        pid_t child = fork();
+        int status;
+        CHECK(child >= 0);
+        if (child == 0) {
+            guest_owner_test_die_at(2);
+            guest_owner_set(DEV, INO(44), 5, 5);
+            _exit(9);
+        }
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(guest_owner_open(case_root) == 0);
+        CHECK(got(INO(44), 0, 0));
+        CHECK(guest_owner_set(DEV, INO(44), 6, 6) == 0);
+        CHECK(got(INO(44), 6, 6));
+    }
+    return 0;
+}
+
+static int case_full(void)
+{
+    int i, result;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    for (i = 0; i < CAPACITY; i++) {
+        result = guest_owner_set(DEV, INO(i), 1, 1);
+        if (result != 0)
+            fprintf(stderr, "full: set %d -> %d\n", i, result);
+        CHECK(result == 0);
+    }
+    CHECK(guest_owner_count() == CAPACITY);
+    CHECK(guest_owner_set(DEV, INO(CAPACITY), 1, 1) == -ENOSPC);
+    CHECK(guest_owner_set(DEV, INO(5), 2, 2) == 0);   /* update still ok */
+    CHECK(got(INO(5), 2, 2));
+    CHECK(got(INO(CAPACITY), 0, 0));
+    CHECK(got(INO(CAPACITY - 1), 1, 1));
+    guest_owner_forget(DEV, INO(5));
+    CHECK(guest_owner_set(DEV, INO(CAPACITY), 1, 1) == 0); /* tombstone */
+    for (i = 0; i <= CAPACITY; i++)
+        guest_owner_forget(DEV, INO(i));
+    CHECK(guest_owner_count() == 0);
+    CHECK(guest_owner_test_used_slots() == 0);
+    return 0;
+}
+
+static int case_churn(void)
+{
+    int i, result, peak = 0;
+    double start = now_seconds();
+
+    CHECK(guest_owner_open(case_root) == 0);
+    for (i = 0; i < 200000; i++) {
+        result = guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 1);
+        if (result != 0)
+            fprintf(stderr, "churn: set %d -> %d\n", i, result);
+        CHECK(result == 0);
+        if (i >= 1000) guest_owner_forget(DEV, INO(i - 1000));
+        if (i % 1000 == 999) {
+            int used = guest_owner_test_used_slots();
+            if (used > peak) peak = used;
+            CHECK(guest_owner_count() == 1000);
+        }
+    }
+    for (i = 199000; i < 200000; i++)
+        CHECK(got(INO(i), (uint32_t)i + 1, 1));
+    for (i = 199000; i < 200000; i++)
+        guest_owner_forget(DEV, INO(i));
+    CHECK(guest_owner_count() == 0);
+    CHECK(guest_owner_test_used_slots() == 0);
+    printf("guest_owner_test.churn peak_used_slots=%d seconds=%.1f\n", peak,
+        now_seconds() - start);
+    CHECK(peak < 4000);
+    return 0;
+}
+
+/* storm: 4 writers, 5000 ops each.  Writer w owns keys w*1000..w*1000+999
+   (uid random, gid = uid ^ TEAR, so a torn pair is visible) and sets the
+   shared keys 9000..9199 to (its pid, its tag w+1).  A reader checks every
+   pair it sees while they run. */
+#define STORM_WRITERS 4
+#define STORM_OPS 5000
+#define TEAR 0x5a5au
+
+struct storm_shared {
+    volatile int done;
+    volatile int reads;
+    pid_t pids[STORM_WRITERS];
+};
+
+static void storm_writer(int w, int out)
+{
+    uint32_t final[1000][2];
+    unsigned seed = (unsigned)getpid() * 2654435761u;
+    pid_t me = getpid();
+    int op;
+
+    memset(final, 0, sizeof(final));
+    for (op = 0; op < STORM_OPS; op++) {
+        int r = rand_r(&seed) % 100;
+        if (r < 20) {
+            int k = 9000 + rand_r(&seed) % 200;
+            if (guest_owner_set(DEV, INO(k), (uint32_t)me,
+                    (uint32_t)w + 1) != 0)
+                _exit(3);
+        } else {
+            int k = rand_r(&seed) % 1000;
+            if (r < 70) {
+                uint32_t uid = 1 + (uint32_t)(rand_r(&seed) % 60000);
+                if (guest_owner_set(DEV, INO(w * 1000 + k), uid,
+                        uid ^ TEAR) != 0)
+                    _exit(4);
+                final[k][0] = uid;
+                final[k][1] = uid ^ TEAR;
+            } else {
+                guest_owner_forget(DEV, INO(w * 1000 + k));
+                final[k][0] = final[k][1] = 0;
+            }
+        }
+    }
+    if (write(out, final, sizeof(final)) != (ssize_t)sizeof(final))
+        _exit(5);
+    _exit(0);
+}
+
+static void storm_reader(struct storm_shared *shared)
+{
+    unsigned seed = (unsigned)getpid();
+    int reads = 0;
+
+    while (!shared->done) {
+        int r = rand_r(&seed) % 100, k;
+        uint32_t u, g;
+        if (r < 20) {
+            int w, ok = 0;
+            k = 9000 + rand_r(&seed) % 200;
+            guest_owner_get(DEV, INO(k), &u, &g);
+            if (u == 0 && g == 0) ok = 1;
+            for (w = 0; w < STORM_WRITERS; w++)
+                if (u == (uint32_t)shared->pids[w] && g == (uint32_t)w + 1)
+                    ok = 1;
+            if (!ok) _exit(6);
+        } else {
+            k = rand_r(&seed) % (STORM_WRITERS * 1000);
+            guest_owner_get(DEV, INO(k), &u, &g);
+            if (!(u == 0 && g == 0) && g != (u ^ TEAR)) _exit(7);
+        }
+        reads++;
+    }
+    shared->reads = reads;
+    _exit(0);
+}
+
+static int read_all(int fd, void *buffer, size_t size)
+{
+    char *p = buffer;
+    while (size > 0) {
+        ssize_t n = read(fd, p, size);
+        if (n <= 0) return -1;
+        p += n;
+        size -= (size_t)n;
+    }
+    return 0;
+}
+
+static int case_storm(void)
+{
+    struct storm_shared *shared;
+    pid_t writers[STORM_WRITERS], reader;
+    int pipes[STORM_WRITERS][2], w, k, status, expected = 0;
+    static uint32_t finals[STORM_WRITERS][1000][2];
+
+    CHECK(guest_owner_open(case_root) == 0);
+    shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANON, -1, 0);
+    CHECK(shared != MAP_FAILED);
+    memset(shared, 0, sizeof(*shared));
+    for (w = 0; w < STORM_WRITERS; w++) {
+        CHECK(pipe(pipes[w]) == 0);
+        writers[w] = fork();
+        CHECK(writers[w] >= 0);
+        if (writers[w] == 0) {
+            close(pipes[w][0]);
+            storm_writer(w, pipes[w][1]);
+        }
+        close(pipes[w][1]);
+        shared->pids[w] = writers[w];
+    }
+    reader = fork();
+    CHECK(reader >= 0);
+    if (reader == 0) storm_reader(shared);
+    for (w = 0; w < STORM_WRITERS; w++) {
+        CHECK(read_all(pipes[w][0], finals[w], sizeof(finals[w])) == 0);
+        close(pipes[w][0]);
+    }
+    for (w = 0; w < STORM_WRITERS; w++) {
+        CHECK(waitpid(writers[w], &status, 0) == writers[w]);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    shared->done = 1;
+    CHECK(waitpid(reader, &status, 0) == reader);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    for (w = 0; w < STORM_WRITERS; w++)
+        for (k = 0; k < 1000; k++) {
+            CHECK(got(INO(w * 1000 + k), finals[w][k][0], finals[w][k][1]));
+            if (finals[w][k][0] != 0) expected++;
+        }
+    for (k = 9000; k < 9200; k++) {
+        uint32_t u, g;
+        int ok = 0;
+        guest_owner_get(DEV, INO(k), &u, &g);
+        for (w = 0; w < STORM_WRITERS; w++)
+            if (u == (uint32_t)writers[w] && g == (uint32_t)w + 1) ok = 1;
+        CHECK(ok);
+        expected++;
+    }
+    CHECK(guest_owner_count() == expected);
+    printf("guest_owner_test.storm live=%d reader_reads=%d\n", expected,
+        shared->reads);
+    return 0;
+}
+
+struct test_case {
+    const char *name;
+    int (*run)(void);
+};
+
+static const struct test_case cases[] = {
+    { "basic", case_basic },
+    { "persist", case_persist },
+    { "reset", case_reset },
+    { "off", case_off },
+    { "collide", case_collide },
+    { "crash", case_crash },
+    { "full", case_full },
+    { "churn", case_churn },
+    { "storm", case_storm },
+};
+#define CASE_COUNT ((int)(sizeof(cases) / sizeof(cases[0])))
+
+static int run_case(const char *base, const struct test_case *c)
+{
+    char command[700];
+    pid_t child;
+    int status, result;
+
+    snprintf(case_root, sizeof(case_root), "%s/%s-%d", base, c->name,
+        (int)getpid());
+    snprintf(command, sizeof(command), "chmod -R u+w '%s' 2>/dev/null; "
+        "rm -rf '%s'", case_root, case_root);
+    if (system(command) == -1) return 1;
+    if (mkdir(base, 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "guest-owner-test: mkdir %s: errno %d\n", base,
+            errno);
+        return 1;
+    }
+    if (mkdir(case_root, 0755) != 0) {
+        fprintf(stderr, "guest-owner-test: mkdir %s: errno %d\n", case_root,
+            errno);
+        return 1;
+    }
+    fflush(stdout);
+    child = fork();
+    if (child < 0) return 1;
+    if (child == 0) {
+        current_case = c->name;
+        result = c->run();
+        fflush(stdout);
+        _exit(result);
+    }
+    if (waitpid(child, &status, 0) != child) return 1;
+    result = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+    if (result == 0) {
+        printf("guest_owner_test.%s=ok\n", c->name);
+        if (system(command) == -1) return 1;
+    } else {
+        fprintf(stderr, "guest-owner-test: %s failed (status %#x), "
+            "scratch kept in %s\n", c->name, status, case_root);
+    }
+    fflush(stdout);
+    return result;
+}
+
+int main(int argc, char **argv)
+{
+    const char *base = "build/owner-test-root";
+    int i, j, failed = 0, named = 0;
+
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) {
+            base = argv[++i];
+            argv[i - 1] = argv[i] = NULL;
+        }
+    }
+    for (i = 1; i < argc; i++) {
+        const char *name = argv[i];
+        if (name == NULL) continue;
+        if (strcmp(name, "--storm") == 0) name = "storm";
+        named = 1;
+        for (j = 0; j < CASE_COUNT; j++)
+            if (strcmp(name, cases[j].name) == 0) break;
+        if (j == CASE_COUNT) {
+            fprintf(stderr, "guest-owner-test: unknown case %s\n", name);
+            return 2;
+        }
+        if (run_case(base, &cases[j]) != 0) failed = 1;
+    }
+    if (!named)
+        for (j = 0; j < CASE_COUNT; j++)
+            if (strcmp(cases[j].name, "storm") != 0 &&
+                    run_case(base, &cases[j]) != 0)
+                failed = 1;
+    return failed;
+}
