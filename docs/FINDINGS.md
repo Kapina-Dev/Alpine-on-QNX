@@ -3441,3 +3441,32 @@ Re-measured (5 rounds, cores alternated, medians, ms):
 No improvement (the numbers moved by noise): the slot size is not the
 cause, or not the only one. Not investigated further in this round;
 `fork-fd-churn` 0 failures in 30 solo runs after the EINVAL retry.
+
+**The owner store's size (fix round 2).** A bisect over the part's
+commits (1000 bare forks, medians) put the step at Task 6, the first
+commit where every guest process maps the owner store: 4.1 s before, 4.6
+s after; with `LINUXEMU_GUEST_UID=host` (no store mapped) the core was
+close to the pre-part one. A native probe showed QNX `fork()` getting
+slower with the size of the process's `MAP_SHARED` mappings (about 550
+ms for 500 forks with none, 700 with 3 MiB untouched, 890 with 3 MiB
+touched), and the store was a fixed 2 MiB (65536 entries). The store now
+starts at 4096 entries (128 KiB) and grows four times over (to 16384,
+65536, 262144 entries) when more than half of it is in use; the core
+also stopped re-reading the rootfs directory's `stat` when it opens the
+store at each exec. Re-measured (same method, two batches of 5 rounds,
+medians, ms):
+
+| Test | Pre-part | Part 3 (growable store) | Change |
+| --- | --- | --- | --- |
+| 1000 x bare fork | 4111 / 4073 | 4146 / 4206 | +0.9% / +3.3% |
+| 200 x fork + exec `/bin/true` | 11438 / 11452 | 12141 / 12287 | +6.1% / +7.3% |
+
+Bare fork is back inside the 5% budget. Fork plus exec is not: in 3
+rounds of 200 fork+exec, the part's core took 12138 ms as root and 11592
+ms with `LINUXEMU_GUEST_UID=host`, the pre-part core 11319 ms. Most of the
+root-only cost is opening the store at every exec: a native loop of the
+store's open took 1.8 ms each in `test-rootfs` (under
+`/accounts/1000/shared`, where a path lookup is slow: `stat` of the root
+0.74 ms, `open` of the store 0.66 ms, `fstat` 0.16 ms, `mmap` 0.19 ms);
+the stat is gone now, the rest stays. Opening the store on first use
+instead of at start-up would take it off `/bin/true`'s path; not done.

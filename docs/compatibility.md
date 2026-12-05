@@ -1032,7 +1032,13 @@ setuid, setgid and sticky bits itself, so modes need no store field.
 The store is the file `<rootfs>/.linuxemu-owners` (a guest lookup of the name is `ENOENT`, `getdents` skips it, and
 creating it is refused), a hash table keyed by the rootfs's
 `st_dev` and the file's inode, mapped shared by every guest process of the
-rootfs. Only files whose owner or group isn't 0:0 have an entry. It is
+rootfs. Only files whose owner or group isn't 0:0 have an entry. The
+table starts at 4096 entries (a 128 KiB file) and grows four times over
+(16384, 65536, then 262144 entries, an 8 MiB file) when more than half of
+it is in use; with 262144 entries full, a `chown` or create that needs a
+new entry fails `ENOSPC` (`owner-store-full`). It stays small because
+QNX's `fork()` gets slower with every MiB of shared memory a process has
+mapped, and every guest process maps the store. The file never shrinks. It is
 created on first use, rebuilt in place when full or damaged, and guarded by
 a lock word holding the pid of the process that holds it (a dead holder's
 pid is detected and the lock is taken over). Files outside the rootfs read
