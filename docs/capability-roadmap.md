@@ -1186,7 +1186,43 @@ which was `ENOSYS` and blocked every bionic signal handler; the Android
 gate now installs a handler through bionic's `sigaction()` and runs a
 nested `system("/system/bin/sh -c 'exit 4'")` (FINDINGS, 2026-12-05).
 
-**Next:** part 3, guest user and group ids.
+**Next:** part 4 (the rest of Phase 6's list).
+
+### Phase 6 part 3 status: done (2026-12-05)
+
+Guest user and group ids and a report-only file owner store, on branch
+`phase6c-guest-ids`. Design and plan:
+`docs/superpowers/specs/2026-12-05-phase6c-guest-ids-design.md` and
+`docs/superpowers/plans/2026-12-05-phase6c-guest-ids.md`.
+
+**What landed.**
+
+- The guest starts as root. The id calls (`setuid`, `setresuid`,
+  `setgroups`, `setfsuid` and the rest), capabilities (stored only) and
+  the exec rules (setuid and setgid bits, saved ids) follow Linux
+  (`src/guest_cred.c`); ids cross `fork` and `execve`.
+- A shared view: pid table `-v2` carries each process's ids, read by
+  `/proc`, `si_uid`, `ssi_uid` and `SO_PEERCRED`.
+- The owner store `<rootfs>/.linuxemu-owners` (`src/guest_owner.c`): `stat`,
+  `chown`, file creation, `unlink`/`rename` and `access` use stored owners;
+  reported, never enforced. `apk add` works without `--no-chown`.
+- `LINUXEMU_GUEST_UID=host` restores the old behaviour.
+
+**Gate results** (`FINDINGS.md`, 2026-12-05 Phase 6 part 3 gate): Android
+gate `android_gate_failures=0` with the new `android_cred=ok` (a bionic
+program chowns a directory to 10001:10001, a child drops to that id as
+zygote does and sees it through `getresuid`, `stat`, `/proc/self/status`,
+`capget`); full regression `linuxemu_full_regression_failures=0` (the
+procfs-bench check 10 timing flake aside); corpus 10 of 11, the same apps.
+Speed against the pre-part core: about +6% on fork and on fork plus exec
+(over the 5% budget), find and `ls -lR` within noise.
+
+**Known gaps** (`docs/compatibility.md`, "Guest user and group ids, and
+the owner store"): owners are reported, never enforced; a file deleted
+outside Linuxemu leaves its entry until a guest creates a file on the
+reused inode; copying or moving the rootfs resets the store; the store's
+stability across a reboot (the rootfs `st_dev`) is assumed, not yet
+verified.
 
 ## Phase 7: filesystem and networking depth
 

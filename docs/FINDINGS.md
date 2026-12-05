@@ -3364,3 +3364,67 @@ no owner-store field. A freed inode number is handed out again by the very
 next create in the same directory, so an owner store keyed by inode must
 invalidate on unlink; an unlinked-but-open file keeps its inode until the
 last close. Other directories and a delayed reuse were not tested.
+
+## 2026-12-05 — Phase 6 part 3 gate: guest ids and the owner store (Passport, devuser)
+
+Core with the part's tasks 1 to 6b plus four small fixes found by the
+regression (below); branch `phase6c-guest-ids`. Battery 91% to 68%, not
+charging.
+
+**Android gate** (`scripts/run-android-gate.sh`, the new bionic program
+`guest-tests/android-cred.c`): as the guest's root, mkdir and chown
+`/data/app-10001` to 10001:10001; a forked child does zygote's
+`setgroups(3003)`, `setresgid` and `setresuid` to 10001, then sees
+`getresuid`/`getresgid` 10001, the directory owned 10001:10001 through
+`stat`, `Uid:` 10001 in `/proc/self/status`, an empty effective set from
+`capget`, and `setuid(0)` gives `EPERM`. Result: `cred exit=0`,
+`android_cred=ok`, `android_gate_failures=0` (static, dynamic and futex
+programs unchanged, patch sites as the laptop counted them).
+
+**Full regression** (`ssh -tt`, tier 2): the suites broke on four tests
+that expected the old ids, and one flake:
+
+- `process-resource-syscalls` (guest test): the guest is root, so
+  `setpriority(-5)` now succeeds and `capget` returns a full effective set;
+  the test now resets the nice value and expects a non-empty set. The core
+  fix: `setpriority`, `PRIO_USER`, `prlimit` hard-limit raises and
+  `oom_score_adj` checked the real QNX euid (`geteuid() != 0`) and so
+  refused a guest root; they use the guest's effective uid.
+  `run-linuxemu-smoke.sh` no longer expects the `capset-nonzero` report (a
+  root guest may set capabilities).
+- `run-libuv-smoke.sh`: libuv's runner refuses to run as root; the runner
+  sets `LINUXEMU_GUEST_UID=host` for its guests.
+- `run-package-smoke.sh`: `apk add` now runs without `--no-chown` and the
+  installed `/usr/bin/nano` must read 0:0.
+- `procfs-bench` check 10 (average pass above 250 ms for 20 children): 286
+  ms on this core and 281 ms on the pre-part core, the known timing flake;
+  every other procfs check passes.
+- `fork-fd-churn` (the fork-while-closing-fds race) failed once with
+  `EINVAL` from QNX's `fork()` (the race its comment describes) and
+  passed on rerun. Over 34 solo runs the new core failed 2 times and the
+  pre-part core 0 of 33; too few to tell a rate change from noise, noted
+  for the next part.
+
+After the fixes the suites from the first failure on were run in order
+(the runner stops at the first failing suite): `linuxemu_full_regression_failures=0`
+with `rootfs_world_restore=ok`; the earlier suites passed in the run that
+stopped at procfs. Corpus: `corpus apps=11 compatible=10` (node's start-up
+fault as before).
+
+**Speed** (milliseconds, `build/linuxemu-pre-phase6c` against the part's
+core, in the test rootfs through `--linuxemu-exec`; 5 rounds with the cores
+alternated, medians; the fork rows come from a second batch of 5 rounds
+with the order reversed, first batch in brackets). The first round of the
+first batch has cold-cache outliers on the pre-part core.
+
+| Test | Pre-part | Part 3 | Change |
+| --- | --- | --- | --- |
+| `find / -xdev` | 2182 | 1936 | -11% (noise: pre-part outliers) |
+| `ls -lR /usr` | 1771 | 1842 | +4.0% |
+| 200 x fork + exec `/bin/true` | 11311 (11794) | 12001 (12517) | +6.1% (+6.1%) |
+| 1000 x bare fork | 3968 (4090) | 4206 (4290) | +6.0% (+4.9%) |
+
+Fork and fork plus exec cost about 6% more, over the 5% budget: a fork now
+copies the parent's published ids into the child's pid slot, exec stats the
+executable and encodes the credentials into the environment, and each
+process publishes its ids. Not optimised in this part.

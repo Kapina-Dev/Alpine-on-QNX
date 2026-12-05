@@ -95,7 +95,7 @@ fi
 
 echo "=== package guest: apk-add ==="
 LINUXEMU_ROOT="$alpine_root" "$timeout_command" -s 9 120 \
-    "$linuxemu" "$apk" add --no-cache --no-chown "$package" \
+    "$linuxemu" "$apk" add --no-cache "$package" \
     >"$output_dir/apk-add.out" 2>&1
 status=$?
 cat "$output_dir/apk-add.out"
@@ -116,6 +116,15 @@ cat "$output_dir/nano-version.out"
 echo "installed-program exit=$status expected=0"
 if [ "$status" -ne 0 ] ||
     ! grep -q 'GNU nano' "$output_dir/nano-version.out"; then
+    failures=$((failures + 1))
+fi
+
+# Phase 6 part 3: apk runs as the guest's root and chowns (no --no-chown);
+# the package's files read back as the owners apk gave them.
+LINUXEMU_ROOT="$alpine_root" "$linuxemu" "$busybox" stat -c '%u:%g' \
+    /usr/bin/nano >"$output_dir/nano-owner.out" 2>&1
+echo "installed-owner $(cat "$output_dir/nano-owner.out") expected=0:0"
+if [ "$(cat "$output_dir/nano-owner.out")" != 0:0 ]; then
     failures=$((failures + 1))
 fi
 

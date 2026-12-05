@@ -44,6 +44,7 @@ so installation and command execution do not depend on the QNX login path.
 - `linuxemu-rollback` exchanges the current and previous installations.
 - `linuxemu-uninstall` removes Linuxemu and its profile entry.
 
-The rootfs is owned by the ordinary QNX user. Add packages with
-`apk add --no-chown PACKAGE`; read-only commands such as `apk info` need no
-extra option.
+The rootfs is owned by the ordinary QNX user, and the guest starts as root
+(guest ids and stored file owners, `docs/compatibility.md`). Add packages
+with `apk add PACKAGE`; no extra option is needed. A reinstall unpacks a
+fresh rootfs, so it starts with a fresh owner store.

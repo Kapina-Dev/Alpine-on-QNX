@@ -986,6 +986,86 @@ mask word, and it is written only when the call succeeds. Before, it gave
 
 Verified on the Passport only (QNX 8.0.0, ordinary user).
 
+## Guest user and group ids, and the owner store (Phase 6 part 3)
+
+**Guest ids.** The guest starts as root: real, effective, saved and
+filesystem uid and gid are 0, with no supplementary groups. Linuxemu
+still runs as the one ordinary QNX user; the ids are bookkeeping kept in
+`src/guest_cred.c`. `setuid`, `setgid`, `setreuid`, `setregid`,
+`setresuid`, `setresgid`, `setfsuid`, `setfsgid`, `setgroups` and the
+matching `get` calls follow Linux's rules, including `EPERM` when a
+non-root guest tries to take a uid it doesn't hold, the saved-id rules and
+the dropping of capabilities when every uid leaves 0. Ids cross `fork` and
+`execve`, which applies Linux's exec rules: the setuid and setgid bits of
+the executable (read with its stored owner; not on `#!` scripts, and not
+under `no_new_privs`) set the effective ids, and capabilities follow the
+root rules.
+`capget`/`capset` store the sets and apply Linux's transition rules, but
+the capabilities are stored only; no call is allowed or refused because of
+one. At most 64 supplementary groups are kept.
+
+**Where the ids show.** `getuid` and friends, `/proc/self/status` (`Uid`,
+`Gid`, `Groups`, `CapEff` and the other `Cap` lines), `/proc/<pid>` owners,
+`si_uid` in signal frames and `signalfd` records, and `SO_PEERCRED` and
+`SCM_CREDENTIALS`. Other guest processes' ids are read from the shared pid
+table (`-v2`); a process's saved and filesystem ids read there as its
+effective ids, and other processes' `Cap` lines read 0. `SO_PEERCRED` ids
+are read when the call is made, not when the peer connected. A native QNX
+process in `/proc` keeps its real QNX ids.
+`LINUXEMU_GUEST_UID=host` restores the old behaviour for comparisons: the
+real QNX ids in all four slots, the old `ENOSYS` calls, no owner store and
+no shared view of ids.
+
+**File owners.** Owners are reported, never enforced. Every file belongs to
+the QNX user, and the owner store gives it a guest uid and gid: a file with
+no entry reads as 0:0. `stat`, `fstat`, `lstat`, `statx`, `newfstatat`
+(and so `ls -l`, `find -user`) read the store; `chown`, `fchown`,
+`lchown` and `fchownat` write it (`-1` leaves a field, `chown(-1,-1)` is a
+no-op that still checks the file exists); a file a guest creates is owned by
+the creator's filesystem ids (the parent directory's group when it has
+`setgid`); `unlink` and a last-link `rename` over a file drop its entry; `access` and
+`faccessat` answer from the stored owner, the mode and the guest's ids. No
+`open`, `exec`, `unlink` or other call is refused because of an owner or
+a mode beyond what QNX itself refuses for the real user. QNX stores the
+setuid, setgid and sticky bits itself, so modes need no store field.
+
+The store is the file `<rootfs>/.linuxemu-owners` (a guest lookup of the name is `ENOENT`, `getdents` skips it, and
+creating it is refused), a hash table keyed by the rootfs's
+`st_dev` and the file's inode, mapped shared by every guest process of the
+rootfs. Only files whose owner or group isn't 0:0 have an entry. It is
+created on first use, rebuilt in place when full or damaged, and guarded by
+a lock word holding the pid of the process that holds it (a dead holder's
+pid is detected and the lock is taken over). Files outside the rootfs read
+as the real QNX owner.
+
+**Limits.**
+
+- Owners are reported, never enforced.
+- An unlinked-but-still-open file reads 0:0 through `fstat` after its last
+  unlink (its entry is gone with the name).
+- A file deleted outside Linuxemu (a native `rm`) leaves its entry. QNX
+  gives a freed inode number to the very next create in the directory, so
+  a new file can inherit the stale owner. The entry is replaced only when a
+  guest creates the file (the create writes the creator's owner, or clears
+  the entry); a file made by a native process on a reused inode keeps the
+  stale owner.
+- Copying or moving the rootfs resets the store (`owner-store-reset`): the
+  inodes (and perhaps `st_dev`) change, so the old entries no longer match;
+  everything reads root-owned until `chown`ed again. The store keys on the
+  rootfs's `st_dev` (0x2800 on the Passport); that it is stable across
+  reboots is assumed and was not verified at the time of writing.
+- A native copy of the store (or of a rootfs) is safe only with no
+  Linuxemu process running: on QNX, `read()` of the store may not see
+  writes made through another process's shared mapping until `msync`. A
+  copied store whose lock word names a live process makes an opener wait
+  until that process exits.
+- The installer unpacks a fresh rootfs, so a reinstall starts with a fresh
+  store; the previous installation (and its store) stays for
+  `linuxemu-rollback`.
+- Capabilities are stored only; `SO_PEERCRED` ids are read at query time;
+  64 supplementary groups at most; other processes' saved/filesystem ids
+  read as their effective ids and their `Cap` lines read 0.
+
 ## Deliberate limits
 
 Limits of the Phase 2 calls:
@@ -1376,8 +1456,8 @@ Other limits:
   command.
 - Executable shared file mappings are rejected. Private executable file
   mappings use an anonymous copy.
-- Package installation is unprivileged and should use
-  `apk add --no-chown PACKAGE`.
+- Package installation runs as the guest's root: `apk add PACKAGE` needs no
+  `--no-chown` (guest ids and the owner store, below).
 - Guest paths remain inside the Alpine rootfs. Host shared-media directories
   are not mounted into the guest.
 - The installed interactive environment uses Bash. BusyBox `sh` emits an ANSI

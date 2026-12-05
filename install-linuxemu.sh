@@ -151,7 +151,7 @@ printf 'nameserver %s\n' "$dns_server" >"$stage/rootfs/etc/resolv.conf"
 say "Installing Alpine base packages..."
 PATH="$guest_path" LINUXEMU_ROOT="$stage/rootfs" \
     "$stage/libexec/linuxemu-core" \
-    "$stage/rootfs/sbin/apk" add --no-cache --no-chown bash
+    "$stage/rootfs/sbin/apk" add --no-cache bash
 awk -F: 'BEGIN { OFS=":" } $1 == "root" { $7="/bin/bash" } { print }' \
     "$stage/rootfs/etc/passwd" >"$stage/rootfs/etc/passwd.linuxemu"
 mv "$stage/rootfs/etc/passwd.linuxemu" "$stage/rootfs/etc/passwd"
@@ -162,7 +162,7 @@ export PATH='$guest_path'
 case \$- in
 *i*)
     printf '\nLinuxemu $version / Alpine $alpine_version armhf\n'
-    printf 'Type "exit" to return to QNX. Install with "apk add --no-chown PACKAGE".\n\n'
+    printf 'Type "exit" to return to QNX. Install with "apk add PACKAGE".\n\n'
     PS1='alpinx:\w\$ '
     ;;
 esac
@@ -242,6 +242,11 @@ PATH="$guest_path" LINUXEMU_ROOT="$stage/rootfs" \
         /bin/grep -q "^root:.*:/bin/bash$" /etc/passwd &&
         echo linuxemu_install_smoke=ok'
 
+# The new rootfs is unpacked fresh: a reinstall starts with a new owner
+# store (<rootfs>/.linuxemu-owners), and the old one stays with the previous
+# installation (linuxemu-rollback).  Copying a store natively is not safe
+# while any Linuxemu process runs: QNX read() may not see writes made through
+# another process's shared mapping until msync.
 rm -rf "$previous"
 if [ -d "$prefix" ]; then mv "$prefix" "$previous"; fi
 if ! mv "$stage" "$prefix"; then

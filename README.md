@@ -13,7 +13,7 @@ flashing anything. It's developed and tested on a Passport.
 
 ```sh
 alpinx                          # open the Alpine shell
-apk add --no-chown python3 git  # then install packages as usual
+apk add python3 git             # then install packages as usual
 uname -m                        # armv7l: Linux code, running natively
 ```
 
@@ -25,7 +25,7 @@ start-up, a basic workload, a concurrent workload, and clean shutdown:
 | App | Status | Notes |
 | --- | --- | --- |
 | BusyBox | ✅ works | |
-| apk | ✅ works | Use `apk add --no-chown` |
+| apk | ✅ works | Runs as the guest's root: `apk add PACKAGE` |
 | Python 3.14 | ✅ works | Threads, sockets, HTTPS, SQLite, subprocesses |
 | Git 2.54 | ✅ works | Local repositories and HTTPS clone, fetch and push |
 | SQLite | ✅ works | |
@@ -68,7 +68,7 @@ before it replaces an existing installation.
 | `linuxemu-rollback` | Switches back to the previous installation |
 | `linuxemu-uninstall` | Removes Linuxemu |
 
-Install packages with `apk add --no-chown PACKAGE`. Linux programs only see
+Install packages with `apk add PACKAGE`. Linux programs only see
 the Alpine root filesystem, not the rest of the phone. DNS settings,
 custom install locations and other options are covered in
 [installation.md](docs/installation.md).

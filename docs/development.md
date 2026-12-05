@@ -545,7 +545,7 @@ TPIDRURW must not hold persistent guest TLS. This QNX build does not context-swi
 - `ppoll`, `pselect6`, `epoll_pwait` and blocking eventfd reads use a per-thread nonblocking signal-wait pipe to bridge QNX's separate mask and wait operations. The pipe lives in the hidden descriptor range; `select` and `pselect6` accept descriptors up to 4096.
 - Clock IDs beyond realtime, monotonic, process CPU time, and thread CPU time are rejected.
 - Socket ancillary/control messages other than `SCM_RIGHTS` and unlisted socket options are rejected. The DNS smoke test requires a reachable resolver and is bounded by an external timeout.
-- Package tests use apk's unprivileged `--no-chown` mode. Nanosecond timestamps are reduced to the seconds available through QNX `utime`, and Linux `flock` is approximated with QNX `fcntl` record locks.
+- Package tests run apk as the guest's root, without `--no-chown`; file owners are kept in the per-rootfs owner store. Nanosecond timestamps are reduced to the seconds available through QNX `utime`, and Linux `flock` is approximated with QNX `fcntl` record locks.
 - Linux `fdatasync` uses QNX `fsync`, which provides the required durability
   with stronger flushing semantics. `prlimit64` currently accepts the current
   process only.
