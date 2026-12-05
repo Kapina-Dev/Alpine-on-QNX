@@ -15,7 +15,7 @@
  * src/linux_diagnostics.c.
  *
  * Cases: basic persist reset off collide crash full churn reuse resetwait
- * fallback rebuild rebuildcrash diag grow growcrash growstorm, and storm (4 forked writers plus a reader on one
+ * fallback rebuild rebuildcrash diag grow growcrash growstorm lazy, and storm (4 forked writers plus a reader on one
  * store).  The start-time identity is faked (fake_identity).
  */
 #define _QNX_SOURCE 1
@@ -24,6 +24,7 @@
 #include "linux_diagnostics.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
@@ -1071,6 +1072,87 @@ static int case_growstorm(void)
     return 0;
 }
 
+static void *lazy_thread(void *arg)
+{
+    uint32_t u = 0, g = 0;
+    guest_owner_get(DEV, INO(90), &u, &g);
+    *(int *)arg = u == 9 && g == 9;
+    return NULL;
+}
+
+/* lazy: guest_owner_open_root opens nothing; hidden(), on_rootfs() and an
+   off-rootfs apply() still don't; the first lookup of a rootfs file or a
+   set does, once, from any thread; a fork child of a process that never
+   opened opens on its own; a lock word left with our own pid and an old
+   start time (an image that died in execve) is taken over then. */
+static int case_lazy(void)
+{
+    char path[700], ro[600];
+    struct stat64 root, status, file;
+    pthread_t threads[4];
+    int ok[4], i, child_status;
+    pid_t child;
+
+    CHECK(stat64(case_root, &root) == 0);
+    snprintf(path, sizeof(path), "%s/%s", case_root, GUEST_OWNER_FILE);
+    linux_diag_set_enabled(1);
+    CHECK(guest_owner_open_root(case_root, root.st_dev, root.st_ino) == 0);
+    CHECK(guest_owner_hidden(root.st_dev, root.st_ino, GUEST_OWNER_FILE));
+    CHECK(guest_owner_on_rootfs(root.st_dev));
+    guest_owner_test_host_uid(4242);
+    memset(&status, 0, sizeof(status));
+    status.st_dev = root.st_dev + 1;
+    status.st_uid = 4242;
+    guest_owner_apply(&status);
+    CHECK(status.st_uid == 0);
+    CHECK(stat64(path, &file) != 0 && errno == ENOENT);  /* not opened */
+    /* A fork child of a process that never opened: its own first use. */
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0)
+        _exit(guest_owner_set(DEV, INO(90), 9, 9) == 0 ? 0 : 3);
+    CHECK(waitpid(child, &child_status, 0) == child);
+    CHECK(WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0);
+    CHECK(stat64(path, &file) == 0);
+    CHECK(guest_owner_test_capacity() == 0);           /* still not here */
+    /* First use from four threads at once. */
+    for (i = 0; i < 4; i++)
+        CHECK(pthread_create(&threads[i], NULL, lazy_thread, &ok[i]) == 0);
+    for (i = 0; i < 4; i++) {
+        CHECK(pthread_join(threads[i], NULL) == 0);
+        CHECK(ok[i]);
+    }
+    CHECK(guest_owner_test_capacity() == START_CAPACITY);
+    CHECK(!diag_has("owner-store-off") && !diag_has("owner-store-reset"));
+
+    /* Our own pid in the lock word with another start time. */
+    guest_owner_test_lock((uint32_t)getpid(), fake_identity(getpid()) + 5);
+    CHECK(guest_owner_open_root(case_root, root.st_dev, root.st_ino) == 0);
+    {
+        double start = now_seconds();
+        CHECK(guest_owner_set(DEV, INO(91), 4, 4) == 0);
+        CHECK(now_seconds() - start < 1.0);
+    }
+    CHECK(got(INO(91), 4, 4) && got(INO(90), 9, 9));
+
+    /* Off on first use, said once. */
+    snprintf(ro, sizeof(ro), "%s/ro", case_root);
+    CHECK(mkdir(ro, 0555) == 0);
+    CHECK(stat64(ro, &root) == 0);
+    linux_diag_reset();
+    CHECK(guest_owner_open_root(ro, root.st_dev, root.st_ino) == 0);
+    CHECK(!diag_has("owner-store-off"));
+    status = root;
+    status.st_uid = 4242;
+    guest_owner_apply(&status);                 /* a rootfs file: opens */
+    CHECK(status.st_uid == 0 && status.st_gid == 0);
+    CHECK(diag_has("owner-store-off"));
+    CHECK(guest_owner_set(DEV, INO(92), 1, 1) == -EPERM);
+    CHECK(!guest_owner_enabled());
+    chmod(ro, 0755);
+    return 0;
+}
+
 struct test_case {
     const char *name;
     int (*run)(void);
@@ -1094,6 +1176,7 @@ static const struct test_case cases[] = {
     { "grow", case_grow },
     { "growcrash", case_growcrash },
     { "growstorm", case_growstorm },
+    { "lazy", case_lazy },
     { "storm", case_storm },
 };
 #define CASE_COUNT ((int)(sizeof(cases) / sizeof(cases[0])))

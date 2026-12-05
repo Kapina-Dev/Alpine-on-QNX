@@ -173,7 +173,6 @@ static struct owner_map *volatile current;
 static volatile int map_lock;            /* serialises filling maps[] */
 static char store_path[PATH_MAX];
 static volatile struct owner_header *store_header;
-static int store_on;
 static int root_known;
 static uint32_t root_dev;
 static uint64_t root_ino;
@@ -722,12 +721,14 @@ static int rebuild_wanted(uint32_t walked, int no_empty)
         count <= wm->capacity / 2u;
 }
 
+static int store_ready(void);
+
 int guest_owner_set(uint64_t dev64, uint64_t ino, uint32_t uid, uint32_t gid)
 {
     uint32_t dev = (uint32_t)dev64, i, n, free_slot, found;
     int no_empty, result;
 
-    if (!store_on) return (uid != 0 || gid != 0) ? -EPERM : 0;
+    if (!store_ready()) return (uid != 0 || gid != 0) ? -EPERM : 0;
     if (dev == 0 && ino == 0) return 0;  /* not a key (EMPTY) */
     if ((result = lock_acquire()) != 0) return result;
     DIE_AT(1);
@@ -859,7 +860,7 @@ void guest_owner_get(uint64_t dev64, uint64_t ino, uint32_t *uid,
 
     *uid = 0;
     *gid = 0;
-    if (!store_on || (dev == 0 && ino == 0)) return;
+    if ((dev == 0 && ino == 0) || !store_ready()) return;
     while (tries < WALK_TRIES) {
         uint32_t gen = store_header->gen;
         struct owner_map *m;
@@ -914,7 +915,6 @@ static void unmap_store(void)
     }
     current = NULL;
     store_header = NULL;
-    store_on = 0;
 }
 
 static int header_matches(volatile const struct owner_header *h)
@@ -1027,21 +1027,96 @@ static int create_store(const char *path)
     return create_in_place(path);
 }
 
-static int open_store(const char *host_root, const struct stat64 *root);
+/* The store is opened (mapped, created, reset, and its lock repaired if
+   an old image of this process died holding it) on its first use, not at
+   start-up: most processes (an exec'd /bin/true) never look up a rootfs
+   file's owner, and the open costs about 1 ms (path lookups on QNX).
+   The root's dev and inode are known from the start, so hidden(),
+   on_rootfs() and apply() of a file off the rootfs open nothing.  The
+   state: CLOSED (host mode, nothing to open), PENDING, OPENING (one
+   thread opens; the others wait), ON, OFF (failed; owner-store-off said
+   once).  A fork child inherits the state and any mapping; a child forked
+   while another thread of the parent was opening finds OPENING with the
+   parent's pid in open_pid and starts the open again itself. */
+enum { STATE_CLOSED, STATE_PENDING, STATE_OPENING, STATE_ON, STATE_OFF };
+static volatile int open_state;
+static volatile pid_t open_pid;
+static int open_result;                  /* the last open's, for OFF */
+static const char *pending_root;         /* NULL: no rootfs */
+
+static int open_now(void);
+
+/* 1 when the store is on (opened now if it was pending). */
+static int store_ready(void)
+{
+    for (;;) {
+        int state = open_state;
+        if (state == STATE_ON) return 1;
+        if (state == STATE_CLOSED || state == STATE_OFF) return 0;
+        if (state == STATE_PENDING) {
+            open_pid = getpid();
+            if (__sync_bool_compare_and_swap(&open_state, STATE_PENDING,
+                    STATE_OPENING)) {
+                open_result = open_now();
+                __sync_synchronize();
+                open_state = open_result == 0 ? STATE_ON : STATE_OFF;
+                __sync_synchronize();
+                return open_result == 0;
+            }
+            continue;
+        }
+        if (open_pid != getpid())        /* the opener is in the parent */
+            (void)__sync_bool_compare_and_swap(&open_state, STATE_OPENING,
+                STATE_PENDING);
+        else
+            sched_yield();
+    }
+}
+
+/* Forget the open store and record the rootfs (root NULL: none, or its
+   stat failed) for an open on first use. */
+static void open_later(const char *host_root, const struct stat64 *root)
+{
+    unmap_store();
+    root_known = 0;
+    pending_root = NULL;
+    open_result = 0;
+#ifndef GUEST_OWNER_TESTING
+    host_uid = (uint32_t)getuid();
+#endif
+    if (guest_cred_host_mode()) {
+        open_state = STATE_CLOSED;
+        return;
+    }
+    if (host_root != NULL && root != NULL) {
+        root_dev = (uint32_t)root->st_dev;
+        root_ino = (uint64_t)root->st_ino;
+        root_known = 1;
+        pending_root = host_root;
+        if (snprintf(store_path, sizeof(store_path), "%s/%s", host_root,
+                GUEST_OWNER_FILE) >= (int)sizeof(store_path))
+            store_path[0] = '\0';
+    }
+    open_state = STATE_PENDING;
+}
 
 int guest_owner_open(const char *host_root)
 {
     struct stat64 status;
-    if (guest_cred_host_mode() || host_root == NULL)
-        return open_store(host_root, NULL);
-    if (stat64(host_root, &status) != 0) {
-        int result = -errno;
-        unmap_store();
-        root_known = 0;
-        diag("owner-store-off");
-        return result;
+    int stat_failed = 0;
+    if (host_root != NULL && !guest_cred_host_mode() &&
+            stat64(host_root, &status) != 0) {
+        stat_failed = -errno;
+        host_root = NULL;
     }
-    return open_store(host_root, &status);
+    open_later(host_root, host_root != NULL ? &status : NULL);
+    if (stat_failed != 0) {
+        open_state = STATE_OFF;
+        diag("owner-store-off");
+        return stat_failed;
+    }
+    if (open_state == STATE_CLOSED) return 0;
+    return store_ready() ? 0 : open_result;
 }
 
 int guest_owner_open_root(const char *host_root, uint64_t dev, uint64_t ino)
@@ -1050,30 +1125,23 @@ int guest_owner_open_root(const char *host_root, uint64_t dev, uint64_t ino)
     memset(&status, 0, sizeof(status));
     status.st_dev = dev;
     status.st_ino = ino;
-    return open_store(host_root, host_root != NULL ? &status : NULL);
+    open_later(host_root, host_root != NULL ? &status : NULL);
+    return host_root != NULL || guest_cred_host_mode() ? 0 : -ENOENT;
 }
 
-static int open_store(const char *host_root, const struct stat64 *root)
+/* The open itself (store_ready's winner).  0, or -errno after the
+   owner-store-off line. */
+static int open_now(void)
 {
     struct stat64 status;
     int fd, result;
     uint32_t me;
 
-    unmap_store();
-    root_known = 0;
-#ifndef GUEST_OWNER_TESTING
-    host_uid = (uint32_t)getuid();
-#endif
-    if (guest_cred_host_mode()) return 0;
-    if (host_root == NULL || root == NULL) {
+    if (pending_root == NULL) {
         result = -ENOENT;
         goto off;
     }
-    root_dev = (uint32_t)root->st_dev;
-    root_ino = (uint64_t)root->st_ino;
-    root_known = 1;
-    if (snprintf(store_path, sizeof(store_path), "%s/%s", host_root,
-            GUEST_OWNER_FILE) >= (int)sizeof(store_path)) {
+    if (store_path[0] == '\0') {
         result = -ENAMETOOLONG;
         goto off;
     }
@@ -1112,7 +1180,12 @@ static int open_store(const char *host_root, const struct stat64 *root)
         result = -EIO;
         goto off;
     }
-    /* The old image of this process died holding the lock (exec). */
+    /* A lock word with our own pid belongs to an old image of this
+       process that died holding it (execve kills the other threads; QNX
+       keeps the pid).  No thread of this image can hold the lock yet (the
+       store is not open), so it is taken over here, whatever the start
+       times say (QNX moves the start time at execve, so lock_take's
+       start-time rule would agree, but a 0 start time could not tell). */
     me = (uint32_t)getpid();
     if (store_header->lock == me) {
         writer_pid = me;
@@ -1121,7 +1194,6 @@ static int open_store(const char *host_root, const struct stat64 *root)
         repair();
         lock_release();
     }
-    store_on = 1;
     return 0;
 
 off:
@@ -1132,12 +1204,12 @@ off:
 
 int guest_owner_enabled(void)
 {
-    return store_on;
+    return store_ready();
 }
 
 int guest_owner_count(void)
 {
-    return store_on ? (int)store_header->count : 0;
+    return store_ready() ? (int)store_header->count : 0;
 }
 
 #ifdef GUEST_OWNER_TESTING
@@ -1146,7 +1218,7 @@ int guest_owner_test_used_slots(void)
     struct owner_map *m;
     uint32_t i;
     int used = 0;
-    if (!store_on || (m = current_map()) == NULL) return 0;
+    if (open_state != STATE_ON || (m = current_map()) == NULL) return 0;
     for (i = 0; i < m->capacity; i++)
         if (!is_empty(&m->entries[i])) used++;
     return used;
@@ -1154,7 +1226,7 @@ int guest_owner_test_used_slots(void)
 
 unsigned guest_owner_test_capacity(void)
 {
-    return store_on ? store_header->capacity : 0;
+    return open_state == STATE_ON ? store_header->capacity : 0;
 }
 
 void guest_owner_test_lock(uint32_t pid, uint64_t start)

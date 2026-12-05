@@ -28,9 +28,12 @@ struct stat64;
    without touching the rootfs.  host_root NULL (no rootfs): the store is
    off, -ENOENT. */
 int guest_owner_open(const char *host_root);
-/* guest_owner_open with the root directory's dev and inode already known
-   (the core's guest_path_initialize stat): one stat fewer at every exec,
-   about 0.7 ms on a rootfs under /accounts/1000/shared. */
+/* The core's open: the root directory's dev and inode already known (its
+   guest_path_initialize stat), and the store itself opened only on first
+   use (a lookup of a rootfs file's owner, or a set): most exec'd images
+   never open it, which saves about 1 ms per exec (path lookups on QNX).
+   owner-store-off or owner-store-reset is said then, once.  0, or -ENOENT
+   for no rootfs (the store is off from its first use). */
 int guest_owner_open_root(const char *host_root, uint64_t root_dev,
     uint64_t root_ino);
 /* The start time of a QNX process, 0 when it can't be read: the core
