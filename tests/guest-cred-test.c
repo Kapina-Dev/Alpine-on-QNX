@@ -363,6 +363,25 @@ static int access_rules(void)
     return 0;
 }
 
+/* Bits above CAP_LAST in the high words are masked, as Linux masks them
+   (CAP_LAST_U32_VALID_MASK), not refused. */
+static int capset_high_bits(void)
+{
+    struct guest_cred c;
+    uint32_t eff[2], prm[2], inh[2];
+
+    guest_cred_root(&c);
+    eff[0] = prm[0] = 0xffffffffu;
+    eff[1] = prm[1] = 0xffffffffu;
+    inh[0] = 0; inh[1] = 0xfffffe00u;
+    CHECK(guest_cred_capset(&c, eff, prm, inh) == 0);
+    CHECK(c.eff[1] == 0x1ffu && c.prm[1] == 0x1ffu && c.inh[1] == 0);
+    prm[1] = 0xfffffe00u; eff[1] = 0;        /* drops 32..40 */
+    CHECK(guest_cred_capset(&c, eff, prm, inh) == 0);
+    CHECK(c.prm[1] == 0 && c.eff[1] == 0);
+    return 0;
+}
+
 struct test_case {
     const char *name;
     int (*fn)(void);
@@ -373,6 +392,7 @@ static const struct test_case cases[] = {
     {"keepcaps_drop", keepcaps_drop}, {"unpriv_swap", unpriv_swap},
     {"setreuid_saved", setreuid_saved}, {"setuid_unpriv", setuid_unpriv},
     {"fsuid", fsuid}, {"invalid_id", invalid_id}, {"groups", groups}, {"capset_subset", capset_subset},
+    {"capset_high_bits", capset_high_bits},
     {"exec_root", exec_root}, {"exec_setuid", exec_setuid},
     {"exec_nnp", exec_nnp}, {"exec_plain_drop", exec_plain_drop},
     {"encode_round_trip", encode_round_trip},

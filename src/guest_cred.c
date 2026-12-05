@@ -323,8 +323,16 @@ int guest_cred_in_group(const struct guest_cred *c, uint32_t gid)
 int32_t guest_cred_capset(struct guest_cred *c, const uint32_t eff[2],
     const uint32_t prm[2], const uint32_t inh[2])
 {
-    uint32_t allowed[2], capped[2];
+    uint32_t allowed[2], capped[2], e[2], p[2], h[2];
 
+    /* Bits above CAP_LAST are dropped, as Linux masks the last word
+       (CAP_LAST_U32_VALID_MASK) before its checks. */
+    e[0] = eff[0]; e[1] = eff[1] & ALL_HI;
+    p[0] = prm[0]; p[1] = prm[1] & ALL_HI;
+    h[0] = inh[0]; h[1] = inh[1] & ALL_HI;
+    eff = e;
+    prm = p;
+    inh = h;
     allowed[0] = c->inh[0] | c->prm[0];
     allowed[1] = c->inh[1] | c->prm[1];
     capped[0] = c->inh[0] | c->bnd[0];
