@@ -3345,12 +3345,22 @@ directory under the dev tree's `build/` (removed afterwards). Results:
 - `chmod_setgid_dir=kept (mode=2755)`
 - `chmod_sticky_dir=kept (mode=1777)`
 - `nlink_after_link=2`, `nlink_after_unlink=1`
-- `inode_reuse_ms[0]=1`, `[1]=1`, `[2]=2` (each reused on the very first
-  create after the unlink: a freed inode number is handed out again at once)
+- Inode reuse, counted as same-directory creates (files of one directory
+  only; no timing is measured) until a create gets the unlinked victim's
+  `st_ino`:
+  - `inode_reuse_creates_empty=1` (empty victim, closed, unlinked)
+  - `inode_reuse_creates_data64k=1` (victim with 64 KiB written, closed,
+    unlinked)
+  - `inode_reuse_creates_open=none-in-1000` (victim unlinked while still
+    open: 1000 creates never got its inode), then
+    `inode_reuse_after_close_open=reused-on-next-create` (first create after
+    closing the fd gets it).
 - `exec_setuid_kept=kept (mode=4755)` after chmod on a copy of `/bin/true`
 - `exec_setuid_after_overwrite=dropped (mode=0755)`: rewriting the file
   (open with O_TRUNC, as `cp` does) clears the setuid bit, as on Linux.
 
 Consequences: setuid, setgid and sticky are all stored by QNX, so modes need
-no owner-store field. Inode numbers are reused immediately, so an owner store
-keyed by inode must be invalidated on unlink (and on link count reaching 0).
+no owner-store field. A freed inode number is handed out again by the very
+next create in the same directory, so an owner store keyed by inode must
+invalidate on unlink; an unlinked-but-open file keeps its inode until the
+last close. Other directories and a delayed reuse were not tested.
