@@ -3479,4 +3479,18 @@ that check). Re-measured (same method, 5 rounds, medians, ms):
 | 1000 x bare fork | 4041 | 4030 | -0.3% |
 | 200 x fork + exec `/bin/true` | 11411 | 11735 | +2.8% |
 
-Both are inside the 5% budget.
+Both are inside the 5% budget. One cost of the lazy open: when an image
+dies in `execve` holding the store's writer lock (its pid stays in the
+lock word), the lock is freed by the next image's open, now at its first
+use of the store rather than at start-up. Other processes judge such a
+holder dead sooner by its start time (QNX moves it at `execve`), but
+without start times (identity 0) they wait until that first use, or
+until the process exits.
+
+Task 7b review fixes (same method, 5 rounds, medians, ms): an exec'd
+image now hands its old image's lock back by CAS (and a start-time
+takeover re-checks the holder's record after its slow start-time read),
+the in-process map lock survives fork, and a process that cannot map a
+grown store (EMFILE) records nothing instead of failing the call
+(`owner-store-unmapped`). Speed after them: 1000 x bare fork 4156 vs
+4042 (+2.8%), 200 x fork + exec `/bin/true` 11981 vs 11652 (+2.8%).

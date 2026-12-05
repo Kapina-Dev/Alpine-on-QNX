@@ -1052,6 +1052,10 @@ as the real QNX owner.
 - Owners are reported, never enforced.
 - An unlinked-but-still-open file reads 0:0 through `fstat` after its last
   unlink (its entry is gone with the name).
+- A process that has no file descriptor left when another process has
+  grown the store cannot map the larger table: until a descriptor is free,
+  its owner changes are not recorded (the call still succeeds;
+  `owner-store-unmapped`) and its lookups read 0:0.
 - A file deleted outside Linuxemu (a native `rm`) leaves its entry. QNX
   gives a freed inode number to the very next create in the directory, so
   a new file can inherit the stale owner. The entry is replaced only when a
