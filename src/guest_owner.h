@@ -6,8 +6,9 @@
  * file creation, which QNX cannot hold (every real file belongs to the
  * one QNX user).  One file per rootfs, <root>/.linuxemu-owners, keyed by
  * the host (st_dev, st_ino) and mapped MAP_SHARED by every guest process
- * of that rootfs.  Writers serialise on one header word; readers take no
- * lock.  The protocol is described at the top of guest_owner.c.
+ * of that rootfs.  The table starts at 4096 entries and grows (x4, to
+ * 262144) as it fills.  Writers serialise on one header word; readers
+ * take no lock.  The protocol is described at the top of guest_owner.c.
  *
  * A rootfs file with no entry reads 0:0.  When the store can't be used
  * (root not writable, create or map failed) every rootfs file reads 0:0
@@ -58,7 +59,9 @@ int guest_owner_count(void);
 void guest_owner_test_hash(uint32_t (*hash)(uint64_t dev, uint64_t ino));
 /* _exit(0) inside the next set: 1 = right after taking the writer lock,
    2 = with the entry being written left odd (key half written), 3 = in a
-   rebuild, with an entry copied to its new slot and still in its old. */
+   rebuild or growth, with an entry copied to its new slot and still in
+   its old, 4 = in a growth, the file grown and mapped but the table not
+   yet, 5 = in a growth, the new capacity stored and nothing moved. */
 void guest_owner_test_die_at(int point);
 /* The QNX uid guest_owner_apply treats as the real user. */
 void guest_owner_test_host_uid(uint32_t uid);
@@ -75,6 +78,10 @@ void guest_owner_test_lock(uint32_t pid, uint64_t start);
    first open (as if another process had not created it yet), 2 = link()
    fails with EPERM. */
 void guest_owner_test_faults(int faults);
+/* The table's capacity (entries) as the header has it; 0 when off. */
+unsigned guest_owner_test_capacity(void);
+/* Lower the capacity the table may grow to (a power of 4 times 4096). */
+void guest_owner_test_max_capacity(unsigned capacity);
 #endif
 
 #endif

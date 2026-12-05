@@ -3,20 +3,25 @@
  *
  * LAYOUT
  *
- * <root>/.linuxemu-owners, mode 0600, fixed size, mapped MAP_SHARED:
- *   header   64 bytes: magic "LXOW", version 2, the host dev and inode
- *            (lo, hi) of the rootfs directory, capacity 65536, the writer
- *            lock word, the live-entry count, the table generation, the
- *            lock holder's start time (under its own seq), the count of
- *            slots in use, reserved words.
- *   entries  65536 x 32 bytes {seq, writer_pid, dev, ino_lo, ino_hi, uid,
- *            gid, pad}, an open-addressing table with linear probing on a
- *            hash of (dev, ino).
+ * <root>/.linuxemu-owners, mode 0600, mapped MAP_SHARED:
+ *   header   64 bytes: magic "LXOW", version 3, the host dev and inode
+ *            (lo, hi) of the rootfs directory, the table's capacity, the
+ *            writer lock word, the live-entry count, the table generation,
+ *            the lock holder's start time (under its own seq), the count
+ *            of slots in use, reserved words.
+ *   entries  capacity x 32 bytes {seq, writer_pid, dev, ino_lo, ino_hi,
+ *            uid, gid, pad}, an open-addressing table with linear probing
+ *            on a hash of (dev, ino).
  * An entry is EMPTY when its key (dev, ino_lo, ino_hi) is all zero (a
- * zero-filled file is an empty table), LIVE when uid or gid is nonzero,
- * and a TOMBSTONE otherwise (a key with 0:0: removed).  The file never
- * grows; an insert with no free slot is -ENOSPC.  (qnx6 is not sparse, so
- * creating the store writes about 2 MiB.)
+ * zero-filled region is an empty table), LIVE when uid or gid is nonzero,
+ * and a TOMBSTONE otherwise (a key with 0:0: removed).
+ *
+ * SIZE.  The table starts at 4096 entries (128 KiB) and grows x4 (16384,
+ * 65536, 262144 = 8 MiB) when an insert leaves more than half of it LIVE
+ * or finds no free slot; full at 262144 is -ENOSPC.  It is kept small
+ * because QNX's fork() costs more for every MiB of shared mapping in the
+ * process, and every guest process maps the store.  The file never
+ * shrinks (a reset keeps its size; only the capacity's part is used).
  *
  * WRITERS serialise on header.lock: acquired by CAS 0 -> own QNX pid,
  * released by a barrier and a store of 0.  Right after the CAS the holder
@@ -31,12 +36,12 @@
  * left odd (only a lock holder writes entries, so an odd entry belongs to
  * the dead one): it becomes a tombstone of whatever key it holds (EMPTY
  * if the key is all zero) and its seq turns even; the counts are
- * recounted, and a rebuild the dead holder left half done (generation
- * odd) is done again.  So a process dying anywhere loses at most the
- * entry it was writing.  An exec'd image finds its own pid in the word if
- * the old image died holding it, and takes it over at guest_owner_open.
- * The holder writes one entry at a time: seq odd (writer_pid set),
- * barrier, fields, barrier, seq even again.
+ * recounted, and a rebuild or growth the dead holder left half done
+ * (generation odd) is done again.  So a process dying anywhere loses at
+ * most the entry it was writing.  An exec'd image finds its own pid in
+ * the word if the old image died holding it, and takes it over at
+ * guest_owner_open.  The holder writes one entry at a time: seq odd
+ * (writer_pid set), barrier, fields, barrier, seq even again.
  *
  * Insert walks the probe chain to the first EMPTY slot to confirm the key
  * is not LIVE, remembering the first TOMBSTONE or EMPTY slot, and writes
@@ -47,24 +52,45 @@
  * not pile up under inode churn.
  *
  * REBUILD.  Tombstones that no EMPTY slot follows stay, and a table that
- * once filled has no EMPTY slot at all: every miss would walk all 65536
- * slots.  So, under the lock, when an insert found no EMPTY slot, when
- * tombstones outnumber live entries by more than WALK_LIMIT, or when a
- * walk (a writer's or a reader's) touched more than WALK_LIMIT slots with
+ * once filled has no EMPTY slot at all.  So, under the lock, when an
+ * insert found no EMPTY slot at the largest size, when tombstones
+ * outnumber live entries by more than walk_limit(), or when a walk (a
+ * writer's or a reader's) touched more than walk_limit() slots with
  * enough tombstones about, the table is rebuilt in place: the generation
  * turns odd; each LIVE entry moves to the first non-LIVE slot of its own
  * chain (copied there first, then its old slot made a tombstone: a crash
  * between leaves two equal copies, and the later one is dropped when the
  * rebuild is done again); then every tombstone that no LIVE entry's chain
  * covers turns EMPTY; the counts are recounted and the generation turns
- * even.  Every step keeps each LIVE key reachable from its home slot.
+ * even.
+ *
+ * GROWTH is a rebuild into a larger table, in place: with the generation
+ * odd, the file is grown (ftruncate) and mapped at the new size, the new
+ * region zeroed (EMPTY), then the new capacity is stored, and the rebuild
+ * above moves every LIVE entry from its old slot to the first free slot
+ * of its chain under the new capacity.  A crash before the capacity is
+ * stored leaves the old table valid (its rebuild is redone at takeover,
+ * and the next insert grows again); after it, the takeover maps the new
+ * size and redoes the rebuild, which finishes the move.
+ *
+ * MAPPINGS.  A process maps the table at the capacity it last saw; every
+ * reader and writer compares the header's capacity (the header is the
+ * file's first bytes, the same in every mapping) with its mapping's and,
+ * when it is larger, maps the file again at the new size.  The mapping in
+ * use is one pointer (current) to one of four per-size records, set once
+ * a record is filled.  A superseded smaller mapping is never unmapped
+ * while the process runs (another thread may be reading through it);
+ * at most 2.6 MiB of them, only in a process that lived through growths,
+ * all dropped at the next guest_owner_open (start-up and exec, single
+ * threaded).
  *
  * READERS take no lock.  A lookup is valid only between two equal even
- * generation reads; during a rebuild readers wait (bounded, about two
- * seconds, taking the lock over if its holder died).  An entry is copied
- * between two equal even seq reads (bounded retries, yielding); an entry
- * that stays odd is treated as "not this key" and the walk continues.  A
- * walk that had to skip an odd entry is retried: right away after a
+ * generation reads, with the header's capacity equal to the mapping's;
+ * during a rebuild or growth readers wait (bounded, about two seconds,
+ * taking the lock over if its holder died).  An entry is copied between
+ * two equal even seq reads (bounded retries, yielding); an entry that
+ * stays odd is treated as "not this key" and the walk continues.  A walk
+ * that had to skip an odd entry is retried: right away after a
  * takeover-repair when the lock holder is dead, else after a short sleep,
  * and in the end the key reads absent (0:0).  Outside a rebuild a LIVE
  * entry can only appear, change or become a tombstone in place, and a
@@ -72,14 +98,15 @@
  * misses a key that was LIVE throughout the walk.
  *
  * IDENTITY: a header whose root dev/inode, magic, version or capacity
- * does not match is reset under the lock (every entry rewritten EMPTY,
- * then the header, magic last), with the diagnostics line
- * owner-store-reset when it was a store at all (magic set).  Creation: a
- * temp file <root>/.linuxemu-owners.<pid> (O_CREAT|O_EXCL, 0600) is
- * sized, its header written, then linked into place; a process that
- * loses the race maps the winner's.  Where link() fails otherwise, the
- * store is created in place with O_CREAT|O_EXCL (never over an existing
- * one) and its header written by the reset path, under the lock.
+ * does not match is reset under the lock (the first 4096 entries
+ * rewritten EMPTY, then the header with capacity 4096, magic last), with
+ * the diagnostics line owner-store-reset when it was a store at all
+ * (magic set).  Creation: a temp file <root>/.linuxemu-owners.<pid>
+ * (O_CREAT|O_EXCL, 0600) is sized, its header written, then linked into
+ * place; a process that loses the race maps the winner's.  Where link()
+ * fails otherwise, the store is created in place with O_CREAT|O_EXCL
+ * (never over an existing one) and its header written by the reset path,
+ * under the lock.
  */
 #define _QNX_SOURCE 1
 #define _LARGEFILE64_SOURCE 1
@@ -101,20 +128,20 @@
 #include <unistd.h>
 
 #define OWNER_MAGIC 0x574f584cu          /* "LXOW" little-endian */
-#define OWNER_VERSION 2u
-#define OWNER_CAPACITY 65536u
-#define OWNER_MASK (OWNER_CAPACITY - 1u)
+#define OWNER_VERSION 3u
+#define CAP_MIN 4096u
+#define CAP_MAX 262144u
+#define LEVELS 4                         /* CAP_MIN << 0, 2, 4, 6 */
+#define NONE 0xffffffffu
 #define READ_TRIES 100
 #define WALK_TRIES 20
 #define REBUILD_WAITS 2000               /* short sleeps: about 2 s */
-#define WALK_LIMIT 4096u
-#define LONG_WALK_TOMBSTONES 1024u
 #define MOVE_PASSES 4
 
 struct owner_header {
     uint32_t magic, version;
     uint32_t root_dev, root_ino_lo, root_ino_hi;
-    uint32_t capacity;
+    uint32_t capacity;                   /* entries */
     uint32_t lock;                       /* 0 or the writer's QNX pid */
     uint32_t count;                      /* LIVE entries */
     uint32_t gen;                        /* odd while rebuilding */
@@ -131,19 +158,27 @@ struct owner_entry {
     uint32_t uid, gid, pad;
 };
 
-#define OWNER_SIZE (sizeof(struct owner_header) + \
-    (size_t)OWNER_CAPACITY * sizeof(struct owner_entry))
-
 typedef char owner_header_is_64[sizeof(struct owner_header) == 64 ? 1 : -1];
 typedef char owner_entry_is_32[sizeof(struct owner_entry) == 32 ? 1 : -1];
 
+/* One mapping of the store at one capacity. */
+struct owner_map {
+    volatile struct owner_header *header;
+    volatile struct owner_entry *entries;
+    uint32_t capacity, mask;
+};
+
+static struct owner_map maps[LEVELS];
+static struct owner_map *volatile current;
+static volatile int map_lock;            /* serialises filling maps[] */
+static char store_path[PATH_MAX];
 static volatile struct owner_header *store_header;
-static volatile struct owner_entry *store_entries;
 static int store_on;
 static int root_known;
 static uint32_t root_dev;
 static uint64_t root_ino;
 static uint32_t host_uid;
+static uint32_t cap_max = CAP_MAX;
 static uint32_t writer_pid;              /* own pid while holding the lock */
 static uint64_t (*identity_fn)(pid_t);
 static pid_t own_start_pid;
@@ -196,6 +231,11 @@ unsigned guest_owner_test_rebuilds(void)
 {
     return rebuilds;
 }
+
+void guest_owner_test_max_capacity(unsigned capacity)
+{
+    cap_max = capacity;
+}
 #define DIE_AT(point) do { if (test_die_at == (point)) _exit(0); } while (0)
 #else
 #define DIE_AT(point) do { } while (0)
@@ -205,6 +245,21 @@ static void diag(const char *detail)
 {
     static const uint32_t args[6];
     linux_diag_record(0, 0, detail, args);
+}
+
+static size_t size_for(uint32_t capacity)
+{
+    return sizeof(struct owner_header) +
+        (size_t)capacity * sizeof(struct owner_entry);
+}
+
+/* The maps[] index of a capacity, -1 if it is none of the sizes. */
+static int level_of(uint32_t capacity)
+{
+    int k;
+    for (k = 0; k < LEVELS; k++)
+        if (capacity == CAP_MIN << (2 * k)) return k;
+    return -1;
 }
 
 static uint32_t mix32(uint32_t h)
@@ -226,10 +281,11 @@ static uint32_t key_hash(uint32_t dev, uint64_t ino)
         mix32((uint32_t)(ino >> 32) + 0x85ebca6bu));
 }
 
-static uint32_t entry_home(volatile const struct owner_entry *e)
+static uint32_t entry_home(const struct owner_map *m,
+    volatile const struct owner_entry *e)
 {
     return key_hash(e->dev, (uint64_t)e->ino_lo |
-        ((uint64_t)e->ino_hi << 32)) & OWNER_MASK;
+        ((uint64_t)e->ino_hi << 32)) & m->mask;
 }
 
 static int is_empty(volatile const struct owner_entry *e)
@@ -254,6 +310,64 @@ static void short_sleep(void)
 {
     struct timespec t = { 0, 1000000 };
     nanosleep(&t, NULL);
+}
+
+/* ---- mappings ---- */
+
+/* Fill maps[k] from fd (the file at least that size).  0 or -errno. */
+static int map_level_fd(int fd, int k)
+{
+    uint32_t capacity = CAP_MIN << (2 * k);
+    void *map = mmap(NULL, size_for(capacity), PROT_READ | PROT_WRITE,
+        MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) return -errno;
+    maps[k].header = map;
+    maps[k].entries = (volatile struct owner_entry *)
+        ((char *)map + sizeof(struct owner_header));
+    maps[k].capacity = capacity;
+    maps[k].mask = capacity - 1u;
+    return 0;
+}
+
+/* Map the store at capacity (once per size per process) and make it the
+   current mapping if it is larger.  0 or -errno. */
+static int map_capacity(uint32_t capacity)
+{
+    int k = level_of(capacity), result = 0;
+    if (k < 0) return -EINVAL;
+    while (!__sync_bool_compare_and_swap(&map_lock, 0, 1)) sched_yield();
+    if (maps[k].header == NULL) {
+        struct stat64 status;
+        int fd = open(store_path, O_RDWR);
+        if (fd < 0) {
+            result = -errno;
+        } else {
+            if (fstat64(fd, &status) != 0) result = -errno;
+            else if ((uint64_t)status.st_size < (uint64_t)size_for(capacity))
+                result = -EIO;
+            else result = map_level_fd(fd, k);
+            close(fd);
+        }
+    }
+    if (result == 0 && current->capacity < capacity) {
+        __sync_synchronize();
+        current = &maps[k];
+    }
+    __sync_synchronize();
+    map_lock = 0;
+    return result;
+}
+
+/* The current mapping, mapped again first if the header's capacity has
+   grown past it.  NULL if that can't be done (or the capacity is
+   garbage). */
+static struct owner_map *current_map(void)
+{
+    struct owner_map *m = current;
+    uint32_t capacity = store_header->capacity;
+    if (capacity == m->capacity) return m;
+    if (capacity < m->capacity || map_capacity(capacity) != 0) return NULL;
+    return current;
 }
 
 /* ---- the writer lock ---- */
@@ -321,14 +435,17 @@ static int holder_dead(uint32_t holder, int by_start)
     return dead;
 }
 
+/* The mapping a lock holder works on (lock_take sets it). */
+static struct owner_map *wm;
+
 static void rebuild(void);
 
-/* Recount the counts; finish a rebuild left half done. */
+/* Recount the counts. */
 static void recount(void)
 {
     uint32_t i, live = 0, used = 0;
-    for (i = 0; i < OWNER_CAPACITY; i++) {
-        volatile struct owner_entry *e = &store_entries[i];
+    for (i = 0; i < wm->capacity; i++) {
+        volatile struct owner_entry *e = &wm->entries[i];
         if (is_empty(e)) continue;
         used++;
         if (is_live(e)) live++;
@@ -340,12 +457,12 @@ static void recount(void)
 
 /* Under the lock, after taking it from a dead holder: make every odd
    entry even (a tombstone of its key, or EMPTY), recount, and redo a
-   rebuild the holder left half done. */
+   rebuild or growth the holder left half done. */
 static void repair(void)
 {
     uint32_t i;
-    for (i = 0; i < OWNER_CAPACITY; i++) {
-        volatile struct owner_entry *e = &store_entries[i];
+    for (i = 0; i < wm->capacity; i++) {
+        volatile struct owner_entry *e = &wm->entries[i];
         if (e->seq & 1u) {
             e->uid = 0;
             e->gid = 0;
@@ -357,55 +474,63 @@ static void repair(void)
     if ((store_header->gen & 1u) != 0) rebuild();
 }
 
-/* Take the lock; a dead holder's is taken over (and, with fix, the
-   entries it may have left odd repaired). */
-static void lock_take(int fix)
-{
-    uint32_t me = (uint32_t)getpid();
-    uint64_t start = own_identity();
-    unsigned spins = 0;
-
-    for (;;) {
-        uint32_t holder = store_header->lock;
-        if (holder == 0) {
-            if (__sync_bool_compare_and_swap(&store_header->lock, 0u, me)) {
-                writer_pid = me;
-                write_start(me, start);
-                return;
-            }
-            continue;
-        }
-        if (holder != me && holder_dead(holder, (spins & 15u) == 0)) {
-            if (__sync_bool_compare_and_swap(&store_header->lock, holder,
-                    me)) {
-                writer_pid = me;
-                write_start(me, start);
-                if (fix) repair();
-                return;
-            }
-            continue;
-        }
-        if (holder == me && !fix) {      /* the old image of this pid */
-            writer_pid = me;
-            write_start(me, start);
-            return;
-        }
-        if (++spins < 64) sched_yield();
-        else short_sleep();
-    }
-}
-
-static void lock_acquire(void)
-{
-    lock_take(1);
-}
-
 static void lock_release(void)
 {
     write_start(0, 0);
     __sync_synchronize();
     store_header->lock = 0;
     __sync_synchronize();
+}
+
+/* Take the lock; a dead holder's is taken over.  With fix: the mapping
+   is brought to the header's capacity (wm) and the entries a dead holder
+   may have left odd repaired; 0, or -EIO (lock not held) when the store
+   can't be mapped at its capacity.  Without (a reset): wm is the
+   smallest mapping, nothing is repaired. */
+static int lock_take(int fix)
+{
+    uint32_t me = (uint32_t)getpid();
+    uint64_t start = own_identity();
+    unsigned spins = 0;
+    int took_over = 0;
+
+    for (;;) {
+        uint32_t holder = store_header->lock;
+        if (holder == 0) {
+            if (__sync_bool_compare_and_swap(&store_header->lock, 0u, me))
+                break;
+            continue;
+        }
+        if (holder != me && holder_dead(holder, (spins & 15u) == 0)) {
+            if (__sync_bool_compare_and_swap(&store_header->lock, holder,
+                    me)) {
+                took_over = 1;
+                break;
+            }
+            continue;
+        }
+        if (holder == me && !fix) break; /* the old image of this pid */
+        if (++spins < 64) sched_yield();
+        else short_sleep();
+    }
+    writer_pid = me;
+    write_start(me, start);
+    if (!fix) {
+        wm = &maps[0];
+        return 0;
+    }
+    wm = current_map();
+    if (wm == NULL) {
+        lock_release();
+        return -EIO;
+    }
+    if (took_over) repair();
+    return 0;
+}
+
+static int lock_acquire(void)
+{
+    return lock_take(1);
 }
 
 /* ---- entries (writer side: the lock is held) ---- */
@@ -437,12 +562,12 @@ static void entry_write(volatile struct owner_entry *e, uint32_t dev,
 static void trim_tombstones(uint32_t p)
 {
     uint32_t steps;
-    if (!is_empty(&store_entries[(p + 1u) & OWNER_MASK])) return;
-    for (steps = 0; steps < OWNER_CAPACITY; steps++) {
-        volatile struct owner_entry *e = &store_entries[p];
+    if (!is_empty(&wm->entries[(p + 1u) & wm->mask])) return;
+    for (steps = 0; steps < wm->capacity; steps++) {
+        volatile struct owner_entry *e = &wm->entries[p];
         if (is_empty(e) || is_live(e)) return;
         entry_write(e, 0, 0, 0, 0);
-        p = (p - 1u) & OWNER_MASK;
+        p = (p - 1u) & wm->mask;
     }
 }
 
@@ -451,26 +576,27 @@ static void trim_tombstones(uint32_t p)
 static void clear_tombstones(void)
 {
     uint32_t i;
-    for (i = 0; i < OWNER_CAPACITY; i++)
-        if (!is_empty(&store_entries[i]))
-            entry_write(&store_entries[i], 0, 0, 0, 0);
+    for (i = 0; i < wm->capacity; i++)
+        if (!is_empty(&wm->entries[i]))
+            entry_write(&wm->entries[i], 0, 0, 0, 0);
 }
 
 /* One pass moving each LIVE entry to the first non-LIVE slot of its own
-   chain (a later duplicate of a key, left by a crash mid-move, becomes a
-   tombstone: the first copy is the one set and get find).  The number of
-   entries moved or dropped. */
+   chain, looking no further than the chain's first EMPTY slot (a later
+   duplicate of a key, left by a crash mid-move, becomes a tombstone: the
+   first copy is the one set and get find).  The number of entries moved
+   or dropped. */
 static uint32_t move_pass(void)
 {
     uint32_t start = 0, i, n, changed = 0;
-    for (i = 0; i < OWNER_CAPACITY; i++)
-        if (is_empty(&store_entries[i])) {
-            start = (i + 1u) & OWNER_MASK;
+    for (i = 0; i < wm->capacity; i++)
+        if (is_empty(&wm->entries[i])) {
+            start = (i + 1u) & wm->mask;
             break;
         }
-    for (n = 0; n < OWNER_CAPACITY; n++) {
-        uint32_t j = (start + n) & OWNER_MASK, s, free_slot = OWNER_CAPACITY;
-        volatile struct owner_entry *e = &store_entries[j];
+    for (n = 0; n < wm->capacity; n++) {
+        uint32_t j = (start + n) & wm->mask, s, free_slot = NONE;
+        volatile struct owner_entry *e = &wm->entries[j];
         uint32_t dev, uid, gid;
         uint64_t ino;
         int duplicate = 0;
@@ -479,10 +605,14 @@ static uint32_t move_pass(void)
         ino = (uint64_t)e->ino_lo | ((uint64_t)e->ino_hi << 32);
         uid = e->uid;
         gid = e->gid;
-        for (s = entry_home(e); s != j; s = (s + 1u) & OWNER_MASK) {
-            volatile struct owner_entry *t = &store_entries[s];
-            if (is_empty(t) || !is_live(t)) {
-                if (free_slot == OWNER_CAPACITY) free_slot = s;
+        for (s = entry_home(wm, e); s != j; s = (s + 1u) & wm->mask) {
+            volatile struct owner_entry *t = &wm->entries[s];
+            if (is_empty(t)) {
+                if (free_slot == NONE) free_slot = s;
+                break;
+            }
+            if (!is_live(t)) {
+                if (free_slot == NONE) free_slot = s;
             } else if (same_key(t, dev, ino)) {
                 duplicate = 1;
                 break;
@@ -491,8 +621,8 @@ static uint32_t move_pass(void)
         if (duplicate) {
             entry_write(e, dev, ino, 0, 0);
             changed++;
-        } else if (free_slot != OWNER_CAPACITY) {
-            entry_write(&store_entries[free_slot], dev, ino, uid, gid);
+        } else if (free_slot != NONE) {
+            entry_write(&wm->entries[free_slot], dev, ino, uid, gid);
             DIE_AT(3);
             entry_write(e, dev, ino, 0, 0);
             changed++;
@@ -507,16 +637,16 @@ static uint32_t move_pass(void)
 static void sweep_tombstones(void)
 {
     uint32_t k, cover = 0;
-    for (k = 0; k < 2u * OWNER_CAPACITY; k++) {
-        uint32_t i = OWNER_MASK - (k & OWNER_MASK);
-        volatile struct owner_entry *e = &store_entries[i];
+    for (k = 0; k < 2u * wm->capacity; k++) {
+        uint32_t i = wm->mask - (k & wm->mask);
+        volatile struct owner_entry *e = &wm->entries[i];
         int covered = cover > 0;
         if (cover > 0) cover--;
         if (is_empty(e)) continue;
         if (is_live(e)) {
-            uint32_t reach = (i - entry_home(e)) & OWNER_MASK;
+            uint32_t reach = (i - entry_home(wm, e)) & wm->mask;
             if (reach > cover) cover = reach;
-        } else if (!covered && k >= OWNER_CAPACITY) {
+        } else if (!covered && k >= wm->capacity) {
             entry_write(e, 0, 0, 0, 0);
         }
     }
@@ -538,49 +668,98 @@ static void rebuild(void)
     rebuilds++;
 }
 
+/* Under the lock: the table grown x4 (see GROWTH at the top).  0, or
+   -ENOSPC at the largest size, or -errno (nothing changed). */
+static int grow(void)
+{
+    uint32_t next = wm->capacity * 4u;
+    struct stat64 status;
+    int fd, result = 0, k;
+
+    if (next > cap_max || next > CAP_MAX) return -ENOSPC;
+    fd = open(store_path, O_RDWR);
+    if (fd < 0) return -errno;
+    if (fstat64(fd, &status) != 0) result = -errno;
+    else if ((uint64_t)status.st_size < (uint64_t)size_for(next) &&
+            ftruncate(fd, (off_t)size_for(next)) != 0)
+        result = -errno;
+    close(fd);
+    if (result == 0) result = map_capacity(next);
+    if (result != 0) return result;
+    k = level_of(next);
+    DIE_AT(4);
+    store_header->gen = store_header->gen | 1u;
+    __sync_synchronize();
+    /* The new region: EMPTY (a file grown before, by a growth that died
+       or a store reset since, may hold old entries there). */
+    memset((void *)&maps[k].entries[wm->capacity], 0,
+        (size_t)(next - wm->capacity) * sizeof(struct owner_entry));
+    __sync_synchronize();
+    store_header->capacity = next;
+    __sync_synchronize();
+    wm = &maps[k];
+    DIE_AT(5);
+    rebuild();
+    return 0;
+}
+
 /* Under the lock: whether a walk of walked slots (no_empty: it met no
    EMPTY slot) calls for a rebuild. */
+static uint32_t walk_limit(void)
+{
+    uint32_t limit = wm->capacity / 16u;
+    return limit < 4096u ? limit : 4096u;
+}
+
 static int rebuild_wanted(uint32_t walked, int no_empty)
 {
     uint32_t count = store_header->count, used = store_header->used;
     uint32_t tombstones = used > count ? used - count : 0;
-    if (count >= OWNER_CAPACITY || tombstones == 0) return 0;
+    if (count >= wm->capacity || tombstones == 0) return 0;
     if (no_empty) return 1;
-    if (tombstones > count + WALK_LIMIT) return 1;
-    return walked > WALK_LIMIT && tombstones >= LONG_WALK_TOMBSTONES &&
-        count <= OWNER_CAPACITY / 2u;
+    if (tombstones > count + walk_limit()) return 1;
+    return walked > walk_limit() && tombstones >= walk_limit() / 4u &&
+        count <= wm->capacity / 2u;
 }
 
 int guest_owner_set(uint64_t dev64, uint64_t ino, uint32_t uid, uint32_t gid)
 {
-    uint32_t dev = (uint32_t)dev64, i, n, free_slot = OWNER_CAPACITY;
-    uint32_t found = OWNER_CAPACITY;
-    int no_empty = 0;
+    uint32_t dev = (uint32_t)dev64, i, n, free_slot, found;
+    int no_empty, result;
 
     if (!store_on) return (uid != 0 || gid != 0) ? -EPERM : 0;
     if (dev == 0 && ino == 0) return 0;  /* not a key (EMPTY) */
-    lock_acquire();
+    if ((result = lock_acquire()) != 0) return result;
     DIE_AT(1);
-    i = key_hash(dev, ino) & OWNER_MASK;
-    for (n = 0; n < OWNER_CAPACITY; n++, i = (i + 1u) & OWNER_MASK) {
-        volatile struct owner_entry *e = &store_entries[i];
-        if (is_empty(e)) {
-            if (free_slot == OWNER_CAPACITY) free_slot = i;
-            break;
-        }
-        if (is_live(e)) {
-            if (same_key(e, dev, ino)) {
-                found = i;
+    for (;;) {
+        free_slot = found = NONE;
+        no_empty = 0;
+        i = key_hash(dev, ino) & wm->mask;
+        for (n = 0; n < wm->capacity; n++, i = (i + 1u) & wm->mask) {
+            volatile struct owner_entry *e = &wm->entries[i];
+            if (is_empty(e)) {
+                if (free_slot == NONE) free_slot = i;
                 break;
             }
-        } else if (free_slot == OWNER_CAPACITY) {
-            free_slot = i;
+            if (is_live(e)) {
+                if (same_key(e, dev, ino)) {
+                    found = i;
+                    break;
+                }
+            } else if (free_slot == NONE) {
+                free_slot = i;
+            }
         }
+        last_walk = n == wm->capacity ? n : n + 1u;
+        if (n == wm->capacity) no_empty = 1;
+        /* A new key with no free slot: grow first, then look again. */
+        if (found == NONE && (uid != 0 || gid != 0) && free_slot == NONE &&
+                grow() == 0)
+            continue;
+        break;
     }
-    last_walk = n == OWNER_CAPACITY ? n : n + 1u;
-    if (n == OWNER_CAPACITY) no_empty = 1;
-    if (found != OWNER_CAPACITY) {
-        volatile struct owner_entry *e = &store_entries[found];
+    if (found != NONE) {
+        volatile struct owner_entry *e = &wm->entries[found];
         entry_write(e, dev, ino, uid, gid);
         if (uid == 0 && gid == 0) {
             store_header->count = store_header->count - 1u;
@@ -588,13 +767,17 @@ int guest_owner_set(uint64_t dev64, uint64_t ino, uint32_t uid, uint32_t gid)
             else trim_tombstones(found);
         }
     } else if (uid != 0 || gid != 0) {
-        if (free_slot == OWNER_CAPACITY) {
+        if (free_slot == NONE) {
             lock_release();
             diag("owner-store-full");
             return -ENOSPC;
         }
-        entry_write(&store_entries[free_slot], dev, ino, uid, gid);
+        entry_write(&wm->entries[free_slot], dev, ino, uid, gid);
         store_header->count = store_header->count + 1u;
+        /* More than half LIVE, or no EMPTY slot met: a larger table. */
+        if ((store_header->count > wm->capacity / 2u || no_empty) &&
+                grow() == 0)
+            no_empty = 0;
     }
     if (rebuild_wanted(last_walk, no_empty)) rebuild();
     lock_release();
@@ -631,13 +814,14 @@ static int snapshot(volatile const struct owner_entry *e,
 }
 
 /* 1 found, 0 absent, -1 absent but an odd entry was skipped. */
-static int lookup(uint32_t dev, uint64_t ino, uint32_t *uid, uint32_t *gid)
+static int lookup(const struct owner_map *m, uint32_t dev, uint64_t ino,
+    uint32_t *uid, uint32_t *gid)
 {
-    uint32_t i = key_hash(dev, ino) & OWNER_MASK, n;
+    uint32_t i = key_hash(dev, ino) & m->mask, n;
     int skipped = 0;
-    for (n = 0; n < OWNER_CAPACITY; n++, i = (i + 1u) & OWNER_MASK) {
+    for (n = 0; n < m->capacity; n++, i = (i + 1u) & m->mask) {
         struct owner_entry copy;
-        if (!snapshot(&store_entries[i], &copy)) {
+        if (!snapshot(&m->entries[i], &copy)) {
             skipped = 1;
             continue;
         }
@@ -651,7 +835,7 @@ static int lookup(uint32_t dev, uint64_t ino, uint32_t *uid, uint32_t *gid)
             return 1;
         }
     }
-    last_walk = n == OWNER_CAPACITY ? n : n + 1u;
+    last_walk = n == m->capacity ? n : n + 1u;
     return skipped ? -1 : 0;
 }
 
@@ -663,8 +847,7 @@ static int take_over_dead(void)
     if (holder == 0 || holder == (uint32_t)getpid() ||
             !holder_dead(holder, 1))
         return 0;
-    lock_acquire();
-    lock_release();
+    if (lock_acquire() == 0) lock_release();
     return 1;
 }
 
@@ -679,6 +862,7 @@ void guest_owner_get(uint64_t dev64, uint64_t ino, uint32_t *uid,
     if (!store_on || (dev == 0 && ino == 0)) return;
     while (tries < WALK_TRIES) {
         uint32_t gen = store_header->gen;
+        struct owner_map *m;
         int result;
         __sync_synchronize();
         if ((gen & 1u) != 0) {           /* a rebuild: wait for it */
@@ -687,7 +871,9 @@ void guest_owner_get(uint64_t dev64, uint64_t ino, uint32_t *uid,
             short_sleep();
             continue;
         }
-        result = lookup(dev, ino, uid, gid);
+        m = current_map();               /* grown: map the new size */
+        if (m == NULL) break;
+        result = lookup(m, dev, ino, uid, gid);
         __sync_synchronize();
         if (store_header->gen != gen) {  /* overlapped a rebuild */
             *uid = 0;
@@ -697,13 +883,14 @@ void guest_owner_get(uint64_t dev64, uint64_t ino, uint32_t *uid,
         }
         if (result >= 0) {
             /* A long walk the tombstones may cause: rebuild, once. */
-            if (last_walk > WALK_LIMIT) {
+            if (last_walk > 4096u) {
                 uint32_t walked = last_walk;
-                lock_acquire();
-                if (store_header->gen == gen &&
-                        rebuild_wanted(walked, walked == OWNER_CAPACITY))
-                    rebuild();
-                lock_release();
+                if (lock_acquire() == 0) {
+                    if (store_header->gen == gen &&
+                            rebuild_wanted(walked, walked == wm->capacity))
+                        rebuild();
+                    lock_release();
+                }
                 last_walk = walked;
             }
             return;
@@ -719,23 +906,27 @@ void guest_owner_get(uint64_t dev64, uint64_t ino, uint32_t *uid,
 
 static void unmap_store(void)
 {
-    if (store_header != NULL)
-        munmap((void *)store_header, OWNER_SIZE);
+    int k;
+    for (k = 0; k < LEVELS; k++) {
+        if (maps[k].header != NULL)
+            munmap((void *)maps[k].header, size_for(maps[k].capacity));
+        memset(&maps[k], 0, sizeof(maps[k]));
+    }
+    current = NULL;
     store_header = NULL;
-    store_entries = NULL;
     store_on = 0;
 }
 
 static int header_matches(volatile const struct owner_header *h)
 {
     return h->magic == OWNER_MAGIC && h->version == OWNER_VERSION &&
-        h->capacity == OWNER_CAPACITY && h->root_dev == root_dev &&
+        level_of(h->capacity) >= 0 && h->root_dev == root_dev &&
         h->root_ino_lo == (uint32_t)root_ino &&
         h->root_ino_hi == (uint32_t)(root_ino >> 32);
 }
 
-/* The header of an empty table (the entries are EMPTY already).  The
-   lock and start words are left to their holder. */
+/* The header of an empty table of CAP_MIN entries (those are EMPTY
+   already).  The lock and start words are left to their holder. */
 static void write_header(volatile struct owner_header *h)
 {
     h->magic = 0;
@@ -744,7 +935,7 @@ static void write_header(volatile struct owner_header *h)
     h->root_dev = root_dev;
     h->root_ino_lo = (uint32_t)root_ino;
     h->root_ino_hi = (uint32_t)(root_ino >> 32);
-    h->capacity = OWNER_CAPACITY;
+    h->capacity = CAP_MIN;
     h->count = 0;
     h->used = 0;
     h->gen = (h->gen | 1u) + 1u;         /* even, and not the old value */
@@ -756,18 +947,18 @@ static void write_header(volatile struct owner_header *h)
 
 /* Under the lock (taken as any writer takes it: a live holder is waited
    for however long, a dead one's taken over; its odd entries need no
-   repair, every entry is rewritten): a header that still doesn't match
-   is reset. */
+   repair, every entry used is rewritten): a header that still doesn't
+   match is reset to an empty table of CAP_MIN entries. */
 static void reset_store(void)
 {
     uint32_t i;
-    lock_take(0);
+    (void)lock_take(0);
     if (!header_matches(store_header)) {
         int was_store = store_header->magic != 0;
         store_header->magic = 0;
         __sync_synchronize();
-        for (i = 0; i < OWNER_CAPACITY; i++) {
-            volatile struct owner_entry *e = &store_entries[i];
+        for (i = 0; i < CAP_MIN; i++) {
+            volatile struct owner_entry *e = &wm->entries[i];
             if ((e->seq & 1u) != 0) e->seq = e->seq + 1u;
             if (!is_empty(e) || e->uid != 0 || e->gid != 0)
                 entry_write(e, 0, 0, 0, 0);
@@ -776,17 +967,6 @@ static void reset_store(void)
         if (was_store) diag("owner-store-reset");
     }
     lock_release();
-}
-
-static int map_fd(int fd)
-{
-    void *map = mmap(NULL, OWNER_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
-        fd, 0);
-    if (map == MAP_FAILED) return -errno;
-    store_header = map;
-    store_entries = (volatile struct owner_entry *)
-        ((char *)map + sizeof(struct owner_header));
-    return 0;
 }
 
 /* The store created in place (its header is written by reset_store,
@@ -806,6 +986,7 @@ static int create_store(const char *path)
 {
     char temp[PATH_MAX];
     int fd, result, linked;
+    void *map;
 
     if (snprintf(temp, sizeof(temp), "%s.%d", path, (int)getpid()) >=
             (int)sizeof(temp))
@@ -813,16 +994,20 @@ static int create_store(const char *path)
     unlink(temp);                        /* a stale one of this pid */
     fd = open(temp, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return -errno;
-    result = ftruncate(fd, (off_t)OWNER_SIZE) == 0 ? map_fd(fd) : -errno;
+    map = MAP_FAILED;
+    result = ftruncate(fd, (off_t)size_for(CAP_MIN)) == 0 ? 0 : -errno;
+    if (result == 0) {
+        map = mmap(NULL, size_for(CAP_MIN), PROT_READ | PROT_WRITE,
+            MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED) result = -errno;
+    }
     if (result != 0) {
         close(fd);
         unlink(temp);
         return result;
     }
-    write_header(store_header);
-    munmap((void *)store_header, OWNER_SIZE);
-    store_header = NULL;
-    store_entries = NULL;
+    write_header(map);
+    munmap(map, size_for(CAP_MIN));
     linked = link(temp, path) == 0;
 #ifdef GUEST_OWNER_TESTING
     if ((test_faults & 2) != 0) {
@@ -844,7 +1029,6 @@ static int create_store(const char *path)
 
 int guest_owner_open(const char *host_root)
 {
-    char path[PATH_MAX];
     struct stat64 status;
     int fd, result;
     uint32_t me;
@@ -866,12 +1050,12 @@ int guest_owner_open(const char *host_root)
     root_dev = (uint32_t)status.st_dev;
     root_ino = (uint64_t)status.st_ino;
     root_known = 1;
-    if (snprintf(path, sizeof(path), "%s/%s", host_root, GUEST_OWNER_FILE) >=
-            (int)sizeof(path)) {
+    if (snprintf(store_path, sizeof(store_path), "%s/%s", host_root,
+            GUEST_OWNER_FILE) >= (int)sizeof(store_path)) {
         result = -ENAMETOOLONG;
         goto off;
     }
-    fd = open(path, O_RDWR);
+    fd = open(store_path, O_RDWR);
 #ifdef GUEST_OWNER_TESTING
     if ((test_faults & 1) != 0 && fd >= 0) {
         close(fd);
@@ -879,7 +1063,7 @@ int guest_owner_open(const char *host_root)
         errno = ENOENT;
     }
 #endif
-    if (fd < 0 && errno == ENOENT) fd = create_store(path);
+    if (fd < 0 && errno == ENOENT) fd = create_store(store_path);
     else if (fd < 0) fd = -errno;
     if (fd < 0) {
         result = fd;
@@ -890,21 +1074,28 @@ int guest_owner_open(const char *host_root)
         close(fd);
         goto off;
     }
-    if ((uint64_t)status.st_size < (uint64_t)OWNER_SIZE &&
-            ftruncate(fd, (off_t)OWNER_SIZE) != 0) {
+    if ((uint64_t)status.st_size < (uint64_t)size_for(CAP_MIN) &&
+            ftruncate(fd, (off_t)size_for(CAP_MIN)) != 0) {
         result = -errno;
         close(fd);
         goto off;
     }
-    result = map_fd(fd);
+    result = map_level_fd(fd, 0);
     close(fd);
     if (result != 0) goto off;
+    store_header = maps[0].header;
+    current = &maps[0];
     if (!header_matches(store_header)) reset_store();
+    if (current_map() == NULL) {         /* the table's size */
+        result = -EIO;
+        goto off;
+    }
     /* The old image of this process died holding the lock (exec). */
     me = (uint32_t)getpid();
     if (store_header->lock == me) {
         writer_pid = me;
         write_start(me, own_identity());
+        wm = current;
         repair();
         lock_release();
     }
@@ -930,12 +1121,18 @@ int guest_owner_count(void)
 #ifdef GUEST_OWNER_TESTING
 int guest_owner_test_used_slots(void)
 {
+    struct owner_map *m;
     uint32_t i;
     int used = 0;
-    if (!store_on) return 0;
-    for (i = 0; i < OWNER_CAPACITY; i++)
-        if (!is_empty(&store_entries[i])) used++;
+    if (!store_on || (m = current_map()) == NULL) return 0;
+    for (i = 0; i < m->capacity; i++)
+        if (!is_empty(&m->entries[i])) used++;
     return used;
+}
+
+unsigned guest_owner_test_capacity(void)
+{
+    return store_on ? store_header->capacity : 0;
 }
 
 void guest_owner_test_lock(uint32_t pid, uint64_t start)
@@ -950,7 +1147,7 @@ void guest_owner_test_lock(uint32_t pid, uint64_t start)
     }
     __sync_synchronize();
     /* So a read() of the file (a copy) sees it too. */
-    (void)msync((void *)store_header, OWNER_SIZE, MS_SYNC);
+    (void)msync((void *)store_header, size_for(current->capacity), MS_SYNC);
 }
 #endif
 

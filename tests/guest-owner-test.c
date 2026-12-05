@@ -15,7 +15,7 @@
  * src/linux_diagnostics.c.
  *
  * Cases: basic persist reset off collide crash full churn reuse resetwait
- * fallback rebuild rebuildcrash diag, and storm (4 forked writers plus a reader on one
+ * fallback rebuild rebuildcrash diag grow growcrash growstorm, and storm (4 forked writers plus a reader on one
  * store).  The start-time identity is faked (fake_identity).
  */
 #define _QNX_SOURCE 1
@@ -39,7 +39,8 @@
 
 #define DEV 0x1234u
 #define INO(k) (1000000ull + (uint64_t)(k))
-#define CAPACITY 65536
+#define CAPACITY 65536                 /* the "full table" cases' maximum */
+#define START_CAPACITY 4096
 
 static const char *current_case;
 static char case_root[512];
@@ -127,7 +128,9 @@ static int case_basic(void)
         snprintf(path, sizeof(path), "%s/%s", case_root, GUEST_OWNER_FILE);
         CHECK(stat64(path, &file) == 0);
         CHECK((file.st_mode & 0777) == 0600);
-        CHECK(file.st_size >= 64 + (off64_t)CAPACITY * 32);
+        CHECK(file.st_size >= 64 + (off64_t)START_CAPACITY * 32);
+        CHECK(file.st_size < 64 + (off64_t)START_CAPACITY * 4 * 32);
+        CHECK(guest_owner_test_capacity() == START_CAPACITY);
     }
     CHECK(stat64(case_root, &root) == 0);
     CHECK(guest_owner_hidden(root.st_dev, root.st_ino, GUEST_OWNER_FILE));
@@ -370,6 +373,7 @@ static int case_full(void)
 {
     int i, result;
 
+    guest_owner_test_max_capacity(CAPACITY);
     CHECK(guest_owner_open(case_root) == 0);
     for (i = 0; i < CAPACITY; i++) {
         result = guest_owner_set(DEV, INO(i), 1, 1);
@@ -574,6 +578,7 @@ static int case_rebuild(void)
     double start = now_seconds();
     volatile int *stop;
 
+    guest_owner_test_max_capacity(CAPACITY);
     CHECK(guest_owner_open(case_root) == 0);
     for (i = 0; i < CAPACITY; i++) {
         result = guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 5);
@@ -637,6 +642,7 @@ static int case_rebuildcrash(void)
     int i, status, progress;
     volatile int *done;
 
+    guest_owner_test_max_capacity(CAPACITY);
     CHECK(guest_owner_open(case_root) == 0);
     for (i = 0; i < CAPACITY; i++)
         CHECK(guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 5) == 0);
@@ -882,6 +888,179 @@ static int case_storm(void)
     return 0;
 }
 
+/* grow: 10000 keys take the table from 4096 to 65536 entries; a process
+   that mapped it at 4096 reads them all after the growth. */
+static int case_grow(void)
+{
+    pid_t reader;
+    int i, status, pipes[2];
+    char go = 0;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(guest_owner_test_capacity() == START_CAPACITY);
+    CHECK(pipe(pipes) == 0);
+    reader = fork();
+    CHECK(reader >= 0);
+    if (reader == 0) {
+        /* Mapped at 4096 (the open above, inherited, and its own). */
+        if (guest_owner_open(case_root) != 0) _exit(2);
+        if (guest_owner_test_capacity() != START_CAPACITY) _exit(3);
+        if (read(pipes[0], &go, 1) != 1) _exit(4);
+        for (i = 0; i < 10000; i++)
+            if (!got(INO(i), (uint32_t)i + 1, 2)) _exit(5);
+        if (guest_owner_test_capacity() != START_CAPACITY * 16) _exit(6);
+        if (guest_owner_set(DEV, INO(20000), 3, 3) != 0) _exit(7);
+        _exit(0);
+    }
+    close(pipes[0]);
+    for (i = 0; i < 10000; i++)
+        CHECK(guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 2) == 0);
+    CHECK(guest_owner_test_capacity() == START_CAPACITY * 16);
+    CHECK(guest_owner_count() == 10000);
+    for (i = 0; i < 10000; i++)
+        CHECK(got(INO(i), (uint32_t)i + 1, 2));
+    CHECK(write(pipes[1], &go, 1) == 1);
+    CHECK(waitpid(reader, &status, 0) == reader);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(got(INO(20000), 3, 3));
+    {
+        char path[700];
+        struct stat64 file;
+        snprintf(path, sizeof(path), "%s/%s", case_root, GUEST_OWNER_FILE);
+        CHECK(stat64(path, &file) == 0);
+        CHECK(file.st_size >= 64 + (off64_t)START_CAPACITY * 16 * 32);
+    }
+    /* A fresh open maps the grown table. */
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(guest_owner_test_capacity() == START_CAPACITY * 16);
+    CHECK(got(INO(9999), 10000, 2));
+    return 0;
+}
+
+/* growcrash: a writer dies inside a growth (4: file grown and mapped, the
+   table not yet; 5: the capacity stored, nothing moved; 3: an entry
+   moved half way); the parent completes it on takeover. */
+static int growcrash_once(int point)
+{
+    pid_t child;
+    int i, status, progress;
+    volatile int *done;
+
+    done = mmap(NULL, sizeof(int), PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANON, -1, 0);
+    CHECK(done != MAP_FAILED);
+    *done = -1;
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        guest_owner_test_die_at(point);
+        for (i = 0; i < 10000; i++) {
+            *done = i;
+            if (guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 6) != 0)
+                _exit(8);
+        }
+        _exit(9);                      /* no growth died */
+    }
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    progress = *done;
+    printf("guest_owner_test.growcrash point=%d died_at_key=%d\n", point,
+        progress);
+    CHECK(progress >= START_CAPACITY / 2);
+    for (i = 0; i <= progress; i++)
+        CHECK(got(INO(i), (uint32_t)i + 1, 6));
+    CHECK(got(INO(progress + 1), 0, 0));
+    CHECK(guest_owner_count() == progress + 1);
+    for (i = progress + 1; i < 10000; i++)
+        CHECK(guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 6) == 0);
+    for (i = 0; i < 10000; i++)
+        CHECK(got(INO(i), (uint32_t)i + 1, 6));
+    CHECK(guest_owner_count() == 10000);
+    CHECK(guest_owner_test_capacity() == START_CAPACITY * 16);
+    for (i = 0; i < 10000; i++)
+        guest_owner_forget(DEV, INO(i));
+    CHECK(guest_owner_count() == 0);
+    CHECK(guest_owner_test_used_slots() == 0);
+    return 0;
+}
+
+static int case_growcrash(void)
+{
+    static const int points[] = { 4, 5, 3 };
+    char root[600];
+    int k;
+    for (k = 0; k < 3; k++) {
+        snprintf(root, sizeof(root), "%s/p%d", case_root, points[k]);
+        CHECK(mkdir(root, 0755) == 0);
+        CHECK(guest_owner_open(root) == 0);
+        CHECK(growcrash_once(points[k]) == 0);
+    }
+    return 0;
+}
+
+/* growstorm: 4 writers insert 5000 keys each (20000: two growths) while
+   a reader process checks every pair it sees: absent, or the key's own. */
+#define GS_KEYS 5000
+static int case_growstorm(void)
+{
+    pid_t writers[STORM_WRITERS], reader;
+    int w, k, status;
+    volatile int *stop;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    stop = mmap(NULL, sizeof(int), PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANON, -1, 0);
+    CHECK(stop != MAP_FAILED);
+    *stop = 0;
+    reader = fork();
+    CHECK(reader >= 0);
+    if (reader == 0) {
+        unsigned seed = (unsigned)getpid(), reads = 0, seen = 0;
+        alarm(300);
+        if (guest_owner_open(case_root) != 0) _exit(2);
+        while (!*stop) {
+            int key = rand_r(&seed) % (STORM_WRITERS * GS_KEYS);
+            uint32_t u, g;
+            guest_owner_get(DEV, INO(key), &u, &g);
+            if (u != 0 || g != 0) {
+                if (u != (uint32_t)key + 1 || g != (u ^ TEAR)) _exit(6);
+                seen++;
+            }
+            reads++;
+        }
+        printf("guest_owner_test.growstorm reader_reads=%u present=%u "
+            "capacity=%u\n", reads, seen, guest_owner_test_capacity());
+        fflush(stdout);
+        _exit(0);
+    }
+    for (w = 0; w < STORM_WRITERS; w++) {
+        writers[w] = fork();
+        CHECK(writers[w] >= 0);
+        if (writers[w] == 0) {
+            alarm(300);
+            for (k = 0; k < GS_KEYS; k++) {
+                int key = w * GS_KEYS + k;
+                if (guest_owner_set(DEV, INO(key), (uint32_t)key + 1,
+                        ((uint32_t)key + 1) ^ TEAR) != 0)
+                    _exit(3);
+            }
+            _exit(0);
+        }
+    }
+    for (w = 0; w < STORM_WRITERS; w++) {
+        CHECK(waitpid(writers[w], &status, 0) == writers[w]);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    *stop = 1;
+    CHECK(waitpid(reader, &status, 0) == reader);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    for (k = 0; k < STORM_WRITERS * GS_KEYS; k++)
+        CHECK(got(INO(k), (uint32_t)k + 1, ((uint32_t)k + 1) ^ TEAR));
+    CHECK(guest_owner_count() == STORM_WRITERS * GS_KEYS);
+    CHECK(guest_owner_test_capacity() == START_CAPACITY * 16);
+    return 0;
+}
+
 struct test_case {
     const char *name;
     int (*run)(void);
@@ -902,6 +1081,9 @@ static const struct test_case cases[] = {
     { "rebuild", case_rebuild },
     { "rebuildcrash", case_rebuildcrash },
     { "diag", case_diag },
+    { "grow", case_grow },
+    { "growcrash", case_growcrash },
+    { "growstorm", case_growstorm },
     { "storm", case_storm },
 };
 #define CASE_COUNT ((int)(sizeof(cases) / sizeof(cases[0])))
