@@ -452,7 +452,10 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
         if (stat64(shebang != 0 ? shebang_host_path : host_executable,
                 &status) == 0) {
             file_mode = (uint32_t)status.st_mode;
-            executable_owner(&status, &file_uid, &file_gid);
+            /* The owner counts only for a setuid/setgid file (and its
+               lookup may open the owner store: skip it otherwise). */
+            if ((file_mode & (S_ISUID | S_ISGID)) != 0)
+                executable_owner(&status, &file_uid, &file_gid);
         }
         guest_cred_exec(&next, file_mode, file_uid, file_gid,
             guest_no_new_privs);
