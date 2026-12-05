@@ -90,6 +90,15 @@ void guest_owner_test_faults(int faults);
 unsigned guest_owner_test_capacity(void);
 /* Lower the capacity the table may grow to (a power of 4 times 4096). */
 void guest_owner_test_max_capacity(unsigned capacity);
+/* Hold (1) or free (0) the process-local lock around mapping a new size,
+   as a thread inside a remap would. */
+void guest_owner_test_map_lock(int hold);
+/* Entries left odd (a writer died mid-entry and no repair yet). */
+int guest_owner_test_odd_entries(void);
+/* At a test_die_at point (once): sleep ms there, then note the lock
+   word, read back by guest_owner_test_pause_lock. */
+void guest_owner_test_pause(int point, unsigned ms);
+uint32_t guest_owner_test_pause_lock(void);
 #endif
 
 #endif

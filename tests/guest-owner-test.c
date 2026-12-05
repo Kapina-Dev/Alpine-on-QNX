@@ -15,7 +15,9 @@
  * src/linux_diagnostics.c.
  *
  * Cases: basic persist reset off collide crash full churn reuse resetwait
- * fallback rebuild rebuildcrash diag grow growcrash growstorm lazy, and storm (4 forked writers plus a reader on one
+ * fallback rebuild rebuildcrash diag grow growcrash growstorm lazy forkmap
+ * ownrace ownstorm shrinkmap emfile growthread, and storm (4 forked
+ * writers plus a reader on one
  * store).  The start-time identity is faked (fake_identity).
  */
 #define _QNX_SOURCE 1
@@ -25,6 +27,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
@@ -32,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -688,12 +692,12 @@ static int case_rebuildcrash(void)
     return 0;
 }
 
-/* The diagnostics lines: owner-store-off (root not writable; no root),
-   owner-store-reset (identity mismatch). */
-static int diag_has(const char *detail)
+/* The diagnostics report so far, as text (the diag case checks the
+   owner-store-off and owner-store-reset lines). */
+static const char *diag_text(void)
 {
     static char text[16384];
-    char buffer[4096], want[128];
+    char buffer[4096];
     uint32_t cursor = 0;
     size_t n, length = 0;
     while ((n = linux_diag_format(buffer, sizeof(buffer), "owner-test",
@@ -703,8 +707,22 @@ static int diag_has(const char *detail)
         length += n;
     }
     text[length] = '\0';
+    return text;
+}
+
+static int diag_has(const char *detail)
+{
+    char want[128];
     snprintf(want, sizeof(want), "detail=%s ", detail);
-    return strstr(text, want) != NULL;
+    return strstr(diag_text(), want) != NULL;
+}
+
+/* The line for detail says count=n (one line per detail, counted). */
+static int diag_has_count(const char *detail, int n)
+{
+    char want[160];
+    snprintf(want, sizeof(want), "count=%d detail=%s ", n, detail);
+    return strstr(diag_text(), want) != NULL;
 }
 
 static int case_diag(void)
@@ -1072,10 +1090,12 @@ static int case_growstorm(void)
     return 0;
 }
 
+static uint64_t lazy_dev;               /* the case root's st_dev */
+
 static void *lazy_thread(void *arg)
 {
     uint32_t u = 0, g = 0;
-    guest_owner_get(DEV, INO(90), &u, &g);
+    guest_owner_get(lazy_dev, INO(90), &u, &g);
     *(int *)arg = u == 9 && g == 9;
     return NULL;
 }
@@ -1094,6 +1114,7 @@ static int case_lazy(void)
     pid_t child;
 
     CHECK(stat64(case_root, &root) == 0);
+    lazy_dev = root.st_dev;
     snprintf(path, sizeof(path), "%s/%s", case_root, GUEST_OWNER_FILE);
     linux_diag_set_enabled(1);
     CHECK(guest_owner_open_root(case_root, root.st_dev, root.st_ino) == 0);
@@ -1110,7 +1131,7 @@ static int case_lazy(void)
     child = fork();
     CHECK(child >= 0);
     if (child == 0)
-        _exit(guest_owner_set(DEV, INO(90), 9, 9) == 0 ? 0 : 3);
+        _exit(guest_owner_set(lazy_dev, INO(90), 9, 9) == 0 ? 0 : 3);
     CHECK(waitpid(child, &child_status, 0) == child);
     CHECK(WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0);
     CHECK(stat64(path, &file) == 0);
@@ -1125,7 +1146,18 @@ static int case_lazy(void)
     CHECK(guest_owner_test_capacity() == START_CAPACITY);
     CHECK(!diag_has("owner-store-off") && !diag_has("owner-store-reset"));
 
-    /* Our own pid in the lock word with another start time. */
+    /* Our own pid in the lock word with another start time (an image
+       that died in execve), over an entry a writer left odd. */
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        guest_owner_test_die_at(2);
+        guest_owner_set(DEV, INO(93), 7, 7);
+        _exit(9);
+    }
+    CHECK(waitpid(child, &child_status, 0) == child);
+    CHECK(WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0);
+    CHECK(guest_owner_test_odd_entries() == 1);
     guest_owner_test_lock((uint32_t)getpid(), fake_identity(getpid()) + 5);
     CHECK(guest_owner_open_root(case_root, root.st_dev, root.st_ino) == 0);
     {
@@ -1133,7 +1165,18 @@ static int case_lazy(void)
         CHECK(guest_owner_set(DEV, INO(91), 4, 4) == 0);
         CHECK(now_seconds() - start < 1.0);
     }
-    CHECK(got(INO(91), 4, 4) && got(INO(90), 9, 9));
+    CHECK(got(INO(91), 4, 4) && got(INO(93), 0, 0));
+    {
+        uint32_t u = 0, g = 0;
+        guest_owner_get(lazy_dev, INO(90), &u, &g);
+        CHECK(u == 9 && g == 9);
+        /* An off-rootfs key never opens a pending store. */
+        CHECK(guest_owner_open_root(case_root, root.st_dev,
+            root.st_ino) == 0);
+        guest_owner_get(lazy_dev + 1, INO(90), &u, &g);
+        CHECK(u == 0 && g == 0 && guest_owner_test_capacity() == 0);
+    }
+    CHECK(guest_owner_test_odd_entries() == 0);       /* repaired */
 
     /* Off on first use, said once. */
     snprintf(ro, sizeof(ro), "%s/ro", case_root);
@@ -1149,7 +1192,282 @@ static int case_lazy(void)
     CHECK(diag_has("owner-store-off"));
     CHECK(guest_owner_set(DEV, INO(92), 1, 1) == -EPERM);
     CHECK(!guest_owner_enabled());
+    guest_owner_apply(&status);
+    CHECK(diag_has_count("owner-store-off", 1));      /* said once */
     chmod(ro, 0755);
+    return 0;
+}
+
+/* forkmap: a fork child of a process with a thread inside a remap (the
+   process-local map lock held) maps new sizes fine. */
+static int case_forkmap(void)
+{
+    pid_t child;
+    int status;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    guest_owner_test_map_lock(1);
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        int i;
+        alarm(20);
+        for (i = 0; i < 3000; i++)    /* grows: a remap */
+            if (guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 1) != 0)
+                _exit(3);
+        if (guest_owner_test_capacity() != START_CAPACITY * 4) _exit(4);
+        _exit(0);
+    }
+    CHECK(waitpid(child, &status, 0) == child);
+    guest_owner_test_map_lock(0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(got(INO(2999), 3000, 1));               /* the parent remaps */
+    return 0;
+}
+
+static void sleep_ms(unsigned ms)
+{
+    struct timespec t;
+    t.tv_sec = ms / 1000u;
+    t.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    while (nanosleep(&t, &t) != 0 && errno == EINTR) {}
+}
+
+/* The start time of slow_pid is read slowly, once (a /proc open that took
+   long). */
+static pid_t slow_pid;
+static uint64_t slow_identity(pid_t pid)
+{
+    static int slowed;
+    if (pid == slow_pid && !slowed) {
+        slowed = 1;
+        sleep_ms(300);
+    }
+    return fake_identity(pid);
+}
+
+/* ownrace: an old image of this pid died holding the lock.  Another
+   process judges it dead by its start time, and its read of the start
+   time is slow; meanwhile this image opens the store (taking the lock
+   back) and holds the lock for a set.  The other process must not take
+   the lock over from this live holder (its judgement is stale). */
+static int case_ownrace(void)
+{
+    struct stat64 root;
+    pid_t other;
+    int status;
+
+    CHECK(stat64(case_root, &root) == 0);
+    CHECK(guest_owner_open(case_root) == 0);
+    guest_owner_test_lock((uint32_t)getpid(), fake_identity(getpid()) + 5);
+    other = fork();
+    CHECK(other >= 0);
+    if (other == 0) {
+        alarm(20);
+        slow_pid = getppid();
+        guest_owner_set_identity(slow_identity);
+        _exit(guest_owner_set(DEV, INO(1), 3, 3) == 0 ? 0 : 3);
+    }
+    sleep_ms(100);                       /* the other is judging */
+    CHECK(guest_owner_open_root(case_root, root.st_dev, root.st_ino) == 0);
+    guest_owner_test_pause(1, 600);      /* hold the lock past its read */
+    CHECK(guest_owner_set(DEV, INO(2), 4, 4) == 0);
+    CHECK(guest_owner_test_pause_lock() == (uint32_t)getpid());
+    CHECK(waitpid(other, &status, 0) == other);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(got(INO(1), 3, 3) && got(INO(2), 4, 4));
+    CHECK(guest_owner_count() == 2);
+    CHECK(guest_owner_test_odd_entries() == 0);
+    return 0;
+}
+
+/* ownstorm: the same race left to chance, 30 rounds: an image finds its
+   own pid in the lock word while another process takes the same lock
+   over by the start-time rule: one holder at a time, every write kept,
+   nothing left odd, the lock free after. */
+#define OWNRACE_ROUNDS 30
+static int case_ownstorm(void)
+{
+    struct stat64 root;
+    int round, status;
+
+    CHECK(stat64(case_root, &root) == 0);
+    for (round = 0; round < OWNRACE_ROUNDS; round++) {
+        pid_t other;
+        int k;
+        CHECK(guest_owner_open(case_root) == 0);
+        guest_owner_test_lock((uint32_t)getpid(),
+            fake_identity(getpid()) + 5);
+        other = fork();
+        CHECK(other >= 0);
+        if (other == 0) {
+            alarm(20);
+            for (k = 0; k < 20; k++)
+                if (guest_owner_set(DEV, INO(100000 + round * 100 + k),
+                        3, 3) != 0)
+                    _exit(3);
+            _exit(0);
+        }
+        CHECK(guest_owner_open_root(case_root, root.st_dev,
+            root.st_ino) == 0);
+        for (k = 0; k < 20; k++)
+            CHECK(guest_owner_set(DEV, INO(200000 + round * 100 + k),
+                4, 4) == 0);
+        CHECK(waitpid(other, &status, 0) == other);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        for (k = 0; k < 20; k++) {
+            CHECK(got(INO(100000 + round * 100 + k), 3, 3));
+            CHECK(got(INO(200000 + round * 100 + k), 4, 4));
+        }
+        CHECK(guest_owner_count() == (round + 1) * 40);
+        CHECK(guest_owner_test_odd_entries() == 0);
+    }
+    /* The lock is free: a fresh process writes at once. */
+    {
+        double start = now_seconds();
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (child == 0) _exit(guest_owner_set(DEV, INO(1), 1, 1) == 0 ? 0 : 3);
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(now_seconds() - start < 1.0);
+    }
+    return 0;
+}
+
+/* shrinkmap: the store reset to 4096 entries and grown to 16384 by
+   others while this process maps it at 65536 (and never mapped 16384):
+   reads and writes go on. */
+static int case_shrinkmap(void)
+{
+    struct stat64 root;
+    pid_t child;
+    int i, status;
+
+    CHECK(stat64(case_root, &root) == 0);
+    CHECK(guest_owner_open(case_root) == 0);
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        alarm(60);
+        for (i = 0; i < 10000; i++)
+            if (guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 1) != 0)
+                _exit(3);
+        _exit(0);
+    }
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(got(INO(9999), 10000, 1));
+    CHECK(guest_owner_test_capacity() == START_CAPACITY * 16);
+    /* Another rootfs identity: its first use resets the store. */
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        alarm(60);
+        if (guest_owner_open_root(case_root, root.st_dev,
+                root.st_ino + 1) != 0)
+            _exit(2);
+        for (i = 0; i < 3000; i++)
+            if (guest_owner_set(DEV, INO(i), (uint32_t)i + 7, 1) != 0)
+                _exit(3);
+        _exit(guest_owner_test_capacity() == START_CAPACITY * 4 ? 0 : 4);
+    }
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(guest_owner_test_capacity() == START_CAPACITY * 4);
+    CHECK(got(INO(2999), 3006, 1) && got(INO(5000), 0, 0));
+    CHECK(guest_owner_set(DEV, INO(50000), 5, 5) == 0);
+    CHECK(got(INO(50000), 5, 5));
+    return 0;
+}
+
+/* emfile: the table grew in another process and this one has no
+   descriptor left to map the new size: a set still succeeds (the owner
+   is not recorded, owner-store-unmapped), a lookup reads 0:0 at once;
+   with descriptors back, both work. */
+static int case_emfile(void)
+{
+    static int fds[4096];
+    struct rlimit saved, low;
+    pid_t child;
+    int i, n = 0, status, result;
+    double start;
+
+    linux_diag_set_enabled(1);
+    CHECK(guest_owner_open(case_root) == 0);
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        alarm(60);
+        for (i = 0; i < 3000; i++)
+            if (guest_owner_set(DEV, INO(i), (uint32_t)i + 1, 1) != 0)
+                _exit(3);
+        _exit(0);
+    }
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(getrlimit(RLIMIT_NOFILE, &saved) == 0);
+    low = saved;
+    low.rlim_cur = 64;
+    CHECK(setrlimit(RLIMIT_NOFILE, &low) == 0);
+    while (n < 4096 && (fds[n] = dup(0)) >= 0) n++;
+    result = guest_owner_set(DEV, INO(7000), 5, 5);
+    start = now_seconds();
+    {
+        uint32_t u = 9, g = 9;
+        guest_owner_get(DEV, INO(5), &u, &g);
+        for (i = 0; i < n; i++) close(fds[i]);
+        CHECK(setrlimit(RLIMIT_NOFILE, &saved) == 0);
+        CHECK(u == 0 && g == 0);
+    }
+    CHECK(now_seconds() - start < 0.5);
+    CHECK(n > 0 && n < 4096);            /* descriptors ran out */
+    CHECK(result == 0);
+    CHECK(diag_has("owner-store-unmapped"));
+    CHECK(got(INO(2999), 3000, 1));
+    CHECK(guest_owner_set(DEV, INO(7000), 5, 5) == 0);
+    CHECK(got(INO(7000), 5, 5));
+    return 0;
+}
+
+/* growthread: a thread of this process grows the table; while its new
+   mapping is current and the capacity not yet stored (a pause there),
+   another thread still reads a live key. */
+static volatile int growthread_done;
+static volatile int growthread_reads, growthread_misses;
+
+static void *growthread_reader(void *arg)
+{
+    (void)arg;
+    while (!growthread_done) {
+        uint32_t u = 0, g = 0;
+        guest_owner_get(DEV, INO(0), &u, &g);
+        if (u != 1 || g != 1) growthread_misses++;
+        growthread_reads++;
+        sched_yield();
+    }
+    return NULL;
+}
+
+static int case_growthread(void)
+{
+    pthread_t reader;
+    int i;
+
+    CHECK(guest_owner_open(case_root) == 0);
+    CHECK(guest_owner_set(DEV, INO(0), 1, 1) == 0);
+    CHECK(pthread_create(&reader, NULL, growthread_reader, NULL) == 0);
+    guest_owner_test_pause(4, 300);     /* mapped, capacity not stored */
+    for (i = 1; i < 2100; i++)
+        CHECK(guest_owner_set(DEV, INO(i), 2, 2) == 0);
+    growthread_done = 1;
+    CHECK(pthread_join(reader, NULL) == 0);
+    CHECK(guest_owner_test_capacity() == START_CAPACITY * 4);
+    CHECK(growthread_reads > 0);
+    if (growthread_misses != 0)
+        fprintf(stderr, "guest-owner-test: growthread: %d of %d reads "
+            "missed\n", growthread_misses, growthread_reads);
+    CHECK(growthread_misses == 0);
     return 0;
 }
 
@@ -1177,6 +1495,12 @@ static const struct test_case cases[] = {
     { "growcrash", case_growcrash },
     { "growstorm", case_growstorm },
     { "lazy", case_lazy },
+    { "forkmap", case_forkmap },
+    { "ownrace", case_ownrace },
+    { "ownstorm", case_ownstorm },
+    { "shrinkmap", case_shrinkmap },
+    { "emfile", case_emfile },
+    { "growthread", case_growthread },
     { "storm", case_storm },
 };
 #define CASE_COUNT ((int)(sizeof(cases) / sizeof(cases[0])))
