@@ -3334,3 +3334,23 @@ outside 1–64 are `EINVAL` with the old action untouched).
 - Full regression on the new core (3934198887):
   `linuxemu_full_regression_failures=0` (19 suites; battery 5–9%, on
   the charger).
+
+## 2026-12-05 — Phase 6 part 3 probe: mode bits, link counts, inode reuse (Passport, devuser)
+
+`native-probes/owner-probe.c`, run natively as the app user in a scratch
+directory under the dev tree's `build/` (removed afterwards). Results:
+
+- `chmod_setuid_file=kept (mode=4755)`
+- `chmod_setgid_file=kept (mode=2755)`
+- `chmod_setgid_dir=kept (mode=2755)`
+- `chmod_sticky_dir=kept (mode=1777)`
+- `nlink_after_link=2`, `nlink_after_unlink=1`
+- `inode_reuse_ms[0]=1`, `[1]=1`, `[2]=2` (each reused on the very first
+  create after the unlink: a freed inode number is handed out again at once)
+- `exec_setuid_kept=kept (mode=4755)` after chmod on a copy of `/bin/true`
+- `exec_setuid_after_overwrite=dropped (mode=0755)`: rewriting the file
+  (open with O_TRUNC, as `cp` does) clears the setuid bit, as on Linux.
+
+Consequences: setuid, setgid and sticky are all stored by QNX, so modes need
+no owner-store field. Inode numbers are reused immediately, so an owner store
+keyed by inode must be invalidated on unlink (and on link count reaching 0).
