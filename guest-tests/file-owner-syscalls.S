@@ -7,7 +7,9 @@
 /*
  * fchmod, faccessat2, chown32/lchown32/fchownat, mknod and mknodat.  Each
  * failing check exits with its own number (10..18); 9 is a setup failure.
- * Files live under /tmp/linuxemu-owner*; all are removed on exit.
+ * Files live under /tmp/linuxemu-owner*; all are removed on exit.  The
+ * guest starts as root, so chown goes to the owner store (Phase 6 part 3);
+ * check 13 runs last, after dropping to an unprivileged uid.
  */
     .macro sys nr
     movw r7, #\nr
@@ -113,11 +115,11 @@ _start:
     sys 439
     want 0, f11
 
-    /* 12: chown32 to own ids, and to -1/-1 */
+    /* 12: as root, chown32 to 10001:10002 reads back; -1/-1 keeps it;
+       chown32 to 0:0 reads 0:0 */
     ldr r0, =path
-    ldr r3, =ids
-    ldr r1, [r3]
-    ldr r2, [r3, #4]
+    ldr r1, =10001
+    ldr r2, =10002
     sys 212
     want 0, f12
     ldr r0, =path
@@ -125,13 +127,35 @@ _start:
     mvn r2, #0
     sys 212
     want 0, f12
-
-    /* 13: chown32 to 0:0 as the ordinary user = -1 (EPERM) */
+    ldr r0, =path
+    ldr r1, =statbuf
+    sys 195
+    want 0, f12
+    ldr r1, =statbuf
+    ldr r0, [r1, #24]
+    ldr r2, =10001
+    cmp r0, r2
+    bne f12
+    ldr r0, [r1, #28]
+    ldr r2, =10002
+    cmp r0, r2
+    bne f12
     ldr r0, =path
     mov r1, #0
     mov r2, #0
     sys 212
-    wanterr 1, f13
+    want 0, f12
+    ldr r0, =path
+    ldr r1, =statbuf
+    sys 195
+    want 0, f12
+    ldr r1, =statbuf
+    ldr r0, [r1, #24]
+    cmp r0, #0
+    bne f12
+    ldr r0, [r1, #28]
+    cmp r0, #0
+    bne f12
 
     /* 14: lchown32 on a symlink and fchownat NOFOLLOW, own ids */
     ldr r0, =linkpath
@@ -232,6 +256,24 @@ _start:
     and r0, r0, #0xf000
     cmp r0, #0x1000
     bne f18
+
+    /* 13 (last: it gives up root): a file chowned to 10001:10002; after
+       setresuid32(10001, 10001, 10001), chown32 to 0:0 = -1 (EPERM) */
+    ldr r0, =path
+    ldr r1, =10001
+    ldr r2, =10002
+    sys 212
+    want 0, f13
+    ldr r0, =10001
+    ldr r1, =10001
+    ldr r2, =10001
+    sys 208
+    want 0, f13
+    ldr r0, =path
+    mov r1, #0
+    mov r2, #0
+    sys 212
+    wanterr 1, f13
 
     mov r0, #0
     b exit_guest

@@ -2,6 +2,7 @@
 #include "guest_cred.h"
 #include "guest_fd.h"
 #include "guest_futex_table.h"
+#include "guest_owner.h"
 #include "guest_pid.h"
 #include "linux_procfs_process.h"
 
@@ -343,14 +344,15 @@ static int read_shebang(const char *host_executable)
 
 static char cred_variable[20 + GUEST_CRED_ENCODED_MAX];
 
-/* The executable's owner as the guest sees it.  Task 6 replaces this with
-   the owner store lookup (guest_owner_get); until then every file is 0:0. */
-static void executable_owner(const struct stat *status, uint32_t *uid,
+/* The executable's owner as the guest sees it: the owner store's entry,
+   by guest_owner_apply's rules (as stat shows it). */
+static void executable_owner(const struct stat64 *status, uint32_t *uid,
     uint32_t *gid)
 {
-    (void)status;
-    *uid = 0;
-    *gid = 0;
+    struct stat64 view = *status;
+    guest_owner_apply(&view);
+    *uid = (uint32_t)view.st_uid;
+    *gid = (uint32_t)view.st_gid;
 }
 
 int guest_process_exec(const char *host_executable, const char *guest_executable,
@@ -445,10 +447,10 @@ int guest_process_exec(const char *host_executable, const char *guest_executable
            nothing.  A setuid/setgid file takes its owner's ids; for a
            #! script only the final interpreter's bits count. */
         struct guest_cred next = *guest_cred_self();
-        struct stat status;
+        struct stat64 status;
         uint32_t file_mode = 0, file_uid = 0, file_gid = 0;
 
-        if (stat(shebang != 0 ? shebang_host_path : host_executable,
+        if (stat64(shebang != 0 ? shebang_host_path : host_executable,
                 &status) == 0) {
             file_mode = (uint32_t)status.st_mode;
             executable_owner(&status, &file_uid, &file_gid);

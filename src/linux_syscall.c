@@ -2,6 +2,7 @@
 #include "linux_diagnostics.h"
 #include "guest_cred.h"
 #include "guest_fd.h"
+#include "guest_owner.h"
 #include "guest_pid.h"
 #include "linux_netlink.h"
 #include "linux_procfs.h"
@@ -225,6 +226,7 @@
 #define LINUX_AT_SYMLINK_NOFOLLOW 0x100u
 #define LINUX_AT_REMOVEDIR 0x200u
 #define LINUX_AT_SYMLINK_FOLLOW 0x400u
+#define LINUX_CAP_CHOWN 0
 #define LINUX_O_CREAT 0x00000040u
 #define LINUX_O_EXCL 0x00000080u
 #define LINUX_O_DIRECTORY 0x00004000u
@@ -784,6 +786,119 @@ static int32_t linux_reopen_fd(int fd, uint32_t flags, int host_flags)
     return copy;
 }
 
+/* ---- The owner store at the file calls (Phase 6 part 3) ----
+
+   Guest file owners live in guest_owner's store, not on QNX (every real
+   file belongs to the one QNX user).  Report only: owners decide what
+   stat, access and chown answer, never whether a file call works.  In
+   host mode (LINUXEMU_GUEST_UID=host) every call site below takes its
+   old path instead. */
+
+static int owner_store_used(void)
+{
+    return !guest_cred_host_mode();
+}
+
+/* Forget the stored owner of (dev, ino), taking the store's writer lock
+   only when there is an entry. */
+static void owner_forget(const struct stat64 *status)
+{
+    uint32_t uid, gid;
+    guest_owner_get(status->st_dev, status->st_ino, &uid, &gid);
+    if (uid != 0 || gid != 0)
+        guest_owner_forget(status->st_dev, status->st_ino);
+}
+
+/* A guest call created status's file at host_path: its owner is the
+   creator's fsuid and fsgid, or the directory's group when the directory
+   has the setgid bit, as on Linux.  0:0 forgets any entry the inode still
+   has (an inode reused after a native delete heals here). */
+static void owner_record_created(const char *host_path,
+    const struct stat64 *status)
+{
+    const struct guest_cred *c = guest_cred_self();
+    uint32_t uid = c->uid[3], gid = c->gid[3];
+    char parent[PATH_MAX];
+    struct stat64 directory;
+    char *slash;
+
+    if (strlen(host_path) < sizeof(parent)) {
+        strcpy(parent, host_path);
+        slash = strrchr(parent, '/');
+        if (slash != 0) {
+            if (slash == parent) slash[1] = '\0';
+            else *slash = '\0';
+            if (stat64(parent, &directory) == 0 &&
+                    (directory.st_mode & S_ISGID) != 0) {
+                guest_owner_apply(&directory);
+                gid = (uint32_t)directory.st_gid;
+            }
+        }
+    }
+    if (uid == 0 && gid == 0) owner_forget(status);
+    else (void)guest_owner_set(status->st_dev, status->st_ino, uid, gid);
+}
+
+void linux_owner_created(const char *host_path)
+{
+    struct stat64 status;
+    if (!owner_store_used() || lstat64(host_path, &status) != 0) return;
+    owner_record_created(host_path, &status);
+}
+
+/* Before a call that may remove host_path's last link: 1 and *status when
+   the entry must be forgotten once the call succeeds (one link left, or a
+   directory).  An unlinked file still open keeps its QNX inode until the
+   last close; its entry is gone already, so fstat on such an fd reads 0:0
+   (an accepted limit). */
+static int owner_last_link(const char *host_path, struct stat64 *status)
+{
+    if (!owner_store_used() || lstat64(host_path, status) != 0) return 0;
+    return S_ISDIR(status->st_mode) || status->st_nlink == 1;
+}
+
+/* Linux's chown (fs/open.c chown_common, fs/attr.c chown_ok/chgrp_ok) on
+   the store.  status is the target's host stat (not overlaid); host_path
+   or (when 0) fd names it for the mode change.  -1 keeps a value.  Who may
+   chown is checked only to give Linux's result code.  A non-directory
+   loses setuid, and setgid when group-executable, whatever the caller's
+   capabilities (Linux 5.15), through QNX chmod, which the QNX user may
+   always do. */
+static int32_t owner_chown(const struct stat64 *status, const char *host_path,
+    int fd, uint32_t uid, uint32_t gid)
+{
+    const struct guest_cred *c = guest_cred_self();
+    struct stat64 view = *status;
+    int capable = guest_cred_capable(c, LINUX_CAP_CHOWN);
+    int owner;
+    int32_t result;
+    mode_t mode, kill = 0;
+
+    guest_owner_apply(&view);
+    owner = c->uid[3] == (uint32_t)view.st_uid;
+    if (uid != GUEST_CRED_KEEP && !capable &&
+            !(owner && uid == (uint32_t)view.st_uid))
+        return -EPERM;
+    if (gid != GUEST_CRED_KEEP && !capable &&
+            !(owner && (gid == (uint32_t)view.st_gid ||
+                guest_cred_in_group(c, gid))))
+        return -EPERM;
+    if (uid == GUEST_CRED_KEEP && gid == GUEST_CRED_KEEP) return 0;
+    result = guest_owner_set(status->st_dev, status->st_ino,
+        uid == GUEST_CRED_KEEP ? (uint32_t)view.st_uid : uid,
+        gid == GUEST_CRED_KEEP ? (uint32_t)view.st_gid : gid);
+    if (result != 0) return result;
+    mode = status->st_mode;
+    if (S_ISDIR(mode) || S_ISLNK(mode)) return 0;
+    if ((mode & S_ISUID) != 0) kill |= S_ISUID;
+    if ((mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP)) kill |= S_ISGID;
+    if (kill != 0) {
+        mode_t next = (mode & 07777) & ~kill;
+        (void)(host_path != 0 ? chmod(host_path, next) : fchmod(fd, next));
+    }
+    return 0;
+}
+
 static int32_t linux_open_path(int directory_fd, const char *guest_path,
     uint32_t flags, uint32_t mode)
 {
@@ -849,7 +964,23 @@ static int32_t linux_open_path(int directory_fd, const char *guest_path,
             return linux_reopen_fd(magic, flags, host_flags);
         return linux_procfs_open(guest, flags, host_flags);
     }
-    fd = guest_fd_admit(open(host_path, host_flags, (mode_t)(mode & 07777u)));
+    if (owner_store_used() && (host_flags & O_CREAT) != 0) {
+        /* Created or opened?  O_EXCL first tells them apart; an existing
+           file is then opened as asked. */
+        struct stat64 status;
+        int created = 1;
+        fd = open(host_path, host_flags | O_EXCL, (mode_t)(mode & 07777u));
+        if (fd < 0 && errno == EEXIST && (host_flags & O_EXCL) == 0) {
+            created = 0;
+            fd = open(host_path, host_flags, (mode_t)(mode & 07777u));
+        }
+        if (fd >= 0 && created && fstat64(fd, &status) == 0)
+            owner_record_created(host_path, &status);
+        fd = guest_fd_admit(fd);
+    } else {
+        fd = guest_fd_admit(open(host_path, host_flags,
+            (mode_t)(mode & 07777u)));
+    }
     if (fd >= 0 && guest_fd_record_path(fd, host_path) != 0)
         guest_fd_clear(fd);
     return linux_host_result(fd);
@@ -883,7 +1014,9 @@ int32_t linux_host_stat_at(int directory_fd, const char *guest_path,
             if (linux_procfs_fstat(directory_fd, out)) return 0;
             result = fstat64(directory_fd, out);
         }
-        return result != 0 ? -(int32_t)linux_errno_number(errno) : 0;
+        if (result != 0) return -(int32_t)linux_errno_number(errno);
+        guest_owner_apply(out);
+        return 0;
     }
     if (lookup_at(directory_fd, guest_path, 0, !follow, host_path,
             sizeof(host_path), &synthetic) != 0)
@@ -893,13 +1026,17 @@ int32_t linux_host_stat_at(int directory_fd, const char *guest_path,
         int magic;
         if (status != 0) return status;
         /* A followed fd/N the walk left as the leaf: its object's stat. */
-        if (follow && (magic = linux_procfs_magic_fd(guest)) >= 0)
-            return fstat64(magic, out) != 0 ?
-                -(int32_t)linux_errno_number(errno) : 0;
+        if (follow && (magic = linux_procfs_magic_fd(guest)) >= 0) {
+            if (fstat64(magic, out) != 0)
+                return -(int32_t)linux_errno_number(errno);
+            guest_owner_apply(out);
+            return 0;
+        }
         return linux_procfs_stat(guest, out);
     }
     result = follow ? stat64(host_path, out) : lstat64(host_path, out);
     if (result != 0) return -(int32_t)linux_errno_number(errno);
+    guest_owner_apply(out);
     return 0;
 }
 
@@ -921,19 +1058,28 @@ static int32_t linux_mkdirat(int directory_fd, const char *guest_path,
     if (resolve_at(directory_fd, guest_path, 1, 1, host_path,
             sizeof(host_path)) != 0)
         return -(int32_t)linux_errno_number(errno);
-    return linux_host_result(mkdir(host_path, (mode_t)(mode & 07777u)));
+    if (mkdir(host_path, (mode_t)(mode & 07777u)) != 0)
+        return linux_host_result(-1);
+    linux_owner_created(host_path);
+    return 0;
 }
 
 static int32_t linux_unlinkat(int directory_fd, const char *guest_path,
     uint32_t flags)
 {
     char host_path[PATH_MAX];
+    struct stat64 before;
+    int forget;
     if ((flags & ~LINUX_AT_REMOVEDIR) != 0) return -EINVAL;
     if (resolve_at(directory_fd, guest_path, 0, 1, host_path,
             sizeof(host_path)) != 0)
         return -(int32_t)linux_errno_number(errno);
-    return linux_host_result((flags & LINUX_AT_REMOVEDIR) != 0 ?
-        rmdir(host_path) : unlink(host_path));
+    forget = owner_last_link(host_path, &before);
+    if (((flags & LINUX_AT_REMOVEDIR) != 0 ?
+            rmdir(host_path) : unlink(host_path)) != 0)
+        return linux_host_result(-1);
+    if (forget) owner_forget(&before);
+    return 0;
 }
 
 static int32_t linux_renameat(int old_directory_fd, const char *old_guest_path,
@@ -941,6 +1087,8 @@ static int32_t linux_renameat(int old_directory_fd, const char *old_guest_path,
 {
     char old_host_path[PATH_MAX];
     char new_host_path[PATH_MAX];
+    struct stat64 before, after;
+    int forget;
     if (resolve_refusing(old_directory_fd, old_guest_path, 0, 1,
             old_host_path, sizeof(old_host_path),
             GUEST_PATH_REFUSE_RENAME) != 0 ||
@@ -948,11 +1096,20 @@ static int32_t linux_renameat(int old_directory_fd, const char *old_guest_path,
             new_host_path, sizeof(new_host_path),
             GUEST_PATH_REFUSE_RENAME) != 0)
         return -(int32_t)linux_errno_number(errno);
-    return linux_host_result(rename(old_host_path, new_host_path));
+    /* A replaced target loses its last link (unless it was the same
+       inode under another name). */
+    forget = owner_last_link(new_host_path, &before);
+    if (rename(old_host_path, new_host_path) != 0)
+        return linux_host_result(-1);
+    if (forget && (lstat64(new_host_path, &after) != 0 ||
+            after.st_dev != before.st_dev || after.st_ino != before.st_ino))
+        owner_forget(&before);
+    return 0;
 }
 
+/* use_effective: AT_EACCESS (fsuid/fsgid) rather than the real ids. */
 static int32_t linux_faccessat(int directory_fd, const char *guest_path,
-    uint32_t mode)
+    uint32_t mode, int use_effective)
 {
     char host_path[PATH_MAX];
     int synthetic;
@@ -964,6 +1121,24 @@ static int32_t linux_faccessat(int directory_fd, const char *guest_path,
         char guest[PATH_MAX];
         int32_t status = synthetic_guest(host_path, guest, sizeof(guest));
         return status != 0 ? status : linux_procfs_access(guest, mode);
+    }
+    if (owner_store_used()) {
+        /* The stored owner and the guest's ids decide (report only); the
+           host still answers a read-only file system or a busy text file
+           for W_OK. */
+        struct stat64 status;
+        int32_t result;
+        if (stat64(host_path, &status) != 0)
+            return -(int32_t)linux_errno_number(errno);
+        guest_owner_apply(&status);
+        result = guest_cred_access(guest_cred_self(),
+            (uint32_t)status.st_mode, (uint32_t)status.st_uid,
+            (uint32_t)status.st_gid, (int)mode, use_effective);
+        if (result == 0 && (mode & W_OK) != 0 &&
+                access(host_path, W_OK) != 0 &&
+                (errno == EROFS || errno == ETXTBSY))
+            return -(int32_t)linux_errno_number(errno);
+        return result;
     }
     return linux_host_result(access(host_path, (int)mode));
 }
@@ -991,7 +1166,9 @@ static int32_t linux_symlinkat(const char *guest_target, int directory_fd,
     if (resolve_at(directory_fd, guest_link, 1, 1, host_link,
             sizeof(host_link)) != 0)
         return -(int32_t)linux_errno_number(errno);
-    return linux_host_result(symlink(guest_target, host_link));
+    if (symlink(guest_target, host_link) != 0) return linux_host_result(-1);
+    linux_owner_created(host_link);
+    return 0;
 }
 
 static int32_t linux_chmodat(int directory_fd, const char *guest_path,
@@ -1026,10 +1203,16 @@ static int32_t linux_fchmod(int descriptor, uint32_t mode)
     return -(int32_t)linux_errno_number(saved_errno);
 }
 
-/* Permission check against a status record, for the AT_EMPTY_PATH forms. */
-static int32_t access_from_status(const struct stat64 *status, uint32_t mode)
+/* Permission check against a status record (owners already overlaid),
+   for the AT_EMPTY_PATH forms. */
+static int32_t access_from_status(const struct stat64 *status, uint32_t mode,
+    int use_effective)
 {
     uint32_t bits;
+    if (owner_store_used())
+        return guest_cred_access(guest_cred_self(), (uint32_t)status->st_mode,
+            (uint32_t)status->st_uid, (uint32_t)status->st_gid, (int)mode,
+            use_effective);
     if (mode == 0 || geteuid() == 0) return 0;
     if (status->st_uid == geteuid()) bits = (status->st_mode >> 6) & 7u;
     else if (status->st_gid == getegid()) bits = (status->st_mode >> 3) & 7u;
@@ -1048,7 +1231,8 @@ static int32_t linux_faccessat2(int directory_fd, const char *guest_path,
     if ((flags & LINUX_AT_EMPTY_PATH) != 0 && guest_path[0] == '\0') {
         int32_t result = linux_host_stat_at(directory_fd, guest_path,
             LINUX_AT_EMPTY_PATH, &status);
-        return result != 0 ? result : access_from_status(&status, mode);
+        return result != 0 ? result : access_from_status(&status, mode,
+            (flags & LINUX_AT_EACCESS) != 0);
     }
     if ((flags & LINUX_AT_SYMLINK_NOFOLLOW) != 0) {
         /* A symbolic link itself is always accessible (mode 0777). */
@@ -1057,13 +1241,15 @@ static int32_t linux_faccessat2(int directory_fd, const char *guest_path,
         if (result != 0) return result;
         if (S_ISLNK(status.st_mode)) return 0;
     }
-    return linux_faccessat(directory_fd, guest_path, mode);
+    return linux_faccessat(directory_fd, guest_path, mode,
+        (flags & LINUX_AT_EACCESS) != 0);
 }
 
 int32_t linux_chown_at(int directory_fd, const char *guest_path,
     uint32_t uid, uint32_t gid, uint32_t at_flags)
 {
     char host_path[PATH_MAX];
+    struct stat64 status;
     int nofollow = (at_flags & LINUX_AT_SYMLINK_NOFOLLOW) != 0;
     if ((at_flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH)) != 0)
         return -EINVAL;
@@ -1073,17 +1259,33 @@ int32_t linux_chown_at(int directory_fd, const char *guest_path,
             if (resolve_at(directory_fd, ".", 0, 0, host_path,
                     sizeof(host_path)) != 0)
                 return -(int32_t)linux_errno_number(errno);
+            if (owner_store_used()) {
+                if (stat64(host_path, &status) != 0)
+                    return -(int32_t)linux_errno_number(errno);
+                return owner_chown(&status, host_path, -1, uid, gid);
+            }
             return linux_host_result(chown(host_path, (uid_t)uid,
                 (gid_t)gid));
         }
         if (guest_fd_is_hidden(directory_fd)) return -EBADF;
         if (procfs_fd(directory_fd)) return -EPERM;
+        if (owner_store_used()) {
+            if (fstat64(directory_fd, &status) != 0)
+                return -(int32_t)linux_errno_number(errno);
+            return owner_chown(&status, 0, directory_fd, uid, gid);
+        }
         return linux_host_result(fchown(directory_fd, (uid_t)uid,
             (gid_t)gid));
     }
     if (resolve_at(directory_fd, guest_path, 0, nofollow, host_path,
             sizeof(host_path)) != 0)
         return -(int32_t)linux_errno_number(errno);
+    if (owner_store_used()) {
+        if ((nofollow ? lstat64(host_path, &status) :
+                stat64(host_path, &status)) != 0)
+            return -(int32_t)linux_errno_number(errno);
+        return owner_chown(&status, host_path, -1, uid, gid);
+    }
     return linux_host_result(nofollow ?
         lchown(host_path, (uid_t)uid, (gid_t)gid) :
         chown(host_path, (uid_t)uid, (gid_t)gid));
@@ -1093,6 +1295,12 @@ static int32_t linux_fchown(int descriptor, uint32_t uid, uint32_t gid)
 {
     if (guest_fd_is_hidden(descriptor)) return -EBADF;
     if (procfs_fd(descriptor)) return -EPERM;
+    if (owner_store_used()) {
+        struct stat64 status;
+        if (fstat64(descriptor, &status) != 0)
+            return -(int32_t)linux_errno_number(errno);
+        return owner_chown(&status, 0, descriptor, uid, gid);
+    }
     return linux_host_result(fchown(descriptor, (uid_t)uid, (gid_t)gid));
 }
 
@@ -1115,15 +1323,16 @@ int32_t linux_mknod_at(int directory_fd, const char *guest_path,
     if (resolve_at(directory_fd, guest_path, 1, 1, host_path,
             sizeof(host_path)) != 0)
         return -(int32_t)linux_errno_number(errno);
-    if (type == LINUX_S_IFIFO)
-        return linux_host_result(mkfifo(host_path, permissions));
-    {
+    if (type == LINUX_S_IFIFO) {
+        if (mkfifo(host_path, permissions) != 0) return linux_host_result(-1);
+    } else {
         int fd = open(host_path, O_WRONLY | O_CREAT | O_EXCL | O_LARGEFILE,
             permissions);
         if (fd < 0) return -(int32_t)linux_errno_number(errno);
         close(fd);
-        return 0;
     }
+    linux_owner_created(host_path);
+    return 0;
 }
 
 static int32_t linux_utimensat(int directory_fd, const char *guest_path,
@@ -1198,8 +1407,11 @@ static int32_t linux_fstatfs64(int descriptor, size_t guest_size,
 static int32_t linux_fstat_fd(int fd, void *guest_status)
 {
     struct stat64 status;
-    if (!linux_procfs_fstat(fd, &status) && fstat64(fd, &status) != 0)
-        return -(int32_t)linux_errno_number(errno);
+    if (!linux_procfs_fstat(fd, &status)) {
+        if (fstat64(fd, &status) != 0)
+            return -(int32_t)linux_errno_number(errno);
+        guest_owner_apply(&status);
+    }
     linux_stat64_store(guest_status, &status);
     return 0;
 }
@@ -1209,6 +1421,8 @@ static int32_t linux_getdents64(int fd, void *guest_buffer, size_t capacity)
     unsigned char *buffer;
     size_t used = 0;
     struct guest_fd_object *object = guest_fd_acquire(fd);
+    struct stat64 directory;
+    int directory_known = 0;
     int32_t result = 0;
 
     if (object == 0) return -EBADF;
@@ -1236,6 +1450,18 @@ static int32_t linux_getdents64(int fd, void *guest_buffer, size_t capacity)
             break;
         }
         if (status == 0) break;
+        /* The owner store's file in the root directory is not the
+           guest's; the directory is looked at only for that name. */
+        if (name[0] == '.' && strncmp(name, GUEST_OWNER_FILE,
+                sizeof(GUEST_OWNER_FILE) - 1) == 0) {
+            if (directory_known == 0)
+                directory_known = fstat64(fd, &directory) == 0 ? 1 : -1;
+            if (directory_known > 0 && guest_owner_hidden(directory.st_dev,
+                    directory.st_ino, name)) {
+                guest_fd_object_directory_advance(object);
+                continue;
+            }
+        }
         name_length = strlen(name) + 1;
         record_length = (19 + name_length + 7) & ~(size_t)7;
         if (record_length > capacity - used) {
@@ -2642,7 +2868,7 @@ void linux_syscall_dispatch(ucontext_t *context)
     case LINUX_NR_FACCESSAT:
         result = linux_faccessat((int32_t)context->uc_mcontext.cpu.gpr[0],
             (const char *)context->uc_mcontext.cpu.gpr[1],
-            context->uc_mcontext.cpu.gpr[2]);
+            context->uc_mcontext.cpu.gpr[2], 0);
         break;
     case LINUX_NR_UTIMENSAT:
         result = linux_utimensat((int32_t)context->uc_mcontext.cpu.gpr[0],
@@ -2737,7 +2963,7 @@ void linux_syscall_dispatch(ucontext_t *context)
     case LINUX_NR_ACCESS:
         result = linux_faccessat(LINUX_AT_FDCWD,
             (const char *)context->uc_mcontext.cpu.gpr[0],
-            context->uc_mcontext.cpu.gpr[1]);
+            context->uc_mcontext.cpu.gpr[1], 0);
         break;
     case LINUX_NR_IOCTL:
         result = linux_ioctl((int)context->uc_mcontext.cpu.gpr[0],

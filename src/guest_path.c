@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "linux_procfs.h"
+#include "guest_owner.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -10,6 +11,16 @@
 
 static char root_path[PATH_MAX];
 static char guest_cwd[PATH_MAX] = "/";
+static struct stat64 root_status;
+
+/* name, in the root directory, is the owner store's (Phase 6 part 3):
+   the guest never sees it.  Cheap unless name starts with the store's. */
+static int owner_store_name(const char *name)
+{
+    return name[0] == '.' && strncmp(name, GUEST_OWNER_FILE,
+        sizeof(GUEST_OWNER_FILE) - 1) == 0 &&
+        guest_owner_hidden(root_status.st_dev, root_status.st_ino, name);
+}
 
 static int normalize_guest_path(const char *path, char *output, size_t size);
 
@@ -97,6 +108,13 @@ restart:
                stop too. */
             if (parent[0] == '\0' && (strcmp(component, "proc") == 0 ||
                     strcmp(component, "sys") == 0)) break;
+            /* The owner store's file is missing to the guest (a name to
+               create; guest_path_lookup refuses the creation). */
+            if (parent[0] == '\0' && owner_store_name(component)) {
+                if (allow_missing_leaf && last) break;
+                errno = ENOENT;
+                return -1;
+            }
             length = snprintf(host_candidate, sizeof(host_candidate), "%s%s/%s",
                 root_path, parent, component);
             if (length < 0 || (size_t)length >= sizeof(host_candidate)) {
@@ -334,6 +352,7 @@ int guest_path_initialize(const char *root)
         return -1;
     }
     if (realpath(root, root_path) == 0) return -1;
+    if (stat64(root_path, &root_status) != 0) return -1;
     return 0;
 }
 
@@ -346,6 +365,7 @@ int guest_path_lookup(const char *host_directory, const char *path,
     char resolved[PATH_MAX];
     char leaf[PATH_MAX];
     int length;
+    int store_leaf = 0;
 
     *synthetic = 0;
     if (path == 0 || path[0] == '\0') {
@@ -384,6 +404,8 @@ int guest_path_lookup(const char *host_directory, const char *path,
         if (resolve_all_symlinks(guest_path, allow_missing_leaf,
                 resolved, sizeof(resolved), &device) != 0) return -1;
         *synthetic = !device && synthetic_guest_path(resolved);
+        store_leaf = !device && resolved[0] == '/' &&
+            strchr(resolved + 1, '/') == 0 && owner_store_name(resolved + 1);
         length = snprintf(host_path, host_path_size, "%s%s",
             device ? "" : root_path, resolved);
     } else if (strcmp(guest_path, "/") == 0) {
@@ -404,12 +426,19 @@ int guest_path_lookup(const char *host_directory, const char *path,
         *synthetic = synthetic_guest_path(resolved) ||
             (strcmp(resolved, "/") == 0 && (strcmp(leaf, "proc") == 0 ||
                 strcmp(leaf, "sys") == 0));
+        store_leaf = strcmp(resolved, "/") == 0 && owner_store_name(leaf);
         length = snprintf(host_path, host_path_size, "%s%s%s%s", root_path,
             resolved, strcmp(resolved, "/") == 0 ? "" : "/", leaf);
     }
     if (length < 0 || (size_t)length >= host_path_size) {
         *synthetic = 0;
         errno = ENAMETOOLONG;
+        return -1;
+    }
+    /* The owner store's own file: missing, and creating it is refused. */
+    if (store_leaf) {
+        *synthetic = 0;
+        errno = allow_missing_leaf ? EACCES : ENOENT;
         return -1;
     }
     return 0;

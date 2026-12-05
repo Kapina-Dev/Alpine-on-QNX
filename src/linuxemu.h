@@ -293,6 +293,9 @@ struct stat64;
 struct statvfs64;
 int32_t linux_host_stat_at(int dirfd, const char *guest_path,
     uint32_t at_flags, struct stat64 *out);
+/* A guest call created host_path (owner store, Phase 6 part 3): record
+   the creator as its owner.  Nothing in host mode. */
+void linux_owner_created(const char *host_path);
 int32_t linux_chown_at(int dirfd, const char *path, uint32_t uid,
     uint32_t gid, uint32_t at_flags);
 int32_t linux_mknod_at(int dirfd, const char *path, uint32_t mode,

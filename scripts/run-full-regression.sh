@@ -54,6 +54,7 @@ run_suite run-linuxemu-smoke
 run_suite run-loader-negative-tests
 run_suite run-dynamic-smoke
 run_suite run-filesystem-smoke
+run_suite run-owner-smoke
 # The release gate may not skip the Python /proc test (only the procfs
 # suite reads this variable).
 PROCFS_REQUIRE_PYTHON=1

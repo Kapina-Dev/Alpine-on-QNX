@@ -1,5 +1,6 @@
 #include "linuxemu.h"
 #include "guest_cred.h"
+#include "guest_owner.h"
 #include "linux_diagnostics.h"
 #include "guest_fd.h"
 
@@ -110,6 +111,10 @@ int main(int argc, char **argv)
         linux_diag_runtime_initialize();
         if (enabled) guest_signal_diagnostics_initialize();
     }
+    /* The rootfs's owner store (nothing in host mode; when it can't be
+       used, owners read 0:0 and it says so in diagnostics, so after
+       they start). */
+    if (root != 0) (void)guest_owner_open(guest_path_root());
     /* Signals pending at the old image's execve, pending again under the
        inherited blocked set; the probe below must not unblock them. */
     guest_signal_restore_pending(getenv("LINUXEMU_GUEST_PENDING"));

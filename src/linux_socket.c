@@ -777,6 +777,9 @@ static int32_t address_call(uint32_t number, uint32_t *arguments)
                 bound_name_record(
                     ((const struct sockaddr_un *)&address)->sun_path,
                     guest_name);
+                /* The new socket node belongs to the binder. */
+                linux_owner_created(
+                    ((const struct sockaddr_un *)&address)->sun_path);
             }
             return 0;
         }
