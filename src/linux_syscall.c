@@ -227,6 +227,7 @@
 #define LINUX_AT_REMOVEDIR 0x200u
 #define LINUX_AT_SYMLINK_FOLLOW 0x400u
 #define LINUX_CAP_CHOWN 0
+#define LINUX_CAP_FOWNER 3
 #define LINUX_O_CREAT 0x00000040u
 #define LINUX_O_EXCL 0x00000080u
 #define LINUX_O_DIRECTORY 0x00004000u
@@ -836,7 +837,8 @@ static void owner_record_created(const char *host_path,
         }
     }
     if (uid == 0 && gid == 0) owner_forget(status);
-    else (void)guest_owner_set(status->st_dev, status->st_ino, uid, gid);
+    else if (guest_owner_on_rootfs(status->st_dev))
+        (void)guest_owner_set(status->st_dev, status->st_ino, uid, gid);
 }
 
 void linux_owner_created(const char *host_path)
@@ -860,10 +862,13 @@ static int owner_last_link(const char *host_path, struct stat64 *status)
 /* Linux's chown (fs/open.c chown_common, fs/attr.c chown_ok/chgrp_ok) on
    the store.  status is the target's host stat (not overlaid); host_path
    or (when 0) fd names it for the mode change.  -1 keeps a value.  Who may
-   chown is checked only to give Linux's result code.  A non-directory
+   chown is checked only to give Linux's result code.  A file off the
+   rootfs device keeps no entry (stat there follows the off-rootfs rule):
+   its chown succeeds by the same rules and stores nothing.  On any
+   success, -1,-1 included, a file that is not a directory or a symlink
    loses setuid, and setgid when group-executable, whatever the caller's
-   capabilities (Linux 5.15), through QNX chmod, which the QNX user may
-   always do. */
+   capabilities (Linux 5.15 chown_common: ATTR_KILL_SUID/SGID), through
+   QNX chmod, which the QNX user may always do. */
 static int32_t owner_chown(const struct stat64 *status, const char *host_path,
     int fd, uint32_t uid, uint32_t gid)
 {
@@ -883,15 +888,24 @@ static int32_t owner_chown(const struct stat64 *status, const char *host_path,
             !(owner && (gid == (uint32_t)view.st_gid ||
                 guest_cred_in_group(c, gid))))
         return -EPERM;
-    if (uid == GUEST_CRED_KEEP && gid == GUEST_CRED_KEEP) return 0;
-    result = guest_owner_set(status->st_dev, status->st_ino,
-        uid == GUEST_CRED_KEEP ? (uint32_t)view.st_uid : uid,
-        gid == GUEST_CRED_KEEP ? (uint32_t)view.st_gid : gid);
-    if (result != 0) return result;
     mode = status->st_mode;
-    if (S_ISDIR(mode) || S_ISLNK(mode)) return 0;
-    if ((mode & S_ISUID) != 0) kill |= S_ISUID;
-    if ((mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP)) kill |= S_ISGID;
+    if (!S_ISDIR(mode) && !S_ISLNK(mode)) {
+        if ((mode & S_ISUID) != 0) kill |= S_ISUID;
+        if ((mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP))
+            kill |= S_ISGID;
+    }
+    /* The bits' removal is a mode change: Linux's setattr_prepare wants
+       the owner or CAP_FOWNER for it, and refuses the whole call. */
+    if (kill != 0 && !owner &&
+            !guest_cred_capable(c, LINUX_CAP_FOWNER))
+        return -EPERM;
+    if ((uid != GUEST_CRED_KEEP || gid != GUEST_CRED_KEEP) &&
+            guest_owner_on_rootfs(status->st_dev)) {
+        result = guest_owner_set(status->st_dev, status->st_ino,
+            uid == GUEST_CRED_KEEP ? (uint32_t)view.st_uid : uid,
+            gid == GUEST_CRED_KEEP ? (uint32_t)view.st_gid : gid);
+        if (result != 0) return result;
+    }
     if (kill != 0) {
         mode_t next = (mode & 07777) & ~kill;
         (void)(host_path != 0 ? chmod(host_path, next) : fchmod(fd, next));
@@ -970,7 +984,14 @@ static int32_t linux_open_path(int directory_fd, const char *guest_path,
         struct stat64 status;
         int created = 1;
         fd = open(host_path, host_flags | O_EXCL, (mode_t)(mode & 07777u));
-        if (fd < 0 && errno == EEXIST && (host_flags & O_EXCL) == 0) {
+        /* Without the guest's O_EXCL the probe decides nothing: whatever
+           it failed with (EEXIST, or EROFS or EACCES that QNX may report
+           before EEXIST), the guest's own flags give the result and the
+           file counts as not created.  A file deleted between the probe
+           and that open is created there unrecorded and reads 0:0, wrong
+           only for a non-root creator: acceptable, owners are report
+           only. */
+        if (fd < 0 && (host_flags & O_EXCL) == 0) {
             created = 0;
             fd = open(host_path, host_flags, (mode_t)(mode & 07777u));
         }

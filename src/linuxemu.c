@@ -112,9 +112,9 @@ int main(int argc, char **argv)
         if (enabled) guest_signal_diagnostics_initialize();
     }
     /* The rootfs's owner store (nothing in host mode; when it can't be
-       used, owners read 0:0 and it says so in diagnostics, so after
-       they start). */
-    if (root != 0) (void)guest_owner_open(guest_path_root());
+       used, or there is no rootfs, owners read 0:0 and it says so in
+       diagnostics, so after they start). */
+    (void)guest_owner_open(root != 0 ? guest_path_root() : 0);
     /* Signals pending at the old image's execve, pending again under the
        inherited blocked set; the probe below must not unblock them. */
     guest_signal_restore_pending(getenv("LINUXEMU_GUEST_PENDING"));

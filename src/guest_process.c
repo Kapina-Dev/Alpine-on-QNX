@@ -146,6 +146,7 @@ int guest_process_pid_initialize(void)
     int threaded = 0, error;
     guest_pid_set_identity(guest_process_identity);
     guest_futex_table_set_identity(guest_process_identity);
+    guest_owner_set_identity(guest_process_identity);
     if (value != 0 && value[0] != '\0') {
         /* "<id>", or "<id>+" when the old image had other threads. */
         char *end;

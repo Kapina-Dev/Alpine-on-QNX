@@ -34,11 +34,28 @@ mkdir -p "$output_dir"
 cp "$project_dir/guest-tests/fixtures/owner-store-armhf" \
     "$alpine_root$fixture_copy" || exit 2
 
+# The fixture's skip lines: the device keeps setgid on directories and
+# setuid/setgid on files (Task 1 probe), so a skip of those checks is a
+# failure; a freed inode not seen reused is only worth a warning.
+check_skips()
+{
+    if grep -q 'setgid-dir=unsupported\|suid-bits=unsupported' "$1"; then
+        echo "owner-smoke: a mode-bit check was skipped" >&2
+        exit 1
+    fi
+    if grep -q 'reuse=unseen' "$1"; then
+        echo "owner-smoke: warning: inode reuse not seen ($(grep -c \
+            'reuse=unseen' "$1") checks skipped)"
+    fi
+}
+
 echo "=== owner guest: owner-store ==="
-run_fixture
+run_fixture > "$output_dir/main.out"
 status=$?
+cat "$output_dir/main.out"
 echo "owner-store exit=$status expected=0"
 test "$status" -eq 0 || exit "$status"
+check_skips "$output_dir/main.out"
 
 echo "=== owner guest: native delete heals (phase1, rm, phase2) ==="
 run_fixture phase1 > "$output_dir/phase1.out"
@@ -70,10 +87,12 @@ while [ "$n" -lt 50 ]; do
     n=$((n + 1))
 done
 rm -f "$alpine_root$heal_path" || exit 2
-run_fixture phase2 "$heal_ino" "$native"
+run_fixture phase2 "$heal_ino" "$native" > "$output_dir/phase2.out"
 status=$?
+cat "$output_dir/phase2.out"
 echo "phase2 exit=$status expected=0"
 test "$status" -eq 0 || exit "$status"
+check_skips "$output_dir/phase2.out"
 
 echo "=== owner guest: LINUXEMU_GUEST_UID=host shows QNX owners ==="
 mkdir -p "$alpine_root/tmp/owner-host" || exit 2

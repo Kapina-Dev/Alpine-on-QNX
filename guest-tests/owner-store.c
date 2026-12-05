@@ -23,7 +23,10 @@
  *   12 access(R_OK) of a mode-0000 file is 0 for root; a dropped child's
  *     access(R_OK) of a 0600 0:0 file is EACCES, yet open(O_RDONLY) works
  *     (report only)
- *   13 chown of a mode 06755 file clears setuid and setgid
+ *   11 also: chown of /dev/null (off the rootfs) works, still 0:0
+ *   13 chown of a mode 06755 file clears setuid and setgid, chown(f, -1,
+ *     -1) included
+ *   14 open(O_CREAT) of an existing file in a mode 0555 directory works
  * Prints owner_store=ok.
  *
  * Check 9 (native delete heals) and 8b (unlink forgot the entry, seen
@@ -320,6 +323,9 @@ int main(int argc, char **argv)
 
     /* 11 */
     want_owner("/dev/null", 1, 0, 0, 11);
+    /* Off the rootfs: chown succeeds, stores nothing, still reads 0:0. */
+    if (chown("/dev/null", 10001, 10002) != 0) fail(11);
+    want_owner("/dev/null", 1, 0, 0, 11);
 
     /* 12 */
     make_file(DIR_ "/zero", 0000, 12);
@@ -336,6 +342,16 @@ int main(int argc, char **argv)
     if ((st.st_mode & 06000) != 06000) {
         printf("suid-bits=unsupported (check 13 skipped)\n");
     } else {
+        /* chown(-1, -1) clears them too (Linux 5.15 chown_common). */
+        if (chown(DIR_ "/suid", (uid_t)-1, (gid_t)-1) != 0) fail(13);
+        if (stat(DIR_ "/suid", &st) != 0) fail(13);
+        if ((st.st_mode & 06000) != 0) {
+            fprintf(stderr, "owner-store: mode %o after chown(-1, -1)\n",
+                (unsigned)st.st_mode);
+            errno = 0;
+            fail(13);
+        }
+        if (chmod(DIR_ "/suid", 06755) != 0) fail(13);
         if (chown(DIR_ "/suid", 10001, (gid_t)-1) != 0) fail(13);
         if (stat(DIR_ "/suid", &st) != 0) fail(13);
         if ((st.st_mode & 06000) != 0) {
@@ -345,6 +361,19 @@ int main(int argc, char **argv)
             fail(13);
         }
     }
+
+    /* 14: open(O_CREAT) of an existing file in a directory QNX won't let
+       the QNX user create in: opened (the O_EXCL probe's error, EEXIST
+       or not, never decides). */
+    if (mkdir(DIR_ "/ro", 0755) != 0) fail(14);
+    make_file(DIR_ "/ro/f", 0644, 14);
+    if (chmod(DIR_ "/ro", 0555) != 0) fail(14);
+    {
+        int fd = open(DIR_ "/ro/f", O_RDWR | O_CREAT, 0644);
+        if (fd < 0) fail(14);
+        close(fd);
+    }
+    if (chmod(DIR_ "/ro", 0755) != 0) fail(14);
 
     if (system("rm -rf " DIR_) != 0) fail(9);
     printf("owner_store=ok\n");
