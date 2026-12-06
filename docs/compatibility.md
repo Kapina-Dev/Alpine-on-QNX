@@ -1,4 +1,4 @@
-# Linuxemu v0.1.8 compatibility
+# Linuxemu v0.1.9 compatibility
 
 Linuxemu runs 32-bit ARM Linux applications directly on the ARM CPU of a
 BlackBerry 10 phone and translates their Linux system calls to QNX.
@@ -41,6 +41,10 @@ smoke), Thumb programs and libraries including stripped ones, a synthetic
 `/proc` and `/sys` (htop, procps and fastfetch run), and the network
 interfaces through `getifaddrs`, `SIOCGIF*` ioctls, `/proc/net` and a
 read-only `NETLINK_ROUTE` socket.
+Since 0.1.9 it also covers device-wide Linux-sized pids and tids, futexes
+shared between processes, robust mutexes and a pausing `vfork`, guest user
+and group ids (the guest starts as root) with capabilities, and reported
+file owners kept in a per-rootfs store.
 
 The 0.1.6 core adds a Linux-style descriptor table: `RLIMIT_NOFILE` is
 virtual (744 on the Passport since Phase 3 part 1, which reserves 256
