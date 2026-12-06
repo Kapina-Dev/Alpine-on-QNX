@@ -1221,9 +1221,8 @@ bare fork (inside the 5% budget), find and `ls -lR` within noise.
 **Known gaps** (`docs/compatibility.md`, "Guest user and group ids, and
 the owner store"): owners are reported, never enforced; a file deleted
 outside Linuxemu leaves its entry until a guest creates a file on the
-reused inode; copying or moving the rootfs resets the store; the store's
-stability across a reboot (the rootfs `st_dev`) is assumed, not yet
-verified.
+reused inode; copying or moving the rootfs resets the store. The store
+survives a reboot (checked 2026-12-06).
 
 ## Phase 7: filesystem and networking depth
 

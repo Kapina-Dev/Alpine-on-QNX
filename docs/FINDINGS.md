@@ -3535,3 +3535,21 @@ fix and passes after it.
 Results: `guest-owner-test` 29 cases ok, `--storm` three times ok,
 `guest-cred-test` and `guest-pid-test` ok; owner, cred, filesystem and
 process smokes pass; warning-free build.
+
+## 2026-12-06 — Phase 6 part 3 final validation (Passport, devuser)
+
+On the final core (after the final-review fix wave; cksum 3634826445):
+
+- Full regression: 21 suites, `linuxemu_full_regression_failures=0`
+  (`rootfs_world_restore=ok`). Run with `TMPDIR` in the dev tree: until the
+  next reboot the device's `/tmp` had turned into a plain `root:nto 755`
+  directory (normally a symlink to `/dev/shmem`), so `sh` here-documents
+  and `sort` could not create temporary files. A reboot restored the
+  symlink.
+- Android gate: `android_cred=ok`, `android_futex=ok`,
+  `android_gate_failures=0`.
+- `ls -lR /usr` in the test rootfs, 10 alternated rounds: medians 1.91 s
+  (pre-part core) and 1.83 s (new core), within the 5% budget.
+- Reboot check: a file chowned to 10001:10002 kept its owner across a
+  reboot; the rootfs `st_dev` stayed 0x2800 and no `owner-store-reset`
+  was logged, so the store's key is stable across reboots.

@@ -1069,8 +1069,8 @@ owner.
 - Copying or moving the rootfs resets the store (`owner-store-reset`): the
   inodes (and perhaps `st_dev`) change, so the old entries no longer match;
   everything reads root-owned until `chown`ed again. The store keys on the
-  rootfs's `st_dev` (0x2800 on the Passport); that it is stable across
-  reboots is assumed and was not verified at the time of writing.
+  rootfs's `st_dev` (0x2800 on the Passport), which stays the same across
+  reboots (checked 2026-12-06).
 - A native copy of the store (or of a rootfs) is safe only with no
   Linuxemu process running: on QNX, `read()` of the store may not see
   writes made through another process's shared mapping until `msync`. A
