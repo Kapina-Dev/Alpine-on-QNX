@@ -3553,3 +3553,107 @@ On the final core (after the final-review fix wave; cksum 3634826445):
 - Reboot check: a file chowned to 10001:10002 kept its owner across a
   reboot; the rootfs `st_dev` stayed 0x2800 and no `owner-store-reset`
   was logged, so the store's key is stable across reboots.
+
+## 2026-12-06 — Node.js start-up: conditional TPIDRURO reads (Passport, devuser)
+
+**Symptom:** every `node` run died at start-up with `fatal signal=0x0000000b
+pc=0x…688 address=0x00000000`, after `madvise` `ENOSYS`, one refused
+`mremap` and `membarrier` `EINVAL`. The roadmap blamed V8's memory calls.
+
+**What the trace showed:** the `…688` fault is not the first one. A
+syscall trace ends with Node's own SIGSEGV handler at work:
+`rt_sigaction(SIGSEGV, SIG_DFL)`, `statx`/`fcntl` on fds 0–2 (Node's
+`ResetStdio`), `rt_sigprocmask`, `tkill(self, SIGSEGV)`. The re-raised
+signal (si_code `SI_USER`, so address 0) arrived at a pc outside guest
+executable memory, so the trap handler reported it as fatal instead of
+delivering it. A debug core that logs every guest SIGSEGV before
+delivery found the real fault: guest pc `0x20e56eb8` (node at bias
+`0x20000000`, so file offset `0xe56eb8`), `SEGV_MAPERR` at address 8:
+
+```
+mrcne p15, 0, r2, c13, c0, 3   @ 0x1e1d2f70
+ldrne r1, [pc, #12]            @ 8
+strne r3, [r2, r1]             @ r2 = 0
+```
+
+**Cause:** the patcher matched only `0xee1d0f70` under mask `0xffff0fff`,
+that is condition AL. GCC emits conditional TPIDRURO reads for V8's
+thread-locals: Node 24.22.3's executable segment has 683 AL reads (all
+patched, `sites=684` with the svc) and 42 conditional ones (41 `mrcne`,
+1 `mrceq` in `trap_handler::g_thread_in_wasm_code` access), every one
+real code (40 after `cmp r3, #0`, two in conditional chains). Unpatched,
+they run natively and read QNX's TPIDRURO, here 0.
+
+**Fix:** `arm_is_tpidruro_read()` (`code_map.h`) matches any condition but
+0xf (`mrc2`), and is used by `arm_patch_range`, `arm_patch_candidate`, the
+stripped decoder's undecoded-site check and `code-map-compare`. The trap
+applies an ARM site's condition to the guest's NZCV (`arm_condition_passed`)
+and writes Rt only when it passes; the pc advances either way and the flags
+are untouched. Thumb sites are unchanged (their original reads as AL; an IT
+block's condition is still not checked, as before).
+
+**Tests:** `tls-conditional` (smoke) checks eq/ne/hi/ls/lt/ge reads with
+passing and failing conditions and that the flags survive: exit 4 on the
+old core (`mrceq` returned QNX's value), 0 now. `code-map-test` gains the
+matcher's cases (`mrc2`, TPIDRURW and `mcr` don't match).
+
+**Result:** `node -e 'console.log(1+1)'` prints `2`; the Node corpus entry
+passes every stage (`compatible=yes`). `madvise` (`MADV_DONTFORK`,
+`ENOSYS`), the `mremap` grow-in-place without `MREMAP_MAYMOVE` and
+`membarrier(REGISTER_PRIVATE_EXPEDITED)` are still reported but Node
+copes with all three; they were never the blocker.
+
+## 2026-12-06 — Node.js HTTPS: TCP_KEEPINTVL and TCP_KEEPCNT (Passport, devuser)
+
+**Symptom:** Claude Code 2.1.112 (the last pure-JavaScript release) on
+Node 24 reported `ENOPROTOOPT`. Trace: `setsockopt(fd, SOL_TCP, 5)`
+(`TCP_KEEPINTVL`) returned -92, after `TCP_KEEPIDLE` (4) succeeded. libuv
+sets idle, interval and count whenever Node enables keepalive, and fails
+the call on any error.
+
+**Native probe** (`setsockopt`/`getsockopt` on a TCP socket, options 3–8):
+QNX accepts only 4 (`TCP_KEEPALIVE`, the idle time); 3, 5, 6, 7 and 8 fail
+`ENOPROTOOPT`. The interval and count are system-wide sysctls:
+`net.inet.tcp.keepintvl = 150` (half-second ticks, 75 s),
+`net.inet.tcp.keepcnt = 8`, `net.inet.tcp.keepidle = 14400`.
+
+**Fix:** `tcp_keepalive_tuning` (`linux_socket.c`) accepts a valid
+interval or count on a TCP socket without applying it and reads back the
+sysctl value; out of range is `EINVAL`, and a socket without
+`TCP_KEEPALIVE` gets the host's error. Test `tcp-keepalive-syscalls`
+(network smoke): exit 4 before, 0 after. Node's
+`https.get('https://example.com/')` returns 200.
+
+Also seen in the same runs, not fixed: `sched_yield` returns `ENOSYS`
+(Node, once), and ripgrep's `mmap` with `MAP_STACK` (0x20000) is refused
+as `mmap-flags`.
+
+## 2026-12-06 — Node.js fetch: madvise(MADV_DONTNEED) (Passport, devuser)
+
+**Symptom:** `fetch()` in Node 24 (undici, whose HTTP parser is
+WebAssembly) aborted: `# Fatal error in , line 0 / # Check failed: 0 ==
+ret.`, process terminated SIGTRAP at node offset `0x6c5414` (`OS::Abort`).
+
+**Trace:** the last failing call before the abort is
+`madvise(0x5b404000, 0x8000, MADV_DONTNEED)` → `ENOSYS`, from
+`v8::base::PageAllocator::DiscardSystemPages` (node `0x6c6470`), which calls
+`V8_Fatal` on any non-zero return. The memory had just been mapped
+`PROT_NONE` and `mprotect`ed read-write-execute (WebAssembly code space).
+Start-up's own `madvise` calls (`MADV_DONTFORK`, `ENOSYS`) were ignored by
+V8, which is why plain `node -e` never hit this.
+
+**Fix:** `linux_madvise` (`linux_syscall.c`). `MADV_DONTNEED` maps fresh
+lazily-committed anonymous pages (`MAP_FIXED | MAP_LAZY`) over each private
+anonymous run with its recorded protection and forgets patch sites there;
+a check pass first refuses the whole call (`EINVAL`, `madvise-kind`) if any
+run is file-backed private, the main stack or ELF-loaded, and an untracked
+hole is `ENOMEM`. Shared mappings keep their data. Hints succeed without
+effect; other advice is `EINVAL` (`madvise-advice`).
+`guest_memory_runtime_advice_kind` reports each run's kind and protection.
+
+**Tests:** `madvise-syscalls` (smoke): DONTNEED zeroes only its page and
+leaves it writable, a read-only page reads zero too, hints keep data,
+unaligned start and `MADV_REMOVE` are `EINVAL`, a hole is `ENOMEM`, length 0
+succeeds, shared anonymous memory keeps its data. Exit 2 on the previous
+core, 0 now. `fetch` to four HTTPS hosts returns their status codes (first
+request about 13 s while V8 compiles the parser).

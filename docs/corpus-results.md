@@ -465,3 +465,35 @@ host `kill -0` of a guest pid (`worker not replaced after reload (first
 313, now 372)`). After the harness fix nginx alone passed every stage.
 The same ten apps are compatible; Node.js still fails at start-up
 (SIGSEGV at address 0, V8's memory set-up).
+
+## v0.2.0: 2026-12-06
+
+- **Device:** Passport, QNX 8.0.0, as the ordinary user, on battery.
+- **Linuxemu:** master `c1442f8` plus the conditional TPIDRURO, TCP
+  keepalive and `madvise` changes, core sha256
+  `9349972bba6313a7f1d288790fbaa6c8c8326121729366b1909945d8e8b6149e`
+  (cksum `2288633546`).
+- **Rootfs, packages, harness:** unchanged from the 2026-11-17 baseline
+  (Node 24.22.3).
+
+```text
+apk install=pass startup=pass basic=pass concurrent=pass shutdown=pass compatible=yes unsupported=0
+busybox install=pass startup=pass basic=pass concurrent=pass shutdown=pass compatible=yes unsupported=1
+gcc-make install=pass startup=pass basic=pass concurrent=pass shutdown=pass compatible=yes unsupported=0
+git install=pass startup=pass basic=pass concurrent=pass shutdown=pass compatible=yes unsupported=0
+inotify-tools install=pass startup=pass basic=pass concurrent=pass shutdown=pass compatible=yes unsupported=0
+nginx install=pass startup=pass basic=pass concurrent=pass shutdown=pass compatible=yes unsupported=1
+node install=pass startup=pass basic=pass concurrent=pass shutdown=pass compatible=yes unsupported=2
+python install=pass startup=pass basic=pass concurrent=pass shutdown=pass compatible=yes unsupported=1
+redis install=pass startup=pass basic=pass concurrent=pass shutdown=pass compatible=yes unsupported=1
+sqlite install=pass startup=pass basic=pass concurrent=pass shutdown=pass compatible=yes unsupported=0
+vim install=pass startup=pass basic=pass concurrent=pass shutdown=pass compatible=yes unsupported=0
+corpus apps=11 compatible=11
+```
+
+Every app is compatible for the first time. Node's start-up crash was V8's
+conditional TLS reads, not `madvise` or `mremap` (FINDINGS, "Node.js
+start-up"). Its two unsupported calls are `membarrier` (`membarrier-cmd`)
+and `mremap` (`mremap-kind`), which Node copes with; `madvise` is no longer
+reported. On the core with only the TLS fix, Node alone also passed every
+stage (`unsupported=3`, `madvise` `ENOSYS` included).
