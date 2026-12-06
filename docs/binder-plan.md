@@ -1,5 +1,8 @@
 # Binder for Linuxemu — Approach and Plan
 
+> **Shelved 2026-12-06 with the Android track** (`docs/android-track.md`).
+> Kept for reference; nothing here is scheduled.
+
 > The binder workstream of the Android track. It replaces the earlier
 > "Option A first" binder plan in `docs/capability-roadmap.md` (Phase 9) and
 > `ANDROID6_PLAN.md` (B2). Read `docs/FINDINGS.md` first. Keep external
