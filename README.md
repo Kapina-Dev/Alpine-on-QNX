@@ -34,7 +34,7 @@ start-up, a basic workload, a concurrent workload, and clean shutdown:
 | inotify-tools | ✅ works | `inotify` on QNX's native one; events arrive about 250 ms late (limits in [compatibility.md](docs/compatibility.md)) |
 | Redis | ✅ works | |
 | nginx | ✅ works | Serves, times out an idle client, reloads twice and stops. Its worker channel uses `FIOASYNC`, which works on unix sockets |
-| Node.js | ❌ not yet | Stops at start-up |
+| Node.js 24 | ✅ works | Files, and an HTTP server under 10 concurrent clients that stops cleanly on SIGTERM (since v0.2.0; earlier releases crash at start-up) |
 
 tmux 3.7 also works, attached and detached, in Term49 and over SSH, and
 libuv 1.52.1's own event-loop tests pass (the 158-test subset Linuxemu gates
@@ -48,7 +48,7 @@ Passport. See
 You need a BlackBerry 10 phone with BerryCore by sw7ft installed. Run these as the ordinary Term49 or SSH user:
 
 ```sh
-wget -O /tmp/install-linuxemu.sh https://github.com/Kapina-Dev/Alpine-on-QNX/releases/download/v0.1.9/install-linuxemu.sh
+wget -O /tmp/install-linuxemu.sh https://github.com/Kapina-Dev/qnx-subsystem-for-linux/releases/latest/download/install-linuxemu.sh
 sh /tmp/install-linuxemu.sh
 . ~/.profile
 alpinx
@@ -107,7 +107,7 @@ contained modern syscalls such as `pipe2`, `dup3` and full `eventfd`, then
 `epoll`, `timerfd`, `signalfd` and `inotify` (all landed; Redis and
 inotify-tools now run), then socket async I/O (`FIOASYNC`, `F_SETOWN`,
 `SIGIO`, on unix sockets only; nginx now runs, and libuv's event-loop tests
-pass), and next Node.js's start-up crash.
+pass), then Node.js's start-up crash (fixed: V8's conditional TLS reads).
 
 ## Development
 

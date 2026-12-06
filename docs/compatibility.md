@@ -1,4 +1,4 @@
-# Linuxemu v0.1.9 compatibility
+# Linuxemu v0.2.0 compatibility
 
 Linuxemu runs 32-bit ARM Linux applications directly on the ARM CPU of a
 BlackBerry 10 phone and translates their Linux system calls to QNX.
@@ -45,6 +45,9 @@ Since 0.1.9 it also covers device-wide Linux-sized pids and tids, futexes
 shared between processes, robust mutexes and a pausing `vfork`, guest user
 and group ids (the guest starts as root) with capabilities, and reported
 file owners kept in a per-rootfs store.
+Since 0.2.0 it also handles conditional ARM thread-pointer reads (V8's
+`mrcne`), `madvise` (`MADV_DONTNEED` zeroes private anonymous memory) and
+the TCP keepalive interval and count, which together let Node.js 24 run.
 
 The 0.1.6 core adds a Linux-style descriptor table: `RLIMIT_NOFILE` is
 virtual (744 on the Passport since Phase 3 part 1, which reserves 256
@@ -1111,6 +1114,24 @@ Limits of the Phase 2 calls:
 - Signals 16 and 48 to 64 have no QNX number. Their actions can be queried
   and stored, but sending one (`kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`)
   returns `EINVAL`.
+- `madvise`: `MADV_DONTNEED` maps fresh zero pages over private anonymous
+  memory, keeping its protection, as Linux zeroes it; shared mappings keep
+  their data, as on Linux. On file-backed private memory, the main stack
+  and ELF-loaded segments it returns `EINVAL` (Linux would re-read the file
+  or zero the stack). `NORMAL`, `RANDOM`, `SEQUENTIAL`, `WILLNEED`, `FREE`,
+  `DONTFORK`, `DOFORK`, `DONTDUMP`, `DODUMP`, `COLD` and `PAGEOUT` succeed
+  without effect, so a child after `fork` still gets a copy of `DONTFORK`
+  memory. Other advice returns `EINVAL`. A guest `munmap` and `mmap`
+  racing with `MADV_DONTNEED` on the same range is not serialised.
+- TCP keepalive: `TCP_KEEPIDLE` sets QNX's per-socket idle time
+  (`TCP_KEEPALIVE`). QNX has no per-socket probe interval or count, so
+  `TCP_KEEPINTVL` (1 to 32767) and `TCP_KEEPCNT` (1 to 127) are accepted
+  but not applied, and reading either returns the system-wide value
+  (`net.inet.tcp.keepintvl` in seconds, 75 on the Passport;
+  `net.inet.tcp.keepcnt`, 8). Out-of-range values return `EINVAL`, and a
+  socket that isn't TCP gets the host's error (`ENOPROTOOPT` on a unix
+  socket, where Linux returns `EOPNOTSUPP`). libuv sets both whenever
+  Node enables keepalive (every HTTPS request through the default agent).
 - `membarrier` supports no commands: `QUERY` returns 0 and every other
   command returns `EINVAL`, so libc falls back to its signal-based method.
 - `mremap` handles plain anonymous guest memory that was never executable.

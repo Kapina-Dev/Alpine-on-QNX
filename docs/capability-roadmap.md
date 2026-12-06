@@ -1232,7 +1232,7 @@ probe.
 
 ## Phase 8: application-driven releases
 
-Releases stayed in the 0.1 series. What shipped:
+Releases stayed in the 0.1 series until Node.js ran (v0.2.0). What shipped:
 
 | Release | Date | Capability |
 | --- | --- | --- |
@@ -1240,12 +1240,13 @@ Releases stayed in the 0.1 series. What shipped:
 | v0.1.7 | 2026-11-21 | eventfd, epoll, timerfd, signalfd, inotify, socket async I/O; nginx, Redis, libuv |
 | v0.1.8 | 2026-11-29 | JIT safety, Thumb and stripped binaries; synthetic `/proc` and `/sys`; network interfaces |
 | v0.1.9 | 2026-12-06 | Device-wide pids, shared futexes, `vfork`; guest root with real ids and file owners; installer DNS |
+| v0.2.0 | 2026-12-06 | Node.js: conditional TLS reads, `madvise`, TCP keepalive tuning |
 
 Next:
 
 | Release | Capability |
 | --- | --- |
-| next | Node.js (V8's `madvise`/`mremap` needs), Phase 6 part 4, a live guest `resolv.conf` |
+| next | Phase 6 part 4, a live guest `resolv.conf` |
 | later | Phase 7 filesystem and networking depth |
 | v1.0 | The near-term workload matrix passing, a documented application matrix, a stable installer |
 
@@ -1327,7 +1328,9 @@ as root or make package compatibility depend on root access.
 [done] Process/sync depth parts 1-3: pids, shared futexes, vfork,
        guest credentials and file owners (Phase 6)
         |
-Node.js (V8 memory calls)  +  Phase 6 part 4 (sessions, waitid, itimers)
+[done] Node.js start-up (conditional TLS reads)
+        |
+Phase 6 part 4 (sessions, waitid, itimers)
         |
 Phase 7 filesystem and networking depth
         |
@@ -1344,9 +1347,9 @@ Linuxemu regression remains green.
 
 That target is ambitious but achievable within Linuxemu's user-space design.
 
-**Status (v0.1.9, 2026-12-06):** nginx, Redis, Git, Vim and SQLite pass in
-the corpus; Python passes, including `multiprocessing` (asyncio has no
-check of its own yet); GCC works in practice (the guest builds the test
-fixtures) but isn't a corpus entry; Node.js fails at start-up on V8's
-`madvise`/`mremap` use. Next: Node.js, and corpus entries for GCC and
-Python asyncio.
+**Status (v0.2.0, 2026-12-06):** all 11 corpus apps are compatible:
+nginx, Node.js, Redis, Git, Vim, SQLite, Python (including
+`multiprocessing`; asyncio has no check of its own yet), GCC and make,
+inotify-tools, BusyBox and apk. Node.js's start-up crash was V8's
+conditional TLS reads (`mrcne`), not `madvise` or `mremap` (FINDINGS,
+"Node.js start-up"). Next: a corpus check for Python asyncio.
