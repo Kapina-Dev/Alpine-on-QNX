@@ -128,6 +128,15 @@ int guest_memory_runtime_is_plain(uintptr_t address, size_t length);
    changes, clipped to limit. */
 int guest_memory_runtime_anonymous_at(uintptr_t address, uintptr_t limit,
     uintptr_t *run_end);
+/* madvise's view of the runtime mapping at address: private anonymous
+   (*protection set from its permissions), shared (MAP_SHARED file or
+   anonymous), other tracked memory (file-backed private, the main stack),
+   or untracked; *run_end is the end of that mapping (or of the untracked
+   gap), clipped to limit. */
+enum { GUEST_ADVICE_UNTRACKED, GUEST_ADVICE_PRIVATE_ANONYMOUS,
+    GUEST_ADVICE_SHARED, GUEST_ADVICE_OTHER };
+int guest_memory_runtime_advice_kind(uintptr_t address, uintptr_t limit,
+    uintptr_t *run_end, int *protection);
 void guest_memory_runtime_unmap(uintptr_t address, size_t length);
 void guest_memory_after_fork(void);
 /* The futex identity of the guest word at address (Linux's rules for a

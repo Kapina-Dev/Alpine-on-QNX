@@ -2358,6 +2358,80 @@ static int32_t linux_munmap_runtime(uintptr_t address, size_t length)
     return 0;
 }
 
+#define LINUX_NR_MADVISE 220
+#define LINUX_MADV_DONTNEED 4u
+
+/* madvise. MADV_DONTNEED must leave private anonymous memory reading as
+   zeros (V8 aborts when it fails): fresh pages are mapped over each such
+   run with its protection, lazily committed. Shared mappings keep their
+   data, as on Linux. File-backed private memory and ELF-loaded segments
+   would have to re-read the file, so they are refused (EINVAL, recorded).
+   Pure hints succeed without effect: QNX has no per-range paging advice,
+   MADV_FREE may keep the data, and a child after fork still gets a copy
+   of MADV_DONTFORK memory (docs/compatibility.md). */
+static int32_t linux_madvise(uintptr_t address, size_t length,
+    uint32_t advice)
+{
+    uintptr_t page = (uintptr_t)runtime_page_size();
+    uint32_t args[3] = { (uint32_t)address, (uint32_t)length, advice };
+    uintptr_t end, cursor;
+    size_t size;
+    int pass;
+
+    if ((address & (page - 1u)) != 0 || length > SIZE_MAX - (page - 1u))
+        return -EINVAL;
+    switch (advice) {
+    case 0: case 1: case 2: case 3:  /* NORMAL RANDOM SEQUENTIAL WILLNEED */
+    case LINUX_MADV_DONTNEED:
+    case 8:                          /* FREE */
+    case 10: case 11:                /* DONTFORK DOFORK */
+    case 16: case 17:                /* DONTDUMP DODUMP */
+    case 20: case 21:                /* COLD PAGEOUT */
+        break;
+    default:
+        return linux_unsupported(LINUX_NR_MADVISE, LINUX_EINVAL,
+            "madvise-advice", args);
+    }
+    size = align_up(length, page);
+    if (size == 0) return 0;
+    if (size > UINTPTR_MAX - address) return -EINVAL;
+    end = address + size;
+    if (!guest_memory_runtime_owned(address, size)) {
+        if (!guest_memory_range_owned(address, size)) return -ENOMEM;
+        if (advice == LINUX_MADV_DONTNEED)
+            return linux_unsupported(LINUX_NR_MADVISE, LINUX_EINVAL,
+                "madvise-kind", args);
+        return 0;
+    }
+    if (advice != LINUX_MADV_DONTNEED) return 0;
+    /* Pass 0 checks every run, so a refusal changes nothing; pass 1 zeroes
+       the private anonymous runs. A guest munmap and mmap racing between
+       the passes could have the fresh pages land on the new mapping; Linux
+       serialises madvise against both with mmap_lock, we do not. */
+    for (pass = 0; pass < 2; ++pass) {
+        for (cursor = address; cursor < end; ) {
+            uintptr_t run_end;
+            int protection = 0;
+            int kind = guest_memory_runtime_advice_kind(cursor, end,
+                &run_end, &protection);
+            if (pass == 0) {
+                if (kind == GUEST_ADVICE_UNTRACKED) return -ENOMEM;
+                if (kind == GUEST_ADVICE_OTHER)
+                    return linux_unsupported(LINUX_NR_MADVISE, LINUX_EINVAL,
+                        "madvise-kind", args);
+            } else if (kind == GUEST_ADVICE_PRIVATE_ANONYMOUS) {
+                if (mmap((void *)cursor, run_end - cursor, protection,
+                        MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_LAZY,
+                        -1, 0) == MAP_FAILED)
+                    return -(int32_t)linux_errno_number(errno);
+                arm_patch_forget_range(cursor, run_end - cursor);
+            }
+            cursor = run_end;
+        }
+    }
+    return 0;
+}
+
 #define LINUX_NR_MREMAP 163
 #define LINUX_MREMAP_MAYMOVE 1u
 #define LINUX_MREMAP_FIXED 2u
@@ -3050,6 +3124,11 @@ void linux_syscall_dispatch(ucontext_t *context)
     case LINUX_NR_MUNMAP:
         result = linux_munmap_runtime(context->uc_mcontext.cpu.gpr[0],
             (size_t)context->uc_mcontext.cpu.gpr[1]);
+        break;
+    case LINUX_NR_MADVISE:
+        result = linux_madvise(context->uc_mcontext.cpu.gpr[0],
+            (size_t)context->uc_mcontext.cpu.gpr[1],
+            context->uc_mcontext.cpu.gpr[2]);
         break;
     case LINUX_NR_MREMAP:
         result = linux_mremap(context->uc_mcontext.cpu.gpr[0],

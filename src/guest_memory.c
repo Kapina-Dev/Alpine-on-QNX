@@ -783,6 +783,34 @@ int guest_memory_runtime_is_plain(uintptr_t address, size_t length)
     return plain;
 }
 
+int guest_memory_runtime_advice_kind(uintptr_t address, uintptr_t limit,
+    uintptr_t *run_end, int *protection)
+{
+    int kind = GUEST_ADVICE_UNTRACKED;
+    uintptr_t next = limit;
+    size_t i;
+    pthread_mutex_lock(&runtime_mapping_lock);
+    for (i = 0; i < runtime_table.count; ++i) {
+        const struct runtime_mapping *item = &runtime_table.items[i];
+        if (item->start <= address && item->end > address) {
+            next = item->end;
+            if ((item->flags & (MAPPING_SHARED | MAPPING_SHARED_ANON)) != 0)
+                kind = GUEST_ADVICE_SHARED;
+            else if (item->anonymous) {
+                kind = GUEST_ADVICE_PRIVATE_ANONYMOUS;
+                *protection = ((item->perms & 4u) != 0 ? PROT_READ : 0) |
+                    ((item->perms & 2u) != 0 ? PROT_WRITE : 0) |
+                    ((item->perms & 1u) != 0 ? PROT_EXEC : 0);
+            } else kind = GUEST_ADVICE_OTHER;
+            break;
+        }
+        if (item->start > address && item->start < next) next = item->start;
+    }
+    pthread_mutex_unlock(&runtime_mapping_lock);
+    *run_end = next < limit ? next : limit;
+    return kind;
+}
+
 int guest_memory_runtime_anonymous_at(uintptr_t address, uintptr_t limit,
     uintptr_t *run_end)
 {
