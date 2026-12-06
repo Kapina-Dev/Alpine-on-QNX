@@ -740,7 +740,7 @@ processes the caller may inspect, and QNX refuses access to pid 1.
   guests and carried across every guest `execve`, even one with a cleared
   environment. The test harnesses use it so that no test touches the
   real table.
-- `v1` is the table's layout version. A Linuxemu with a different layout
+- `v3` is the table's layout version. A Linuxemu with a different layout
   uses a different object, so two Linuxemu versions running at once can
   show the same process under different ids, each consistent within its
   own version.
