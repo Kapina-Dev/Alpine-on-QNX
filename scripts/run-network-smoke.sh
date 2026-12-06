@@ -101,6 +101,13 @@ status=$?
 echo "syscall-probe exit=$status expected=0"
 if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
 
+echo "=== network guest: tcp-keepalive-syscalls ==="
+LINUXEMU_ROOT="$alpine_root" "$linuxemu" \
+    "$project_dir/build/guest-tests/tcp-keepalive-syscalls"
+status=$?
+echo "tcp-keepalive-syscalls exit=$status expected=0"
+if [ "$status" -ne 0 ]; then failures=$((failures + 1)); fi
+
 echo "=== network guest: socket-mmsg-syscalls ==="
 LINUXEMU_ROOT="$alpine_root" "$linuxemu" \
     "$project_dir/build/guest-tests/socket-mmsg-syscalls"

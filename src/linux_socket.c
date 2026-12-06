@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -931,6 +932,56 @@ static int32_t transfer(uint32_t number, uint32_t *arguments)
     return socket_result(result);
 }
 
+#define LINUX_TCP_KEEPINTVL 5
+#define LINUX_TCP_KEEPCNT 6
+
+/* TCP_KEEPINTVL and TCP_KEEPCNT: QNX's stack has only the idle time per
+   socket (TCP_KEEPALIVE, Linux's TCP_KEEPIDLE); the probe interval and count
+   are system-wide (net.inet.tcp.keepintvl in half-second ticks, keepcnt).
+   A valid value is accepted but not applied, and a read returns the
+   system's value (docs/compatibility.md). libuv sets both whenever Node
+   enables keepalive, and fails the call on an error. */
+static int32_t tcp_keepalive_tuning(uint32_t number, uint32_t *arguments)
+{
+    int fd = (int)arguments[0];
+    int interval = (int)arguments[2] == LINUX_TCP_KEEPINTVL;
+    int idle;
+    socklen_t idle_length = sizeof(idle);
+    int value;
+
+    /* Only a TCP socket has TCP_KEEPALIVE; anything else gets the host's
+       error for it (EBADF, ENOTSOCK, ENOPROTOOPT). */
+    if (getsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, &idle_length) != 0)
+        return -(int32_t)linux_errno_number(errno);
+    if (number == LINUX_NR_SETSOCKOPT) {
+        if (arguments[4] < sizeof(int)) return -EINVAL;
+        if (arguments[3] == 0) return -EFAULT;
+        memcpy(&value, (const void *)arguments[3], sizeof(value));
+        if (value < 1 || value > (interval ? 32767 : 127)) return -EINVAL;
+        return 0;
+    } else {
+        int system_value;
+        size_t system_length = sizeof(system_value);
+        uint32_t capacity;
+        uint32_t written;
+        if (arguments[4] == 0) return -EFAULT;
+        memcpy(&capacity, (const void *)arguments[4], sizeof(capacity));
+        if ((int32_t)capacity < 0) return -EINVAL;
+        if (sysctlbyname(interval ? "net.inet.tcp.keepintvl" :
+                "net.inet.tcp.keepcnt", &system_value, &system_length,
+                0, 0) != 0)
+            return -(int32_t)linux_errno_number(errno);
+        value = interval ? system_value / 2 : system_value;
+        written = capacity < sizeof(value) ? capacity : sizeof(value);
+        if (written != 0) {
+            if (arguments[3] == 0) return -EFAULT;
+            memcpy((void *)arguments[3], &value, written);
+        }
+        memcpy((void *)arguments[4], &written, sizeof(written));
+        return 0;
+    }
+}
+
 static int32_t socket_option_call(uint32_t number, uint32_t *arguments)
 {
     int level, option;
@@ -991,6 +1042,10 @@ static int32_t socket_option_call(uint32_t number, uint32_t *arguments)
         memcpy((void *)arguments[4], &required, sizeof(required));
         return 0;
     }
+    if ((int)arguments[1] == LINUX_SOL_TCP &&
+        ((int)arguments[2] == LINUX_TCP_KEEPINTVL ||
+         (int)arguments[2] == LINUX_TCP_KEEPCNT))
+        return tcp_keepalive_tuning(number, arguments);
     if (socket_option((int)arguments[1], (int)arguments[2], &level, &option) != 0)
         return -LINUX_ENOPROTOOPT;
     if (number == LINUX_NR_SETSOCKOPT)
