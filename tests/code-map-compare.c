@@ -89,7 +89,7 @@ size_t cm_patch_sites(const uint8_t *file,
             if (state == CODE_STATE_ARM) {
                 for (a = (address + 3u) & ~3u; a + 4u <= run_end; a += 4u) {
                     uint32_t w = cm_le32(bytes + a - cm_le32(sh + 12));
-                    if ((w == 0xef000000u || (w & 0xffff0fffu) == 0xee1d0f70u)
+                    if ((w == 0xef000000u || arm_is_tpidruro_read(w))
                         && found < capacity)
                         out[found++] = a * 4u + 1u;
                 }

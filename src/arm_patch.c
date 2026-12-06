@@ -12,8 +12,6 @@
 #include <sys/stat.h>
 
 #define ARM_LINUX_SVC_0 0xef000000u
-#define ARM_TPIDRURO_MASK 0xffff0fffu
-#define ARM_TPIDRURO_READ 0xee1d0f70u
 #define ARM_UDF_TRAP 0xe7f000f0u
 #define THUMB_UDF_TRAP 0xde00u
 
@@ -42,8 +40,7 @@ int arm_patch_range(uintptr_t start, size_t length)
         uint32_t word = *instruction;
         struct arm_patch_site *site = 0;
 
-        if (word != ARM_LINUX_SVC_0 &&
-            (word & ARM_TPIDRURO_MASK) != ARM_TPIDRURO_READ) {
+        if (word != ARM_LINUX_SVC_0 && !arm_is_tpidruro_read(word)) {
             continue;
         }
         if (may_repeat) {
@@ -79,8 +76,7 @@ int arm_patch_candidate(uintptr_t start, size_t length, uintptr_t *first)
     end = start + length;
     for (; address + 4u <= end && address >= start; address += 4) {
         uint32_t word = *(const uint32_t *)address;
-        if (word == ARM_LINUX_SVC_0 ||
-            (word & ARM_TPIDRURO_MASK) == ARM_TPIDRURO_READ) {
+        if (word == ARM_LINUX_SVC_0 || arm_is_tpidruro_read(word)) {
             *first = address;
             return 1;
         }

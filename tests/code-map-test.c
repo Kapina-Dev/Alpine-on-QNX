@@ -96,6 +96,18 @@ static void check_arm_literal(uint32_t word, uint32_t address,
         info.literal_size == size, label);
 }
 
+static void test_tpidruro_match(void)
+{
+    check(arm_is_tpidruro_read(0xee1d0f70u), "tpidruro: mrc al r0");
+    check(arm_is_tpidruro_read(0xee1d2f70u), "tpidruro: mrc al r2");
+    check(arm_is_tpidruro_read(0x1e1d2f70u), "tpidruro: mrcne (V8)");
+    check(arm_is_tpidruro_read(0x0e1d9f70u), "tpidruro: mrceq (V8)");
+    check(arm_is_tpidruro_read(0xde1d3f70u), "tpidruro: mrcle");
+    check(!arm_is_tpidruro_read(0xfe1d0f70u), "tpidruro: mrc2 is not one");
+    check(!arm_is_tpidruro_read(0xee1d0f50u), "tpidruro: TPIDRURW is not one");
+    check(!arm_is_tpidruro_read(0xee0d0f70u), "tpidruro: mcr is not one");
+}
+
 static void test_insn_info(void)
 {
     /* Thumb control flow. */
@@ -1156,6 +1168,7 @@ int main(int argc, char **argv)
         printf("code_map_test_failures=%d\n", failures);
         return failures == 0 ? 0 : 1;
     }
+    test_tpidruro_match();
     test_insn_info();
     test_map_builder();
     test_fixture_files();

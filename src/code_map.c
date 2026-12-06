@@ -1054,7 +1054,7 @@ static long first_undecoded_site(const struct builder *b)
         if (b->klass[i] != BYTE_UNDECODED) continue;
         if ((address & 3u) == 0 && i + 4u <= b->size) {
             uint32_t word = read32(b->bytes + i);
-            if (word == 0xef000000u || (word & 0xffff0fffu) == 0xee1d0f70u)
+            if (word == 0xef000000u || arm_is_tpidruro_read(word))
                 return (long)i;
         }
         if ((address & 1u) == 0 && i + 2u <= b->size) {

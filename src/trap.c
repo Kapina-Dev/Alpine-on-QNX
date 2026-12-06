@@ -1,12 +1,11 @@
 #include "linuxemu.h"
+#include "code_map.h"
 
 #include <string.h>
 #include <unistd.h>
 
 #define ARM_LINUX_SVC_0 0xef000000u
 #define THUMB_LINUX_SVC_0 0xdf00u
-#define ARM_TPIDRURO_MASK 0xffff0fffu
-#define ARM_TPIDRURO_READ 0xee1d0f70u
 #define LINUX_KUSER_MEMORY_BARRIER 0xffff0fa0u
 #define LINUX_KUSER_CMPXCHG 0xffff0fc0u
 #define LINUX_KUSER_GET_TLS 0xffff0fe0u
@@ -21,6 +20,29 @@ static size_t append_hex32(char *buffer, size_t position, uint32_t value)
     for (shift = 28; shift >= 0; shift -= 4)
         buffer[position++] = digits[(value >> shift) & 15u];
     return position;
+}
+
+/* Whether ARM condition code cond (bits 31:28) passes for the NZCV flags
+   in cpsr. 0xe (AL) passes; 0xf is not a condition and never reaches here. */
+static int arm_condition_passed(uint32_t cond, uint32_t cpsr)
+{
+    int n = (cpsr >> 31) & 1u;
+    int z = (cpsr >> 30) & 1u;
+    int c = (cpsr >> 29) & 1u;
+    int v = (cpsr >> 28) & 1u;
+    int result;
+
+    switch (cond >> 1) {
+    case 0: result = z; break;                 /* eq / ne */
+    case 1: result = c; break;                 /* cs / cc */
+    case 2: result = n; break;                 /* mi / pl */
+    case 3: result = v; break;                 /* vs / vc */
+    case 4: result = c && !z; break;           /* hi / ls */
+    case 5: result = n == v; break;            /* ge / lt */
+    case 6: result = !z && n == v; break;      /* gt / le */
+    default: return 1;                         /* al */
+    }
+    return (cond & 1u) != 0 ? !result : result;
 }
 
 static void fatal_signal(int sig, siginfo_t *info, uintptr_t pc)
@@ -117,10 +139,14 @@ static void trap_handler(int sig, siginfo_t *info, void *argument)
         }
         fatal_signal(sig, info, pc);
     }
-    if (width == 4u &&
-        (original & ARM_TPIDRURO_MASK) == ARM_TPIDRURO_READ) {
+    if (width == 4u && arm_is_tpidruro_read(original)) {
         unsigned destination = (original >> 12) & 15u;
-        context->uc_mcontext.cpu.gpr[destination] = runtime_guest_tls();
+        /* A Thumb site's original reads as condition AL (an IT block's
+           condition is not checked here); an ARM site keeps its own. */
+        if (site->thumb ||
+            arm_condition_passed(original >> 28,
+                context->uc_mcontext.cpu.spsr))
+            context->uc_mcontext.cpu.gpr[destination] = runtime_guest_tls();
     } else if (is_svc) {
         uint32_t syscall_number = context->uc_mcontext.cpu.gpr[7];
         uint32_t original_r0 = context->uc_mcontext.cpu.gpr[0];

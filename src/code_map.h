@@ -6,6 +6,14 @@
 
 #include "thumb_decode.h"
 
+/* An ARM TPIDRURO read, mrc<cond> p15, 0, Rt, c13, c0, 3, under any
+   condition (V8 uses mrcne/mrceq). Condition 0xf is mrc2, not a read. A
+   Thumb site's original (0xee1d....) matches with condition AL. */
+static inline int arm_is_tpidruro_read(uint32_t word)
+{
+    return (word & 0x0fff0fffu) == 0x0e1d0f70u && (word >> 28) != 0xfu;
+}
+
 /*
  * Decoding of code that has no mapping symbols (stripped files). Pure
  * logic: no QNX or ELF dependencies, unit-tested on the host

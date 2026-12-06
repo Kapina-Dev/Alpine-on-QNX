@@ -60,6 +60,7 @@ run_guest thumb-entry 0
 run_guest thumb-entry-odd 0
 run_guest thumb-entry-stripped 0
 run_guest thread-futex-syscalls 0
+run_guest tls-conditional 0
 
 echo "=== guest: file-syscalls ==="
 LINUXEMU_ROOT="$alpine_root" "$timeout_command" 10 \
