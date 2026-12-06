@@ -23,8 +23,10 @@ alpinx
 ```
 
 The default prefix is `/accounts/1000/shared/misc/linuxemu`. Override it with
-`LINUXEMU_PREFIX` or `--prefix`. Override the default guest DNS server with
-`DNS_SERVER`, for example:
+`LINUXEMU_PREFIX` or `--prefix`. The guest's `/etc/resolv.conf` lists the
+phone's current DNS servers (QNX `getconf _CS_RESOLVE`), so the install works
+on Wi-Fi, a hotspot or mobile data. Override them with `DNS_SERVER`, for
+example:
 
 ```sh
 DNS_SERVER=192.168.1.1 sh /tmp/install-linuxemu.sh

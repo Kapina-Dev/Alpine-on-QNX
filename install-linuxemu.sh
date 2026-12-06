@@ -11,7 +11,15 @@ alpine_url="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/armhf/$alpine_n
 bundle_name="linuxemu-runtime-$version-bb10-qnx8-arm.tar.gz"
 prefix=${LINUXEMU_PREFIX:-/accounts/1000/shared/misc/linuxemu}
 profile=${LINUXEMU_PROFILE:-"${HOME:?HOME is not set}/.profile"}
-dns_server=${DNS_SERVER:-192.168.0.1}
+# Guest resolvers: DNS_SERVER if set, else the phone's live resolvers
+# (QNX getconf _CS_RESOLVE prints "nameserver_<ip>" lines), else the old
+# home-router default.
+if [ -n "${DNS_SERVER:-}" ]; then
+    dns_servers=$DNS_SERVER
+else
+    dns_servers=$(getconf _CS_RESOLVE 2>/dev/null | sed -n 's/^nameserver_//p')
+    [ -n "$dns_servers" ] || dns_servers=192.168.0.1
+fi
 release_base=${LINUXEMU_RELEASE_BASE:-$default_release_base}
 bundle_url=${LINUXEMU_BUNDLE_URL:-"$release_base/$bundle_name"}
 bundle_sha256=${LINUXEMU_BUNDLE_SHA256:-$default_bundle_sha256}
@@ -40,7 +48,8 @@ usage()
 usage: sh install-linuxemu.sh [--prefix DIRECTORY]
 
 Environment overrides:
-  DNS_SERVER                 guest resolver (default: 192.168.0.1)
+  DNS_SERVER                 guest resolver (default: the phone's current
+                             resolvers from getconf _CS_RESOLVE)
   LINUXEMU_RELEASE_BASE      release asset base URL
   LINUXEMU_BUNDLE_URL        complete runtime bundle URL
   LINUXEMU_BUNDLE_SHA256     expected runtime bundle SHA-256
@@ -147,7 +156,9 @@ tar -xzf "$download_dir/$alpine_name" -C "$stage/rootfs"
 
 mkdir -p "$stage/rootfs/home/linuxemu" "$stage/rootfs/etc/profile.d" \
     "$stage/bin"
-printf 'nameserver %s\n' "$dns_server" >"$stage/rootfs/etc/resolv.conf"
+for dns_server in $dns_servers; do
+    printf 'nameserver %s\n' "$dns_server"
+done >"$stage/rootfs/etc/resolv.conf"
 say "Installing Alpine base packages..."
 PATH="$guest_path" LINUXEMU_ROOT="$stage/rootfs" \
     "$stage/libexec/linuxemu-core" \
