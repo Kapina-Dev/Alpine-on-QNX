@@ -166,9 +166,9 @@ PATH="$guest_path" LINUXEMU_ROOT="$stage/rootfs" \
 awk -F: 'BEGIN { OFS=":" } $1 == "root" { $7="/bin/bash" } { print }' \
     "$stage/rootfs/etc/passwd" >"$stage/rootfs/etc/passwd.linuxemu"
 mv "$stage/rootfs/etc/passwd.linuxemu" "$stage/rootfs/etc/passwd"
+# No HOME or SHELL here: the launcher sets them for its own session, and a
+# login shell of another user ("su - me") keeps the ones su set.
 cat >"$stage/rootfs/etc/profile.d/linuxemu.sh" <<EOF
-export HOME=/home/linuxemu
-export SHELL=/bin/bash
 export PATH='$guest_path'
 case \$- in
 *i*)
