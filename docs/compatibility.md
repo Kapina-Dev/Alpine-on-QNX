@@ -1,4 +1,4 @@
-# Linuxemu v0.2.0 compatibility
+# Linuxemu v0.2.1 compatibility
 
 Linuxemu runs 32-bit ARM Linux applications directly on the ARM CPU of a
 BlackBerry 10 phone and translates their Linux system calls to QNX.
@@ -48,6 +48,10 @@ file owners kept in a per-rootfs store.
 Since 0.2.0 it also handles conditional ARM thread-pointer reads (V8's
 `mrcne`), `madvise` (`MADV_DONTNEED` zeroes private anonymous memory) and
 the TCP keepalive interval and count, which together let Node.js 24 run.
+Since 0.2.1 X11 clients (libX11/libxcb: `xdpyinfo`, `xeyes`, `xterm`) run
+against an X server reached over TCP, such as XSDL on the phone with
+`DISPLAY=127.0.0.1:0`: `poll` reports only the requested events, as Linux
+does, and `/dev/tty` is the host's controlling terminal.
 
 The 0.1.6 core adds a Linux-style descriptor table: `RLIMIT_NOFILE` is
 virtual (744 on the Passport since Phase 3 part 1, which reserves 256
@@ -1491,8 +1495,9 @@ Other limits:
   Linuxemu processes, with the limits in "Shared futexes, robust lists
   and vfork".
 - Socket ancillary data other than `SCM_RIGHTS`, unlisted options, arbitrary
-  ioctls, graphics, kernel modules, and Linux service management are
-  outside the v0.1 surface.
+  ioctls, graphics of its own (X11 clients need an X server such as XSDL),
+  kernel modules, and Linux service management are outside the supported
+  surface.
 - Linux `/dev/ptmx` and `/dev/pts/N` use the finite QNX `/dev/ptypN` and
   `/dev/ttypN` pool; allocation fails when every native pair is busy.
 - Terminal descriptors are exposed through `/proc/self/fd/N` as guest

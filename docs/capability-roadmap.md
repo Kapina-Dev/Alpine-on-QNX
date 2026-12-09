@@ -1241,6 +1241,7 @@ Releases stayed in the 0.1 series until Node.js ran (v0.2.0). What shipped:
 | v0.1.8 | 2026-11-29 | JIT safety, Thumb and stripped binaries; synthetic `/proc` and `/sys`; network interfaces |
 | v0.1.9 | 2026-12-06 | Device-wide pids, shared futexes, `vfork`; guest root with real ids and file owners; installer DNS |
 | v0.2.0 | 2026-12-06 | Node.js: conditional TLS reads, `madvise`, TCP keepalive tuning |
+| v0.2.1 | 2026-12-09 | X11 clients on XSDL: `poll` reports only requested events, `/dev/tty` |
 
 Next:
 

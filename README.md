@@ -35,6 +35,7 @@ start-up, a basic workload, a concurrent workload, and clean shutdown:
 | Redis | ✅ works | |
 | nginx | ✅ works | Serves, times out an idle client, reloads twice and stops. Its worker channel uses `FIOASYNC`, which works on unix sockets |
 | Node.js 24 | ✅ works | Files, and an HTTP server under 10 concurrent clients that stops cleanly on SIGTERM (since v0.2.0; earlier releases crash at start-up) |
+| X11 clients | ✅ works | `xdpyinfo`, `xeyes` and `xterm` (with typing) on XSDL, the X server app, over TCP with `DISPLAY=127.0.0.1:0` (since v0.2.1) |
 
 tmux 3.7 also works, attached and detached, in Term49 and over SSH, and
 libuv 1.52.1's own event-loop tests pass (the 158-test subset Linuxemu gates
@@ -93,8 +94,9 @@ Linux's.
 
 - Only 32-bit ARM Linux (armhf). It's tested with Alpine 3.24 (musl) and
   QNX 8.0.0 / BB10 10.3.
-- Not a Linux kernel. There are no graphics, kernel modules or systemd,
-  and calls Linuxemu doesn't support return Linux errors.
+- Not a Linux kernel. There are no graphics of its own (X11 clients need an
+  X server app such as XSDL), kernel modules or systemd, and calls
+  Linuxemu doesn't support return Linux errors.
 - Default-speed `cmatrix` freezes the Term49 display. Use
   `cmatrix -s -u 10`.
 

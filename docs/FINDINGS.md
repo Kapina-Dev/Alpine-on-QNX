@@ -3731,11 +3731,14 @@ slave open, it opens the slave.
     shell in xterm, on `/dev/pts/3`. A typed `echo typed-ok > ~/typed.txt`
     ran, and a `read` script got `abc`.
 - The raw `nc` handshake gets the 260-byte reply on both cores.
-- Release regression on the fixed core: all 22 suites pass. The first 20
+- Release regression on the fixed core: all 21 suites pass. The first 16
   ran in `run-full-regression.sh`. It stopped at `run-libuv-smoke` because
-  the dev tree had been rebuilt after the device reinstall and the libuv
-  tests weren't built yet. After `build-libuv-tests.sh`, `run-libuv-smoke`
-  and `run-jit-smoke` passed when run on their own. `pty-drive-armhf` is now
+  the dev tree had been rebuilt after the device reinstall: the libuv tests
+  weren't built yet, and the pinned luajit and gcc/make closures were
+  missing. Loader-stress, python and git then passed in one separate run.
+  After the closures were restored and `build-libuv-tests.sh` had run,
+  libuv and JIT passed too. The script's end-of-run rootfs checks (world
+  file, `resolv.conf`, 16 packages) were run by hand afterwards and pass. `pty-drive-armhf` is now
   executable in git: the terminal suite's job-control step requires `-x`, so
   a fresh checkout failed it.
 
