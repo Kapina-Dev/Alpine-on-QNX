@@ -3657,3 +3657,127 @@ unaligned start and `MADV_REMOVE` are `EINVAL`, a hole is `ENOMEM`, length 0
 succeeds, shared anonymous memory keeps its data. Exit 2 on the previous
 core, 0 now. `fetch` to four HTTPS hosts returns their status codes (first
 request about 13 s while V8 compiles the parser).
+
+## 2026-12-09 — X11 clients and poll revents; /dev/tty for xterm (Passport, Term49 user)
+
+**Device:** Passport (LAN address omitted), QNX 8.0.0 build 2018/02/21,
+reinstalled; SSH runs as the Term49 app user (uid 101031000, gid 10103).
+Linuxemu v0.2.0 installed, Alpine 3.24.2 armhf, libxcb 1.17.0-r2, libX11
+1.8.14, xterm 410. XSDL (X.Org 1.11.4 in the Android 4.3 runtime) listening
+on TCP 6000.
+
+**Symptom:** with `DISPLAY=127.0.0.1:0`, `xdpyinfo` printed "unable to open
+display" and `xterm` "Can't open display", with no message from the server.
+A hand-made setup request through `nc` got the server's success reply, so
+the network path and the server's access control were fine.
+
+**Narrowing:** a 10-line `xcb_connect` program returned error 1
+(`XCB_CONN_ERROR`, a stream error) against XSDL, and the same against a
+fake X server in the guest (`fakex`, a valid one-screen setup reply). So
+no XSDL was needed to reproduce it. `LINUXEMU_SYSTRACE=1` showed every
+call succeeding: `socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC)`, `setsockopt`
+`TCP_NODELAY` and `SO_KEEPALIVE`, `connect` 0, `getpeername` 0, `access`
+of `~/.Xauthority` `ENOENT`, `fcntl` `F_SETFL O_NONBLOCK` and `F_SETFD`,
+then `poll(fd, 1, -1)` returned 1, and the next call was
+`shutdown(fd, SHUT_RDWR)` with no `writev` in between.
+
+**Cause 1 (poll):** libxcb's `_xcb_conn_wait` (`xcb_conn.c`) treats any
+revents bit it didn't request as an error ("such as POLLNVAL") and shuts
+the connection down. It asks for `POLLIN|POLLOUT` (0x005). `do_poll`
+(`linux_poll.c`) wrote back `linux_poll_events_to_linux(revents)`, and that
+translation sets both bits of a pair: QNX `POLLOUT` became Linux
+`POLLOUT|POLLWRNORM` (0x104), and `POLLRDNORM` became `POLLIN|POLLRDNORM`.
+Linux's `do_pollfd` masks revents to `events | POLLERR | POLLHUP`
+(`POLLNVAL` is always reported), so a Linux guest never sees an
+unrequested `POLLWRNORM`. Most programs ignore extra bits, so nothing else
+had shown this. epoll already masked by the requested events, and select
+reads either bit of each pair.
+
+**Fix 1:** `do_poll` masks each entry's revents to the requested events
+plus `POLLERR`, `POLLHUP` and `POLLNVAL`.
+
+**Cause 2 (xterm, found after fix 1):** xterm opened its window, then its
+child looped on "open ttydev: No such file or directory". With
+`USE_SYSV_PGRP` (Linux builds), xterm's child (`main.c`, `spawnXTerm`)
+opens the pty slave as a new session's leader and then requires
+`open("/dev/tty")` to succeed. The `perror` reports `/dev/tty`'s errno,
+not the slave's. `resolve_guest_device` (`guest_path.c`) passed only
+`/dev/null` and `/dev/pts/N` through to the host. Guest `/dev/tty` became
+`rootfs/dev/tty`, which doesn't exist, so it was `ENOENT` in every state.
+QNX's own `/dev/tty` behaves like Linux's (measured in the guest after the
+change): `ENXIO` with no controlling terminal, and after `setsid` and a
+slave open, it opens the slave.
+
+**Fix 2:** `/dev/tty` is a host-passthrough device like `/dev/null`, and
+`/proc/self/fd` names it `/dev/tty`.
+
+**Tests:**
+- `x11-handshake` (event smoke; `guest-tests/x11-handshake.c`) forks a
+  fake X server on loopback, then connects the way libxcb does
+  (`SOCK_CLOEXEC`, the two options, `getpeername`, non-blocking, `poll`,
+  `writev`, and `recvmsg` with a control buffer). It requires exact poll
+  revents (`POLLOUT` alone for `POLLIN|POLLOUT`; `POLLIN` alone; and
+  `POLLWRNORM` and `POLLRDNORM` when those are what was asked).
+  Exit 12 (revents 0x104) on the v0.2.0 core, 0 now.
+- `pty-ctty` (terminal/time smoke; `guest-tests/pty-ctty.c`): `/dev/tty`
+  is a character device, `ENXIO` after `setsid`, and opens after the
+  leader opens the slave; a line written to it is read from the master.
+  Exit 11 on the v0.2.0 core, 0 now.
+- With both fixes, against XSDL:
+  - `xcb_connect` returns 0 with vendor "The X.Org Foundation".
+  - `xdpyinfo` prints the server (X.Org 1.11.4, 21 extensions).
+  - `xwininfo -root -tree` lists the xeyes and xterm windows.
+  - Keys sent with XTEST (`xdotool windowfocus` + `type`/`key`) reach the
+    shell in xterm, on `/dev/pts/3`. A typed `echo typed-ok > ~/typed.txt`
+    ran, and a `read` script got `abc`.
+- The raw `nc` handshake gets the 260-byte reply on both cores.
+- Release regression on the fixed core: all 22 suites pass. The first 20
+  ran in `run-full-regression.sh`. It stopped at `run-libuv-smoke` because
+  the dev tree had been rebuilt after the device reinstall and the libuv
+  tests weren't built yet. After `build-libuv-tests.sh`, `run-libuv-smoke`
+  and `run-jit-smoke` passed when run on their own. `pty-drive-armhf` is now
+  executable in git: the terminal suite's job-control step requires `-x`, so
+  a fresh checkout failed it.
+
+**`LINUXEMU_DIAGNOSTICS`:** the path is a **host** path, opened with QNX
+`open` (`linux_diagnostics_runtime.c`). `LINUXEMU_DIAGNOSTICS=/tmp/d.log`
+writes QNX `/tmp/d.log`, not `rootfs/tmp/d.log`. A guest that sets it in
+its own environment passes it on through `execve`, still as a host path.
+No file at all means nothing was counted: the report is written only when
+a call was unsupported. For `xcbprobe` nothing was written (the failing
+`poll` is supported). A guest `ionice -p 1` (`ioprio_get`, `ENOSYS`) in the
+same run did write QNX `/tmp/d.log`. So the empty result in the report
+meant "a supported call returned a wrong result", as it turned out.
+
+**Supplementary groups under `su`:** `su -c id` as root gives
+`groups=0(root),0(root),1(bin),…`. musl's `getgrouplist` (called by
+`initgroups` in BusyBox `su`) puts the base gid first, then every group
+whose member list names the user, without removing duplicates (glibc
+removes them). Alpine's `/etc/group` has `root:x:0:root`, so 0 is listed
+twice. A guest program calling `getgrouplist("root", 0)` directly gets
+`0 0 1 2 3 4 6 10 11 20 26 27`, and `getgroups` after `setgroups` returns
+the same list. Linuxemu stores the list it is given, which is right.
+Linux doesn't remove duplicates either, so real Alpine prints the same
+thing. `su me -c id` gives `groups=1000(me)`. One difference, not fixed:
+Linux's `setgroups` sorts the list (`groups_sort`), and
+`guest_cred_setgroups` keeps the caller's order. That isn't visible here,
+because musl's list is already in ascending order.
+
+**Also fixed (installer):** `/etc/profile.d/linuxemu.sh` exported
+`HOME=/home/linuxemu` and `SHELL=/bin/bash` for every login shell. So
+`su - me` gave `HOME=/home/linuxemu`, and xterm's shell wrote `~` files
+there. `install-linuxemu.sh` no longer writes those two lines (the launcher
+already sets both for its own session). Existing installs keep the old file
+until they are reinstalled; deleting the two lines fixes it in place.
+
+**Also found, not fixed here:**
+- A guest `LD_PRELOAD` reaches the host loader. `hidden_environment`
+  (`guest_process.c`) drops `LD_LIBRARY_PATH` from the exec environment,
+  but not `LD_PRELOAD`. A guest `LD_PRELOAD=/tmp/x.so prog` then fails in
+  QNX's loader: `ldd:FATAL: Could not preload library /tmp/x.so`.
+- XSDL sometimes left a new client's 12-byte setup request unread (server
+  Recv-Q 12 in `netstat`) until later. It read it on its own after a short
+  while. A `nc` handshake made at that time got no reply on either core.
+- The installed rootfs's `/tmp` is mode 2775, not 1777 (the shared
+  filesystem's setgid directory). Users other than root can still create
+  files there.

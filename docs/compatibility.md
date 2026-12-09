@@ -392,7 +392,7 @@ descriptors never appear.
   opened with, and opening its link follows that old path. That is
   `ENOENT` if the old path is gone, or another file if one was created
   there since. `maps` names the same file differently (see above).
-- `fd/N` of `/dev/null` or of a pty slave (`/dev/pts/N`) leads to the
+- `fd/N` of `/dev/null`, `/dev/tty` or of a pty slave (`/dev/pts/N`) leads to the
   device: open, write, `stat` and `access` through it reach the device,
   and `O_CREAT` creates nothing. `fd/N` of a pty master reads
   `/dev/ptmx`, but opening it reopens (or duplicates) that master, where
@@ -1343,7 +1343,7 @@ Limits of the Phase 3 part 3 calls (inotify):
   (`/dev/shmem`, `/pps`, `/proc`, where the native call fails `ENOTTY`)
   returns `EOPNOTSUPP` and is reported in `LINUXEMU_DIAGNOSTICS`, rather
   than a watch that never fires. A guest path can't reach these today: the
-  guest's `/dev` maps only `/dev/null` and `/dev/pts/*`, which are device
+  guest's `/dev` maps only `/dev/null`, `/dev/tty` and `/dev/pts/*`, which are device
   nodes (next item), so this mapping is untested from a guest.
 - **Device nodes, FIFOs and sockets.** A watch on a character or block
   device, a FIFO or a unix socket's path returns `EOPNOTSUPP` (reported as
