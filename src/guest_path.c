@@ -27,7 +27,10 @@ static int normalize_guest_path(const char *path, char *output, size_t size);
 static int resolve_guest_device(const char *guest_path, char *host_path,
     size_t host_path_size)
 {
-    static const char *const devices[] = { "/dev/null" };
+    /* /dev/tty is the host's: QNX gives it the process's controlling
+       terminal (ENXIO without one), as Linux does; the rootfs has no
+       device nodes, so without it xterm's child found no /dev/tty. */
+    static const char *const devices[] = { "/dev/null", "/dev/tty" };
     size_t i;
 
     if (strncmp(guest_path, "/dev/pts/", 9) == 0) {
@@ -551,7 +554,7 @@ int guest_path_resolve_at(const char *host_directory, const char *path,
 }
 
 /* The inverse of resolve_guest_device: the guest name of a host device
-   path it maps (/dev/null, /dev/ttypN as /dev/pts/N), and /dev/ptmx for a
+   path it maps (/dev/null, /dev/tty, /dev/ttypN as /dev/pts/N), and /dev/ptmx for a
    pty master /dev/ptypN (what linux_open_path opens for /dev/ptmx).  1
    with output written, 0 for any other path, -1 with errno. */
 static int guest_device_from_host(const char *host_path, char *output,
@@ -562,6 +565,7 @@ static int guest_device_from_host(const char *host_path, char *output,
     int length;
 
     if (strcmp(host_path, "/dev/null") == 0) guest = "/dev/null";
+    else if (strcmp(host_path, "/dev/tty") == 0) guest = "/dev/tty";
     else if ((strncmp(host_path, "/dev/ttyp", 9) == 0 ||
                 strncmp(host_path, "/dev/ptyp", 9) == 0) &&
             snprintf(probe, sizeof(probe), "/dev/pts/%s", host_path + 9) <

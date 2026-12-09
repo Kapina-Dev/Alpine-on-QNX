@@ -31,6 +31,7 @@ run_guest()
 
 run_guest syscall-probe "$project_dir/build/guest-tests/terminal-time-syscalls"
 run_guest forkpty "$forkpty_fixture"
+run_guest pty-ctty "$project_dir/guest-tests/fixtures/pty-ctty-armhf"
 
 epoch=$(LINUXEMU_ROOT="$alpine_root" "$linuxemu" "$busybox" date +%s)
 case "$epoch" in
