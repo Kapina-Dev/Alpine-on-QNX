@@ -371,8 +371,13 @@ static int32_t do_poll(struct linux_pollfd *guest, uint32_t count, int timeout,
                 short revents = host[i].revents;
                 if (host[i].fd >= 0 && host[i].fd == guest[i].fd)
                     revents = linux_poll_pipe_hangup(guest[i].fd, revents, 0);
-                guest[i].revents = linux_poll_events_to_linux(
-                    (short)(revents | ready[i]));
+                /* Only the requested bits plus POLLERR, POLLHUP and POLLNVAL,
+                   as Linux's do_pollfd: the translation adds both bits of a
+                   pair (POLLOUT gives POLLOUT|POLLWRNORM), and libxcb takes
+                   any bit it didn't ask for as an error. */
+                guest[i].revents = (short)(linux_poll_events_to_linux(
+                    (short)(revents | ready[i])) &
+                    ((uint16_t)guest[i].events | 0x008 | 0x010 | 0x020));
                 if (guest[i].fd >= 0 && guest_fd_is_hidden(guest[i].fd))
                     guest[i].revents = 0x20;
                 if (guest[i].revents != 0) ++result;

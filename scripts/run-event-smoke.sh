@@ -64,6 +64,7 @@ run_rootfs_fixture inotify-modes
 run_rootfs_fixture inotify-share
 run_rootfs_fixture async-io
 run_rootfs_fixture libuv-gaps
+run_rootfs_fixture x11-handshake
 run_guest wake-eventfd-dup
 
 echo "linuxemu_event_smoke_failures=$failures"
